@@ -8,8 +8,8 @@ export function SettingRow({ title, description, children, icon }: { title: stri
   return <div className="setting-row">{icon && <span className="setting-icon">{icon}</span>}<div className="setting-copy"><span>{title}</span>{description && <p>{description}</p>}</div>{children}</div>
 }
 /** Use the same label and row spacing for expandable settings as ordinary settings. */
-export function SettingsDisclosure({ title, children }: { title: string; children: ReactNode }) {
-  return <details className="settings-disclosure">
+export function SettingsDisclosure({ title, children, onOpen }: { title: string; children: ReactNode; onOpen?(): void }) {
+  return <details className="settings-disclosure" onToggle={onOpen && (event => { if (event.currentTarget.open) onOpen() })}>
     <summary className="setting-row"><ChevronRight size={14} aria-hidden="true" /><span className="setting-copy"><span>{title}</span></span></summary>
     <div className="settings-disclosure-content">{children}</div>
   </details>

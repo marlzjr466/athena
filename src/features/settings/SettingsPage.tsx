@@ -13,6 +13,7 @@ import { PermissionSettings } from './PermissionSettings'
 import { CustomSelect } from '../../components/ui/CustomSelect'
 import { VoiceSettings } from './VoiceSettings'
 import { VroidActionSettings } from './VroidActionSettings'
+import { AppearanceSelect } from '../../components/ui/AppearanceSelect'
 
 const metadata: Record<string, [string, string]> = {
   general: ['Make yourself at home.', 'The little details that make Athena part of your day.'],
@@ -21,6 +22,10 @@ const metadata: Record<string, [string, string]> = {
   shortcuts: ['Always within reach.', 'A familiar gesture is all it takes.'],
   privacy: ['Your desktop. Your trust.', 'A quiet companion should respect your space.'],
   about: ['Small presence. Big ideas.', 'Your intelligent companion, alive on your desktop.'],
+}
+const robotActionLabels: Partial<Record<typeof IDLE_ACTIONS[number], string>> = {
+  sitting: 'Nap and wake up', wave: 'Wave and wink', 'front-flip': 'Turn upside down',
+  'back-flip': 'Reverse flip', 'happy-pose': 'Laugh and celebrate', bow: 'Friendly bow',
 }
 export function SettingsPage({ page }: { page: string }) {
   const { snapshot, update, command } = useAthena()
@@ -60,6 +65,12 @@ export function SettingsPage({ page }: { page: string }) {
       </div>
     </Section>}
     {page === 'appearance' && <>
+      <Section title="Application theme">
+        <SettingRow title="Appearance mode"><AppearanceSelect /></SettingRow>
+      </Section>
+      <Section title="Avatars">
+        {toggle('vroidAvatarsEnabled', 'Enable VRoid Avatars', 'Allow custom VRoid and compatible VRM models to be uploaded and used as your floating companion.')}
+      </Section>
       <Section title={`${name} · Presence`} description="A good companion never takes up too much space."><div className="slider-row"><Slider label={`${name} size`} value={s.size} min={80} max={400} unit=" px" onChange={(size) => void update({ size })} ends={['80 px · Tiny', '400 px · Room to shine']} /></div>
         <div className="slider-row"><Slider label="Glow intensity" value={s.glowIntensity} min={0} max={2} step={0.05} onChange={(glowIntensity) => void update({ glowIntensity })} ends={['Subtle', 'Radiant']} /></div>
         <div className="slider-row"><Slider label="Particles" value={s.particleIntensity} min={0} max={1} step={0.05} onChange={(particleIntensity) => void update({ particleIntensity })} ends={['None', 'A little stardust']} /></div>
@@ -94,7 +105,10 @@ export function SettingsPage({ page }: { page: string }) {
       {isVrmAvatar(s.avatarVariant) ? <VroidActionSettings /> : <Section title="Random actions" description="Little moments of personality while resting at an enabled stop. Actions pause for flight, dragging and interaction.">
         {toggle('randomActions', 'Random Actions', 'Let Athena occasionally wave, stretch, or play while idle.')}
         <div className="slider-row"><Slider label="Action interval" value={s.actionIntervalSeconds} min={10} max={300} unit=" seconds" disabled={!s.randomActions} onChange={(actionIntervalSeconds) => void update({ actionIntervalSeconds })} ends={['10 sec', '5 min']} /><p className="card-description">Wait time after arriving or finishing an action. A due flight lets a short action finish first.</p></div>
-        {IDLE_ACTIONS.map((id) => <SettingRow key={id} title={ACTION_DEFINITIONS[id].label}><Toggle label={ACTION_DEFINITIONS[id].label} checked={s.enabledActions.includes(id)} onChange={(enabled) => void update({ enabledActions: enabled ? [...s.enabledActions, id] : s.enabledActions.filter((value) => value !== id) })} /></SettingRow>)}
+        {IDLE_ACTIONS.map((id) => {
+          const label = (s.avatarVariant === 'classic' && robotActionLabels[id]) || ACTION_DEFINITIONS[id].label
+          return <SettingRow key={id} title={label}><Toggle label={label} checked={s.enabledActions.includes(id)} onChange={(enabled) => void update({ enabledActions: enabled ? [...s.enabledActions, id] : s.enabledActions.filter((value) => value !== id) })} /></SettingRow>
+        })}
         {s.enabledActions.length === 0 && <p className="card-description" role="status">All actions are off. Athena will rest quietly.</p>}
       </Section>}
       <Section title="A place to call home" description="Athena stays inside the usable display area, clear of the Dock and menu bar."><SettingRow title="Floating monitor" description="Automatic wandering stays on one display."><CustomSelect ariaLabel="Floating monitor" value={s.monitorMode} options={[{ value: 'current', label: 'Current display' }, { value: 'primary', label: 'Primary display' }, { value: 'selected', label: 'Selected display' }]} onChange={(monitorMode) => void update({ monitorMode: monitorMode as Settings['monitorMode'] })} /></SettingRow>

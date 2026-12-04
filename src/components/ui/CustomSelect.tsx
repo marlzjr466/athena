@@ -1,5 +1,5 @@
-import { Check, ChevronDown } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { Check, ChevronDown, type LucideIcon } from 'lucide-react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { anchorIsVisible, computePopoverPosition, getPopoverBounds, type PopoverPosition } from '../../features/chat/AnchoredPopover'
 
@@ -8,18 +8,32 @@ export interface CustomSelectOption {
   label: string
   disabled?: boolean
   description?: string
+  icon?: LucideIcon
+}
+
+export function SelectTrigger({ children, icon: Icon, iconOnly = false, role = 'combobox', ...props }: Omit<ComponentPropsWithRef<'button'>, 'className' | 'type'> & {
+  icon?: LucideIcon
+  iconOnly?: boolean
+}) {
+  return <button type="button" role={role} aria-haspopup="listbox" {...props}
+    className={iconOnly ? 'custom-select-trigger icon-button' : 'custom-select-trigger'}>
+    {Icon && <Icon size={17} aria-hidden="true" />}
+    {!iconOnly && <><span>{children}</span><ChevronDown size={15} className="custom-select-chevron" aria-hidden="true" /></>}
+  </button>
 }
 
 const DEFAULT_MENU_MAX_HEIGHT = 260
 
-export function CustomSelect({ ariaLabel, value, options, onChange, disabled = false, className = '', menuPlacement = 'auto' }: {
+export function CustomSelect({ ariaLabel, value, options, onChange, disabled = false, className = '', menuClassName = '', menuPlacement = 'auto', iconOnly = false }: {
   ariaLabel: string
   value: string
   options: CustomSelectOption[]
   onChange?(value: string): void
   disabled?: boolean
   className?: string
+  menuClassName?: string
   menuPlacement?: 'up' | 'down' | 'auto'
+  iconOnly?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
@@ -28,6 +42,7 @@ export function CustomSelect({ ariaLabel, value, options, onChange, disabled = f
   const [menuContext, setMenuContext] = useState('')
   const root = useRef<HTMLDivElement>(null)
   const menu = useRef<HTMLDivElement>(null)
+  const menuId = useId()
   const hoverClose = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const enabled = options.filter((option) => !option.disabled)
   const selected = options.find((option) => option.value === value)
@@ -109,24 +124,26 @@ export function CustomSelect({ ariaLabel, value, options, onChange, disabled = f
   const keyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault(); show()
+      event.preventDefault()
+      if (!open || !iconOnly) show()
+      if (!open && iconOnly) return
       const direction = event.key === 'ArrowDown' ? 1 : -1
       setActive((current) => (current + direction + enabled.length) % enabled.length)
     } else if ((event.key === 'Enter' || event.key === ' ') && open) {
       event.preventDefault(); if (enabled[active]) choose(enabled[active].value)
     }
   }
-  return <div ref={root} className={`custom-select ${open && position?.placement === 'above' ? 'opens-up' : ''} ${open ? 'is-open' : ''} ${className}`} onMouseEnter={show} onMouseLeave={closeAfterHover} onFocus={show} onBlur={(event) => {
+  return <div ref={root} className={`custom-select ${open && position?.placement === 'above' ? 'opens-up' : ''} ${open ? 'is-open' : ''} ${className}`} onMouseEnter={iconOnly ? undefined : show} onMouseLeave={iconOnly ? undefined : closeAfterHover} onFocus={iconOnly ? undefined : show} onBlur={(event) => {
     const target = event.relatedTarget as Node | null
     if (!event.currentTarget.contains(target) && !menu.current?.contains(target)) setOpen(false)
   }}>
-    <button type="button" role="combobox" className="custom-select-trigger" aria-label={ariaLabel} title={selected?.description ? `${selected.label}\n${selected.description}` : selected?.label} aria-haspopup="listbox" aria-expanded={open} value={value} disabled={disabled} onClick={() => open ? setOpen(false) : show()} onChange={(event) => { const next = event.currentTarget.value; if (next && options.some((option) => option.value === next)) choose(next) }} onKeyDown={keyDown}>
-      <span>{selected?.label ?? 'Select'}</span><ChevronDown size={15} aria-hidden="true" />
-    </button>
-    {open && createPortal(<div className={`custom-select-portal-context ${menuContext}`} onMouseEnter={() => clearTimeout(hoverClose.current)} onMouseLeave={closeAfterHover}>
-      <div ref={menu} className="custom-select-menu" role="listbox" aria-label={`${ariaLabel} options`} style={{ position: 'fixed', top: position?.top ?? 0, left: position?.left ?? 0, width: position?.width, minWidth: triggerWidth ? Math.min(triggerWidth, position?.width ?? triggerWidth) : undefined, maxHeight: position?.maxHeight, overflowY: position?.scrollable ? 'auto' : 'visible', visibility: position ? 'visible' : 'hidden' }}>
-        {options.map((option) => <button type="button" role="option" aria-selected={option.value === value} title={option.description ? `${option.label}\n${option.description}` : option.label} className={option.value === value ? 'selected' : ''} key={option.value} disabled={option.disabled} onMouseEnter={() => { const next = enabled.findIndex((item) => item.value === option.value); if (next >= 0) setActive(next) }} onClick={() => choose(option.value)}>
-          <span>{option.label}</span>{option.value === value && <Check size={14} aria-hidden="true" />}
+    <SelectTrigger icon={selected?.icon} iconOnly={iconOnly} aria-label={ariaLabel} aria-description={iconOnly ? selected?.label : undefined} title={selected?.description ? `${selected.label}\n${selected.description}` : selected?.label} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? menuId : undefined} aria-activedescendant={open && iconOnly && enabled[active] ? `${menuId}-${enabled[active].value}` : undefined} value={value} disabled={disabled} onClick={() => open ? setOpen(false) : show()} onChange={(event) => { const next = event.currentTarget.value; if (next && options.some((option) => option.value === next)) choose(next) }} onKeyDown={keyDown}>
+      {selected?.label ?? 'Select'}
+    </SelectTrigger>
+    {open && createPortal(<div className={`custom-select-portal-context ${menuContext}`} onMouseEnter={() => clearTimeout(hoverClose.current)} onMouseLeave={iconOnly ? undefined : closeAfterHover}>
+      <div ref={menu} id={menuId} className={`custom-select-menu ${menuClassName}`} role="listbox" aria-label={`${ariaLabel} options`} style={{ position: 'fixed', top: position?.top ?? 0, left: position?.left ?? 0, width: position?.width, minWidth: triggerWidth ? Math.min(triggerWidth, position?.width ?? triggerWidth) : undefined, maxHeight: position?.maxHeight, overflowY: position?.scrollable ? 'auto' : 'visible', visibility: position ? 'visible' : 'hidden' }}>
+        {options.map(({ icon: Icon, ...option }) => <button type="button" role="option" id={`${menuId}-${option.value}`} aria-selected={option.value === value} title={option.description ? `${option.label}\n${option.description}` : option.label} className={option.value === value ? 'selected' : ''} data-active={iconOnly && enabled[active]?.value === option.value ? '' : undefined} key={option.value} tabIndex={iconOnly ? -1 : undefined} disabled={option.disabled} onMouseDown={iconOnly ? (event) => event.preventDefault() : undefined} onMouseEnter={() => { const next = enabled.findIndex((item) => item.value === option.value); if (next >= 0) setActive(next) }} onClick={() => choose(option.value)}>
+          {Icon && <Icon size={15} aria-hidden="true" />}<span>{option.label}</span>{option.value === value && <Check size={14} aria-hidden="true" />}
         </button>)}
       </div>
     </div>, document.body)}

@@ -113,6 +113,7 @@ select:active {
 .settings-disclosure-content { display: flow-root; min-width: 0; padding-bottom: 20px; }
 .settings-disclosure-content > .card-description { margin: 0 0 12px; line-height: 1.5; }
 .settings-disclosure-content > :last-child { margin-bottom: 0; }
+.authorized-applications-heading { margin: 16px 0 0; font-weight: 600; }
 
 .ai-context-settings,
 .generation-settings {

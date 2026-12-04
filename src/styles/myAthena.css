@@ -65,7 +65,7 @@
 .academy-benchmark-row strong { text-align: right; }
 .academy-benchmark-track { height: 7px; overflow: hidden; border-radius: 99px; background: var(--border); }
 .academy-benchmark-fill { height: 100%; border-radius: inherit; background: var(--accent); }
-.academy-benchmark-fill.regression { background: #da8f80; }
+.academy-benchmark-fill.regression { background: var(--starry-warning-surface, light-dark(var(--theme-warning-surface), #da8f80)); }
 .academy-manual-review { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 8px; }
 .academy-manual-review input { display: block; width: 100%; margin-top: 4px; padding: 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--raised); color: var(--text); }
 .academy-review-buttons { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }

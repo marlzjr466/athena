@@ -1,0 +1,256 @@
+/* Light palette for legacy colors. Their light-dark() defaults preserve the original Dark styling. */
+:root {
+  --theme-paper: #f9fcfe;
+  --theme-surface: #f3f8fb;
+  --theme-raised: #e8f2f7;
+  --theme-hover: #dcebf2;
+  --theme-selected: #d2eaf2;
+  --theme-text: #162a3b;
+  --theme-text-secondary: #354f63;
+  --theme-text-muted: #4e6577;
+  --theme-text-accent: #006b80;
+  --theme-text-on-color: #123649;
+  --theme-border: #c3d6e1;
+  --theme-border-strong: #92b3c1;
+  --theme-accent-border: #5399ad;
+  --theme-accent-fill: #a7dce8;
+  --theme-accent-hover: #bbe7f0;
+  --theme-success: #17614a;
+  --theme-success-surface: #e1f2e9;
+  --theme-success-border: #86b8a6;
+  --theme-warning: #80500f;
+  --theme-warning-surface: #faf0d9;
+  --theme-warning-border: #caa167;
+  --theme-danger: #a33143;
+  --theme-danger-surface: #fae7e8;
+  --theme-danger-border: #cf8f97;
+  --theme-purple: #5b43a0;
+  --theme-purple-surface: #ebe7f7;
+  --theme-purple-border: #ab9acb;
+  --theme-shadow: #2c5972;
+  --theme-scrim: #344d62;
+  --theme-control-color: #007389;
+  --theme-control-ink: #fff;
+  --chat-composer-bg: #141f2c;
+  --chat-user-bg: #0d151f;
+  --chat-user-border: #263748;
+  --companion-panel-border: #2f5267;
+}
+
+:root[data-appearance='light'] {
+  color-scheme: light;
+  --bg: #ecf3f8;
+  --surface: var(--theme-paper);
+  --raised: var(--theme-raised);
+  --glass: #f5fafdde;
+  --text: var(--theme-text);
+  --muted: var(--theme-text-secondary);
+  --faint: var(--theme-text-muted);
+  --accent: var(--theme-text-accent);
+  --blue: #00749f;
+  --cyan: var(--theme-text-accent);
+  --border: var(--theme-border);
+  --text-primary: var(--theme-text);
+  --text-secondary: var(--theme-text-secondary);
+  --border-subtle: var(--theme-border);
+  --bg-elevated: var(--theme-raised);
+  --color-void: var(--bg);
+  --color-surface: var(--surface);
+  --color-accent: var(--accent);
+  --color-cyan: var(--cyan);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --chat-composer-bg: #f8fcfe;
+  --chat-user-bg: #dbe9f2;
+  --chat-user-border: #b2cbd9;
+  --companion-panel-border: var(--theme-border);
+  --chat-code-header-bg: #d8e9f2;
+  --chat-code-title: #005b70;
+  --chat-code-header-weight: 650;
+}
+
+/* Starry pairs the near-black sky with champagne accents. */
+:root[data-appearance='starry'] {
+  --bg: #040404;
+  --surface: #080808;
+  --raised: #101010;
+  --glass: #080808db;
+  --accent: #c9b892;
+  --cyan: var(--accent);
+  --blue: var(--accent);
+  --text: #f5f5f5;
+  --muted: #a3a3a3;
+  --faint: #909090;
+  --border: #1b1b1b;
+  --text-primary: var(--text);
+  --text-secondary: var(--muted);
+  --border-subtle: var(--border);
+  --bg-elevated: var(--raised);
+  --starry-paper: var(--surface);
+  --starry-surface: #0b0b0b;
+  --starry-raised: var(--raised);
+  --starry-hover: #171717;
+  --starry-selected: #231e16;
+  --starry-session-selected: #33291c;
+  --starry-selection-bg: #665637;
+  --starry-text: var(--text);
+  --starry-text-secondary: var(--muted);
+  --starry-text-muted: var(--faint);
+  --starry-text-accent: var(--accent);
+  --starry-text-on-color: #211a0e;
+  --starry-border: #242424;
+  --starry-border-strong: #363636;
+  --starry-accent-border: #897450;
+  --starry-accent-fill: var(--accent);
+  --starry-accent-hover: #e9d9b6;
+  --starry-accent-glow: color-mix(in srgb, var(--accent) 33%, transparent);
+  --starry-soft-glow: color-mix(in srgb, var(--accent) 10%, transparent);
+  --starry-success-surface: #0d1a14;
+  --starry-warning-surface: #201a11;
+  --starry-danger-surface: #271519;
+  --starry-purple-surface: #14131a;
+  --starry-ink-dark: #080808;
+  --starry-navigation: #080808f2;
+  --starry-header: #0a0909ed;
+  --chat-composer-bg: #161616;
+  --chat-user-bg: #0c0c0c;
+  --chat-user-border: #292929;
+  --companion-panel-border: var(--border);
+  --starry-nebula: radial-gradient(ellipse 57% 54% at 50% 11%, #1e1a15, transparent 77%),
+    radial-gradient(ellipse 29% 57% at 14% 19%, #171510, transparent 87%),
+    radial-gradient(ellipse 44% 64% at 84% 68%, #0d0c09, transparent 73%);
+  --starry-preview: radial-gradient(ellipse 67% 55% at 47% 46%, #1e1a158c, transparent 81%),
+    radial-gradient(ellipse 54% 40% at 57% 76%, #261f15b8, transparent 82%);
+  background-image: var(--starry-nebula);
+  --color-void: var(--bg);
+  --color-surface: var(--surface);
+  --color-accent: var(--accent);
+  --color-cyan: var(--cyan);
+}
+
+.app-starfield {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.control-center { position: relative; }
+.header-appearance.custom-select { width: auto; min-width: 0; }
+.header-appearance .custom-select-trigger.icon-button {
+  min-height: 0;
+  background: transparent;
+  border: 0;
+  padding: 6px;
+  border-radius: 5px;
+}
+.header-appearance .custom-select-trigger svg { color: currentColor; }
+.header-appearance .custom-select-trigger:hover,
+.header-appearance.is-open .custom-select-trigger {
+  background: var(--starry-hover, light-dark(var(--theme-hover), #1b2a37));
+  color: var(--accent);
+}
+.header-appearance.custom-select .custom-select-trigger:focus-visible,
+.header-microphone:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.appearance-menu { min-width: 148px; }
+.appearance-menu [role='option'][data-active] {
+  color: var(--text);
+  background: var(--starry-hover, light-dark(var(--theme-hover), #153141));
+}
+
+[data-appearance='light'] .sidebar { background-color: var(--theme-paper); }
+[data-appearance='light'] .topbar { background-color: var(--theme-surface); }
+[data-appearance='light'] .topbar .status-dot,
+[data-appearance='light'] .showcase-live .status-dot { background: var(--theme-success); }
+[data-appearance='light'] :is(.button.primary, .chat-send, .chat-form > button) {
+  color: var(--theme-control-ink);
+  background: var(--theme-control-color);
+  border-color: var(--theme-control-color);
+}
+[data-appearance='light'] :is(.button.primary, .chat-send, .chat-form > button):hover:not(:disabled) {
+  background: var(--accent);
+}
+[data-appearance='light'] :is(.toggle.is-on, .cursor-picker-switch[aria-checked='true']) {
+  background: var(--theme-control-color);
+  border-color: var(--theme-control-color);
+}
+[data-appearance='light'] :is(.toggle:not(.is-on) > span, .cursor-picker-switch:not([aria-checked='true'])::after) {
+  background: var(--theme-text-muted);
+}
+[data-appearance='light'] :is(.toggle.is-on > span, .cursor-picker-switch[aria-checked='true']::after) {
+  background: var(--theme-paper);
+}
+[data-appearance='light'] :is(.nav-item.active, .nav-subitem.active) { color: var(--accent); }
+[data-appearance='light'] :is(button, input, select, textarea):disabled { color: var(--theme-text-muted); }
+[data-appearance='light'] :is(.custom-select-trigger, .chat-action):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+[data-appearance='light'] .companion-avatar-section[data-robot='true'],
+[data-appearance='starry'] .companion-avatar-section[data-robot='true'] { background: transparent; }
+[data-appearance='light'] :is(.companion-avatar-section, .showcase-panel) {
+  box-shadow: 0 16px 40px color-mix(in srgb, var(--theme-shadow) 12%, transparent);
+}
+[data-appearance='light'] .companion-avatar-section[data-robot='true'] .showcase-preview {
+  background: radial-gradient(ellipse at 50% 52%, #a8cbdc 0%, #c8e2ef 47%, transparent 75%),
+    linear-gradient(145deg, #f2faff, #d7eaf4 85%);
+}
+[data-appearance='light'] .companion-avatar-section[data-robot='true'] .showcase-preview::before {
+  background: linear-gradient(90deg, transparent, #007b9738, transparent) center calc(50% + var(--floor-offset, 28%)) / 82% 1px no-repeat;
+}
+[data-appearance='light'] .showcase-floor {
+  background: radial-gradient(ellipse closest-side, #138aac50, #239eb426 44%, transparent 100%);
+}
+
+[data-appearance='starry'] .sidebar { background-color: var(--starry-navigation); }
+[data-appearance='starry'] .topbar { background-color: var(--starry-header); }
+[data-appearance='starry'] .logo {
+  color: #77d7ed;
+  border-color: #377685;
+}
+[data-appearance='starry'] :is(.nav-item.active, .nav-subitem.active) {
+  background: var(--starry-selected);
+  box-shadow: inset 0 0 0 1px var(--starry-accent-border);
+  color: var(--text);
+}
+[data-appearance='starry'] :is(.nav-item.active, .nav-subitem.active) svg { color: var(--accent); }
+[data-appearance='starry'] :is(.connection-status .status-dot, .showcase-live .status-dot) { background: #16b683; }
+[data-appearance='starry'] .appearance-menu [data-active] { background: var(--starry-hover); }
+[data-appearance='starry'] .conversation-entry.selected {
+  background: var(--starry-session-selected);
+  box-shadow: inset 2px 0 var(--accent), inset 0 0 0 1px var(--starry-accent-border);
+}
+[data-appearance='starry'] .conversation-entry.selected .conversation-select { background: transparent; }
+[data-appearance='starry'] :is(.settings-card, .feature-card, .showcase-panel) {
+  background: var(--glass);
+}
+[data-appearance='starry'] :is(
+  .custom-select-trigger,
+  .custom-select-menu, .chat-preview-modal, .model-dialog
+) {
+  background: var(--surface);
+}
+[data-appearance='starry'] :is(.custom-select-menu, .unified-model-menu, .cursor-picker-models, .cursor-picker-parameters) {
+  box-shadow: none;
+}
+[data-appearance='starry'] .ai-chat { --chat-code-bg: var(--starry-ink-dark); }
+[data-appearance='starry'] .companion-avatar-section[data-robot='true'] .showcase-preview { background: var(--starry-preview); }
+[data-appearance='starry'] .companion-avatar-section[data-robot='true'] .showcase-preview::before {
+  background: radial-gradient(ellipse at 50% 49%, transparent 38%, #040404a6);
+}
+[data-appearance='starry'] .showcase-floor {
+  background:
+    radial-gradient(ellipse closest-side, var(--starry-accent-glow), transparent 88%) center / 55% 20% no-repeat,
+    radial-gradient(ellipse closest-side, var(--starry-soft-glow), transparent 95%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-surface='control']:not([data-reduced-appearance-motion]) {
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+  :root[data-surface='control']:not([data-reduced-appearance-motion]) :is(
+    .sidebar, .topbar, .settings-card, .feature-card, .ai-chat-composer, .chat-message,
+    .chat-code, .custom-select-menu, .custom-select-trigger, .showcase-panel
+  ) {
+    transition: background-color 180ms ease, border-color 180ms ease, color 160ms ease;
+  }
+}
