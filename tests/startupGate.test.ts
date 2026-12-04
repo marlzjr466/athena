@@ -39,7 +39,7 @@ describe('startup presentation and readiness gate', () => {
     expect(f.complete).toHaveBeenCalledOnce()
   })
   it('bypasses a failed splash while still waiting for the application', () => {
-    const f = fixture(); f.gate.skipUnavailableSplash()
+    const f = fixture(); f.gate.skipPresentation()
     vi.advanceTimersByTime(7000)
     expect(f.complete).not.toHaveBeenCalled()
     f.gate.mainReady(); vi.runOnlyPendingTimers()

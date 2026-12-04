@@ -11,7 +11,7 @@ body { margin: 0; overflow: hidden; }
 .splash-orbit::after { content: ''; position: absolute; width: 5px; height: 5px; background: #8eedff; border-radius: 50%; left: 14%; top: 15%; box-shadow: 0 0 20px 5px #55d8ff40; }
 .orbit-inner { width: 47vw; height: 47vw; left: 46.5%; top: 14%; border-style: dashed; border-color: #78d2f410; transform: rotate(22deg) scaleX(.72); }
 .playing .splash-orbit { animation: orbit-in 3s .5s ease-out forwards; }
-.splash-floor { position: absolute; width: 56%; height: 14%; right: 1%; bottom: 7%; border-radius: 50%; background: radial-gradient(ellipse, #63caff20 0, #326aa813 25%, #326aa806 42%, transparent 68%); filter: blur(8px); opacity: 0; }
+.splash-floor { position: absolute; width: 43%; height: 11%; right: 7%; bottom: 20%; border-radius: 50%; background: radial-gradient(ellipse, #63caff20 0, #326aa813 25%, #326aa806 42%, transparent 68%); filter: blur(8px); opacity: 0; }
 .playing .splash-floor { animation: atmosphere 2s 1.5s ease-out forwards; }
 .splash-header, .splash-footer { position: absolute; left: 6.5%; right: 6.5%; z-index: 7; display: flex; align-items: center; color: #8baab9; font-size: 10px; letter-spacing: .25em; }
 .splash-header { top: 6%; gap: 14px; }

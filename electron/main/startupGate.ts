@@ -30,7 +30,7 @@ export class StartupGate {
 
   mainReady(): void { this.ready = true; this.reconcile() }
 
-  skipUnavailableSplash(): void {
+  skipPresentation(): void {
     if (this.disposed || this.exiting) return
     clearTimeout(this.introTimer)
     this.skipped = true; this.presented = true; this.elapsed = true

@@ -38,25 +38,26 @@ vi.mock('electron', async () => {
 
 beforeEach(() => { vi.useFakeTimers(); mock.windows.length = 0; mock.handlers.clear(); mock.quit.mockClear() })
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); (ipcMain as unknown as EventEmitter).removeAllListeners() })
-function fixture() {
-  const fail = vi.fn(), reveal = vi.fn(), finished = vi.fn()
+function fixture(showIntro = true) {
+  const fail = vi.fn(), reveal = vi.fn(), finished = vi.fn(), markPresented = vi.fn()
   const startup = new StartupSplash(undefined, fail)
-  startup.create()
-  const splash = mock.windows[0]
+  startup.create(showIntro, markPresented)
+  const splash = showIntro ? mock.windows[0] : undefined
   const control = new BrowserWindow({})
   void control.loadURL('athena://renderer/index.html?surface=control')
   startup.bindControl(control, reveal, finished)
   const paint = () => ipcMain.emit(STARTUP_IPC.ready, { sender: control.webContents, senderFrame: control.webContents.mainFrame })
-  return { startup, splash, control, fail, reveal, finished, paint }
+  return { startup, splash, control, fail, reveal, finished, paint, markPresented }
 }
 
 describe('native splash lifecycle', () => {
   it('creates one sandboxed splash and waits for native paint, connected UI, and services', () => {
-    const f = fixture(); f.startup.create()
+    const f = fixture(); f.startup.create(true, f.markPresented)
     expect(mock.windows).toHaveLength(2)
     expect(f.splash.options.webPreferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false })
     f.splash.emit('ready-to-show')
     expect(f.splash.show).toHaveBeenCalledOnce()
+    expect(f.markPresented).toHaveBeenCalledOnce()
     f.paint(); f.startup.servicesReady()
     vi.advanceTimersByTime(6000)
     expect(f.reveal).not.toHaveBeenCalled()
@@ -73,6 +74,18 @@ describe('native splash lifecycle', () => {
     expect(ipcMain.listenerCount(STARTUP_IPC.ready)).toBe(0)
     expect(mock.handlers.size).toBe(0)
     expect(vi.getTimerCount()).toBe(0)
+  })
+  it('creates only the workspace for a returning launch and shows it as soon as it is ready', () => {
+    const f = fixture(false)
+    expect(mock.windows).toEqual([f.control])
+    expect(mock.handlers.has(STARTUP_IPC.state)).toBe(false)
+    f.control.emit('ready-to-show')
+    f.startup.servicesReady()
+    expect(f.reveal).not.toHaveBeenCalled()
+    f.paint(); vi.advanceTimersByTime(0)
+    expect(f.reveal).toHaveBeenCalledOnce()
+    expect(f.finished).toHaveBeenCalledOnce()
+    expect(f.markPresented).not.toHaveBeenCalled()
   })
   it('rejects readiness messages from other windows and child frames', () => {
     const f = fixture(); f.splash.emit('ready-to-show'); f.control.emit('ready-to-show'); f.startup.servicesReady()

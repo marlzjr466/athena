@@ -31,8 +31,12 @@ export class StartupSplash {
     })
   }
 
-  create(): void {
+  create(showIntro: boolean, markPresented: () => void): void {
     if (this.window || !this.active) return
+    if (!showIntro) {
+      this.gate.skipPresentation()
+      return
+    }
     const window = this.window = new BrowserWindow({
       width: 1240, height: 860, show: false, frame: false, resizable: false,
       title: 'Athena — Starting', backgroundColor: '#050810',
@@ -53,6 +57,7 @@ export class StartupSplash {
     window.once('ready-to-show', () => {
       if (!this.active || window.isDestroyed()) return
       window.show()
+      markPresented()
       this.state.startedAt = Date.now()
       this.stage('intro')
       this.gate.present()
@@ -118,7 +123,7 @@ export class StartupSplash {
     if (!this.active) return
     log('startup.splash_unavailable')
     if (this.window && !this.window.isDestroyed()) this.window.destroy()
-    this.gate.skipUnavailableSplash()
+    this.gate.skipPresentation()
   }
   private fatal(message: string): void {
     if (!this.active) return
