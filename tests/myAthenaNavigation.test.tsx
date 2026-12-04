@@ -4,7 +4,7 @@ import type { Snapshot } from '../shared/contracts'
 import { defaultSettings } from '../shared/settings'
 import { useAthena } from '../src/store/athenaStore'
 
-const api = vi.hoisted(() => ({ getLocalStatus: vi.fn(), onLocalProgress: vi.fn(), getAcademy: vi.fn(), academyCommand: vi.fn(), getLocalVoiceStatus: vi.fn(), manageLocalVoice: vi.fn(), onLocalVoiceProgress: vi.fn(), onLocalVoicePlaybackStopped: vi.fn() }))
+const api = vi.hoisted(() => ({ onAutomationPreview: () => () => {}, getLocalStatus: vi.fn(), onLocalProgress: vi.fn(), getAcademy: vi.fn(), academyCommand: vi.fn(), getLocalVoiceStatus: vi.fn(), manageLocalVoice: vi.fn(), onLocalVoiceProgress: vi.fn(), onLocalVoicePlaybackStopped: vi.fn() }))
 vi.mock('../src/services/desktop', () => ({ desktop: api, isDesktop: true }))
 vi.mock('../src/features/athena/CompanionPage', () => ({ CompanionPage: () => <div>Companion route</div> }))
 vi.mock('../src/features/chat/ChatView', () => ({ ChatView: () => <div>Online conversation route</div> }))
@@ -25,16 +25,25 @@ beforeEach(() => {
 })
 
 describe('My Athena navigation', () => {
-  it('nests Meeting Intelligence under My Athena and applies the shared page spacing',async()=>{
+  it('opens My Notes directly with one meeting switch and a new-note action',async()=>{
     render(<ControlCenter />)
-    fireEvent.click(screen.getByRole('button',{name:'My Athena'}))
-    const submenu=screen.getByRole('group',{name:'My Athena pages'})
-    fireEvent.click(within(submenu).getByRole('button',{name:'Meeting Intelligence'}))
-    const heading=await screen.findByRole('heading',{name:'Meeting Intelligence'})
-    expect(heading.closest('.settings-page')).toHaveClass('meeting-page-shell')
-    expect(screen.getByRole('button',{name:'My Athena'})).toHaveAttribute('aria-current','page')
-    expect(screen.getByText('My Athena / Meeting Intelligence')).toBeInTheDocument()
-    expect(screen.getByRole('combobox',{name:'Meeting template'}).tagName).toBe('BUTTON')
+    const myAthena=screen.getByRole('button',{name:'My Athena'})
+    const meetings=within(screen.getByRole('navigation',{name:'Main navigation'})).getByRole('button',{name:'My Notes'})
+    expect(myAthena).toHaveAttribute('aria-expanded','false')
+    expect(meetings.closest('#my-athena-submenu')).toBeNull()
+    fireEvent.click(meetings)
+    const heading=await screen.findByRole('heading',{name:'My Notes'})
+    expect(heading.closest('section')).toHaveClass('my-notes')
+    expect(meetings).toHaveAttribute('aria-current','page')
+    expect(myAthena).toHaveAttribute('aria-expanded','false')
+    expect(myAthena).not.toHaveAttribute('aria-current')
+    expect(screen.getByRole('banner')).toHaveTextContent('My Notes')
+    expect(useAthena.getState().page).toBe('meetings')
+    const page=screen.getByRole('region',{name:'My Notes'})
+    expect(within(page).getByRole('button',{name:'New note'})).toBeInTheDocument()
+    expect(within(page).getAllByRole('switch')).toHaveLength(1)
+    expect(within(page).getByRole('switch',{name:'Live meeting notes'})).toHaveAttribute('aria-checked','false')
+    expect(within(page).queryByRole('combobox')).not.toBeInTheDocument()
   })
   it('removes the neural Local Voice page and retains ordinary Voice settings', async () => {
     render(<ControlCenter />)

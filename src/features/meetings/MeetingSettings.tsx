@@ -16,10 +16,10 @@ export function MeetingSettings({session:s,snapshot,devices,models,section,comma
     <details open={section==='audio'}><summary>Audio & recording</summary><div className="meeting-setting-fields">
       <label><input type="checkbox" checked={p.microphone} onChange={e=>patch({microphone:e.target.checked})}/>My microphone</label>
       <CustomSelect menuPlacement="auto" ariaLabel="Microphone device" value={p.deviceId} onChange={deviceId=>patch({deviceId})} options={[{value:'default',label:'Default microphone'},...devices.filter(d=>d.deviceId&&d.deviceId!=='default').map(d=>({value:d.deviceId,label:d.label||'Microphone'}))]}/>
-      <label><input type="checkbox" checked={p.system} onChange={e=>patch({system:e.target.checked,systemSource:''})}/>Meeting audio from other apps</label>
-      <small>Uses native system audio, including headphone output where supported. Other apps playing audio may also be recorded.</small>
-      <label><input type="checkbox" checked={p.retainAudio} onChange={e=>patch({retainAudio:e.target.checked})}/>Save audio with this meeting</label>
-      <small>Transcription stays local. Failed audio chunks remain available for retry until deleted.</small>
+      {!s.awareness&&<><label><input type="checkbox" checked={p.system} onChange={e=>patch({system:e.target.checked,systemSource:''})}/>Meeting audio from other apps</label>
+      <small>Uses native system audio, including headphone output where supported. Other apps playing audio may also be recorded.</small></>}
+      {(!s.awareness||p.transcription==='local')&&<label><input type="checkbox" checked={p.retainAudio} onChange={e=>patch({retainAudio:e.target.checked})}/>Save audio with this meeting</label>}
+      <small>{s.awareness?'Local audio clips are retained only when you enable saving.':'Local transcription keeps failed clips available for retry.'}</small>
       <details><summary>Advanced transcription</summary><div className="meeting-setting-fields">
         <label><input type="checkbox" checked={p.partialTranscripts} onChange={e=>patch({partialTranscripts:e.target.checked})}/>Show early transcript previews</label><small>Updates after three seconds when the speech engine is available. Final wording may change.</small>
         <label>Recognition language<input key={`${s.id}-language`} defaultValue={p.language} placeholder="auto, en, es…" onBlur={e=>{if(/^(auto|[a-z]{2,3})$/.test(e.target.value))patch({language:e.target.value});else e.target.value=p.language}}/></label>

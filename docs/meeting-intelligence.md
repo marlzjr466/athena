@@ -1,4 +1,42 @@
-# Meeting Intelligence implementation checkpoint
+# My Notes and floating Athena
+
+Ask floating Athena to take notes during a call, pause or stop listening, explain a slide, recap the discussion or write the minutes. For example, “Athena, take notes for my Teams meeting” starts source selection. You can ask for just the other participants or include your own voice. A spoken request to open your meeting notes only opens the notebook.
+
+**My Notes** opens from the main sidebar, floating companion menu or macOS menu bar. Select the compose icon to create a note. The title and Markdown text save as you type. Choose the checkmark to read the formatted note, or the pencil to edit it again. Use the actions menu to pin a note, download the Markdown source or save a formatted PDF. Personal notes and Athena’s meeting notes share the same list, grouped by date.
+
+The **Live meeting notes** switch lets floating Athena offer to take notes when a conferencing app produces audio or a browser uses both audio input and output. A browser still asks you to select the exact meeting tab. Turning it off ends active floating meeting capture and finalizes the note. You can also ask for notes during an individual call by voice. The page can stay closed throughout the meeting. A direct question brings its answer to the existing floating panel while you keep working.
+
+### Starting and stopping
+
+Athena identifies the named application or an unambiguous running conferencing app. When several match, it asks which one you mean. Opening Teams alone does not begin capture. Before listening, floating Athena identifies the source, transcription service and retention choice. After informing participants, confirm in your own words. The same request also has a **Start taking notes** action in the floating panel. Either choice approves the disclosed source once. macOS may ask for recording permissions. For browser meetings the browser also asks you to share the exact tab and include audio. A resumed browser capture may require choosing that tab again.
+
+On macOS, the desktop source uses a private, nonmuting Core Audio process tap on supported systems, with a scoped ScreenCaptureKit fallback. Remote participant audio is independent of speaker volume in the room. The optional microphone follows Athena’s audio routing. Speaker labels distinguish your microphone from the meeting app. Application audio can contain several participants under that label. [Apple Core Audio taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
+
+A small indicator on floating Athena shows active listening. Ask whether Athena is receiving meeting audio for a signal check. Listening continues when you change pages or hide the main window. Silent mode suppresses Athena’s spoken replies and keeps participant speech out of the command input. An intentional wake phrase addresses the companion. Passive wake pauses when participant sound overlaps the microphone or before a participant reference is available.
+
+### Notes and screen questions
+
+Athena updates local notes from finalized speech, with timestamps and source labels for decisions, action items and discussion. On stop, it writes meeting minutes and includes speech that finishes transcribing afterward. You can also ask for a summary or minutes during a call. Whisper transcribes locally by default. You can request OpenAI transcription when online, with explicit source-sharing consent and a verified key. Use a multilingual Whisper model for mixed English and Filipino. [OpenAI realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+
+During a native conference call, the floating start disclosure includes shared presentations. Athena samples an identifiable presentation area every 12 seconds, verifies its bounds again after capture, and uses on-device text recognition. Changes appear under Shared presentation in the meeting note, with timestamps. A live screen question can use the cropped image with a configured local vision model. Requests for audio-only notes skip the presentation watcher. The user can stop or resume following a presentation by voice. A missing or ambiguous presentation area leaves audio notes running. Browser meetings continue to support on-demand images from the tab the user selected.
+
+### Storage
+
+Athena keeps personal notes and retained meeting notes encrypted on this Mac. Asking for temporary meeting notes keeps those notes and any edits in memory for the current run. Floating meeting capture keeps raw audio off and uses a temporary working transcript. A saved notebook contains generated notes and requested answers, including any quoted evidence they contain. Ask floating Athena for previous notes by meeting title or date. Deleting a saved meeting through the companion requires confirmation.
+
+### Verification on this Mac
+
+In the signed app, spoken fixture requests through floating Athena proposed a source, accepted a separate spoken confirmation, produced a summary and minutes, explained an independent slide showing revision 42 and Priya, and stopped capture. My Notes stayed closed throughout. A separate test created and edited notes, pinned one, reopened the app and checked both download formats. The Markdown download matched the editor source. A two-page tagged PDF preserved headings, checklist states, the table and the last item. In a retained meeting run, switching off Live meeting notes stopped capture. After restarting, My Notes displayed the minutes and slide answer from the encrypted note, and the temporary transcript directory had been removed.
+
+The signed app transcribed a private WebRTC tab with the microphone off and hardware output disabled on the test browser. It captured the selected tab’s Friday decision and Alex’s release-notes assignment while another tab spoke unrelated words. A separate microphone fixture and the participant stream received independent labels. Athena correctly read Friday and Alex from a private native presentation window. Another check opened the Core Audio process tap against a silent application and received PCM frames.
+
+The live work call was left untouched. Vendor-call verification with consenting Teams, Zoom and Google Meet participants, physical headset switching, prolonged sessions and live OpenAI transcription remain outstanding.
+
+## Original meeting recorder
+
+The November implementation notes below describe the original floating recorder, available from **Original meeting recorder** in the macOS menu bar. Existing saved sessions retain their original behavior.
+
+### November implementation checkpoint
 
 Implemented 2 November 2026. This is a working meeting foundation with native capture and analysis paths, **not completion of every requested advanced capability or certification of Windows/headset/conferencing compatibility**.
 
@@ -77,7 +115,7 @@ Vision models receive the chosen screenshot. Text-only models on macOS receive b
 
 The optional five-minute live session follows the display under the pointer every 30 seconds, skips busy requests, and stops on error, revocation, Safe Mode or meeting changes. Stopping live mode cancels an in-flight screen request. Cloud context still requires separate online authorization. Screenshots are retained only when explicitly enabled. Code/source attachments remain available without screenshot inference, and no meeting feature edits the originals.
 
-Meeting Intelligence is nested under **My Athena** and uses the same page padding as other settings pages. Both page and floating panel use the existing **CustomSelect**, with opt-in automatic menu placement for constrained panels. Recording setup has three short steps; advanced settings are grouped in collapsible sections.
+The macOS menu bar opens the original recorder separately. Both the page and the recorder use Athena’s existing select controls. Advanced settings are grouped in collapsible sections.
 
 ## Capture protection and platform evidence
 

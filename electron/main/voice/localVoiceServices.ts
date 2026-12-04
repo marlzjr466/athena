@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
@@ -21,20 +22,21 @@ async function whisperBinary(explicit?: string): Promise<string> {
 
 export class LocalWhisperTranscription implements TranscriptionService {
   constructor(private settings: () => Settings) {}
-  async transcribe(clip: VoiceClip, signal: AbortSignal, options?: { language?: string; binary?: string; model?: string }): Promise<string> {
+  async transcribe(clip: VoiceClip, signal: AbortSignal, options?: { language?: string; binary?: string; model?: string; vocabulary?:string; meetingRoot?:string }): Promise<string> {
     const selected = this.settings().localAI
     if (selected.speechEngine !== 'whisper-cli' && !options?.model) throw new ChatError('Local speech recognition is disabled in My Athena → Local AI setup → Local voice.')
     const binary = await whisperBinary(options?.binary)
     const model = options?.model || selected.speechModelPath
     if (!isAbsolute(model) || !(await stat(model).catch(() => null))?.isFile()) throw new ChatError('Select an existing local Whisper model file in My Athena → Local AI setup → Local voice.')
     if (clip.mimeType !== 'audio/wav') throw new ChatError('This recording could not be converted to local WAV audio. Please record again.')
-    const directory = await mkdtemp(join(tmpdir(), 'athena-whisper-'))
+    const directory=options?.meetingRoot ? join(options.meetingRoot,'.temporary-'+randomUUID()) : await mkdtemp(join(tmpdir(),'athena-whisper-'))
+    if(options?.meetingRoot)await mkdir(directory,{mode:0o700})
     try {
       const audioPath = join(directory, 'speech.wav'), outputPath = join(directory, 'transcript')
       await writeFile(audioPath, clip.bytes, { mode: 0o600 })
       // A smaller beam keeps short voice commands responsive and avoids
       // unnecessary sustained CPU use without changing the installed model.
-      await run(binary, ['-t', '4', '-bs', '3', '-m', model, '-f', audioPath, '-l', options?.language || 'en', '-nt', '-np', '-otxt', '-of', outputPath], { signal, timeout: 90_000, maxBuffer: 64 * 1024 })
+      await run(binary, ['-t', '4', '-bs', '3', '-m', model, '-f', audioPath, '-l', options?.language || 'en', ...(options?.vocabulary?['--prompt',options.vocabulary.slice(0,800)]:[]), '-nt', '-np', '-otxt', '-of', outputPath], { signal, timeout: 90_000, maxBuffer: 64 * 1024 })
       const transcript = (await readFile(`${outputPath}.txt`, 'utf8').catch(() => '')).trim()
       if (!transcript) throw new ChatError('No clear speech was recognized.')
       return transcript

@@ -19,7 +19,8 @@ test('meeting panel captures a synthetic microphone, transcribes through local C
     else if(request.url==='/api/show')response.end(JSON.stringify({capabilities:['completion'],model_info:{'general.architecture':'qwen2','qwen2.context_length':32768}}))
     else if(request.url==='/api/chat'){
       let body='';for await(const chunk of request)body+=chunk.toString()
-      if(body.includes('Counter')&&body.includes('testOnly')){screenRequestSeen=true;response.end(JSON.stringify({message:{content:'The Counter component increments count by one.'},done:true})+'\n')}
+      if(body.includes('Hello from ordinary chat'))response.end(JSON.stringify({model:'qwen2.5-coder:3b',message:{role:'assistant',content:'Ordinary chat remains independent.'},done:true})+'\n')
+      else if(body.includes('Counter')&&body.includes('testOnly')){screenRequestSeen=true;response.end(JSON.stringify({message:{content:'The Counter component increments count by one.'},done:true})+'\n')}
       else response.end(JSON.stringify({message:{content:JSON.stringify({items:[{category:'decision',text:'Use mock APIs.',quote:'We agreed to use mock APIs.',owner:null,deadline:null},{category:'question',text:'Frontend adapter owner: not specified.',quote:'Who owns the frontend adapter?',owner:null,deadline:null}]})},done:true})+'\n')
     }
     else response.end(JSON.stringify({models:[]}))
@@ -33,47 +34,39 @@ test('meeting panel captures a synthetic microphone, transcribes through local C
   const screenFixture=canvas.toDataURL('image/png')
   const app=await electron.launch({args:['.','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream'],env:{...process.env,ATHENA_TEST_DATA:profile}})
   try {
-    await expect.poll(()=>app.windows().length).toBe(3)
+    await expect.poll(()=>app.windows().filter(w=>/surface=(control|floating|panel)\b/.test(w.url())).length).toBe(3)
     const control=app.windows().find(p=>p.url().includes('surface=control'))!
+    await expect.poll(()=>app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.webContents.getURL().includes('splash.html'))),{timeout:25000}).toBe(false)
     await app.evaluate(({systemPreferences,dialog,desktopCapturer,nativeImage,screen},{profile,screenFixture})=>{
       systemPreferences.getMediaAccessStatus=()=> 'granted'
       desktopCapturer.getSources=async()=>[{id:'screen:fixture:0',name:'Fixture display',display_id:String(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id),thumbnail:nativeImage.createFromDataURL(screenFixture),appIcon:nativeImage.createEmpty()}]
       systemPreferences.askForMediaAccess=async()=>true
       dialog.showSaveDialog=async options=>({canceled:false,filePath:profile+'/'+String('defaultPath' in options ? options.defaultPath : 'meeting').split('/').at(-1)})
-      const original=globalThis.fetch
-      globalThis.fetch=async(input,init)=>{
-        const url=String(input)
-        if(url.includes('api.openai.com')&&url.endsWith('/models'))return new Response(JSON.stringify({object:'list',data:[{id:'gpt-4.1'}]}))
-        if(url.includes('api.openai.com')&&url.endsWith('/responses'))return new Response('data: '+JSON.stringify({type:'response.output_text.delta',delta:'Ordinary chat remains independent.'})+'\n\ndata: '+JSON.stringify({type:'response.completed',response:{output:[]}})+'\n\n',{headers:{'content-type':'text/event-stream'}})
-
-        if(url.includes('/api/tags'))return new Response(JSON.stringify({models:[{name:'qwen2.5-coder:3b',size:1}]}))
-        if(url.includes('/api/show'))return new Response(JSON.stringify({capabilities:['completion'],model_info:{'general.architecture':'qwen2','qwen2.context_length':32768}}))
-        if(url.includes('/api/ps'))return new Response(JSON.stringify({models:[]}))
-        if(url.includes('/api/chat')&&String(init?.body).includes('Counter'))return new Response(JSON.stringify({message:{content:'The Counter component increments count by one.'},done:true})+'\n')
-        if(url.includes('/api/chat'))return new Response(JSON.stringify({message:{content:JSON.stringify({items:[{category:'decision',text:'Use mock APIs.',quote:'We agreed to use mock APIs.',owner:null,deadline:null},{category:'question',text:'Frontend adapter owner: not specified.',quote:'Who owns the frontend adapter?',owner:null,deadline:null}]})},done:true})+'\n')
-        return original(input,init)
-      }
     },{profile,screenFixture})
-    await control.evaluate(async endpoint=>{const current=await window.athena!.getSnapshot();await window.athena!.updateSettings({localAI:{...current.settings.localAI,endpoint}})},endpoint)
-    await control.getByRole('button',{name:'My Athena',exact:true}).click()
-    await control.getByRole('button',{name:'Meeting Intelligence',exact:true}).click()
-    await expect(control.getByRole('heading',{name:'Meeting Intelligence'})).toBeVisible()
+    await control.evaluate(async endpoint=>{const current=await window.athena!.getSnapshot();await window.athena!.updateSettings({aiMode:'local',strictOffline:true,localAI:{...current.settings.localAI,endpoint,model:'qwen2.5-coder:3b'}})},endpoint)
+    await control.evaluate(()=>window.athena!.command('open-recorder'))
+    await expect(control.getByRole('heading',{name:'Original meeting recorder'})).toBeVisible()
+    await expect(control.getByRole('button',{name:'My Athena',exact:true})).toHaveAttribute('aria-expanded','false')
     expect(await control.locator('.meeting-page-shell').evaluate(el=>getComputedStyle(el).paddingTop)).toBe('33px')
     await control.getByRole('combobox',{name:'Meeting template',exact:true}).hover()
     await control.getByRole('option',{name:'Technical discussion',exact:true}).click()
     await control.screenshot({path:join(profile,'meeting-page.png')})
+    if(process.platform==='darwin'){
+      await control.getByText('Recording mode',{exact:true}).click()
+      await control.getByLabel('Use the original floating meeting recorder with system-wide audio').check()
+    }
     await control.getByLabel('New meeting title').fill('Integration fixture')
     await control.getByRole('button',{name:'New Meeting',exact:true}).click()
     await control.evaluate(async({binary,model})=>{
       await window.meetings!.command({action:'preferences',patch:{microphone:true,partialTranscripts:true,whisperBinary:binary,whisperModel:model,aiConsent:true,retainAudio:true}})
       await window.meetings!.command({action:'panel',mode:'show'})
     },{binary,model})
-    await expect.poll(()=>app.windows().length).toBe(4)
+    await expect.poll(()=>app.windows().some(w=>w.url().includes('surface=meeting'))).toBe(true)
     const panel=app.windows().find(p=>p.url().includes('surface=meeting'))!
     await expect(panel.getByText('Integration fixture',{exact:true})).toBeVisible()
     await expect(panel.getByRole('button',{name:'Stop recording',exact:true})).toBeDisabled()
-    await panel.getByLabel('I have authorization to record',{exact:false}).check()
-    await panel.getByRole('button',{name:'Start recording',exact:true}).click()
+    await control.getByLabel('I have authorization to record',{exact:false}).check()
+    await control.getByRole('button',{name:'Start recording',exact:true}).click()
     await expect.poll(async()=>{const r=await panel.evaluate(()=>window.meetings!.command({action:'get'}));return r.snapshot?.session?.segments.some(s=>s.provisional&&s.status==='complete')},{timeout:15000,intervals:[100]}).toBe(true)
     await expect.poll(async()=>{const r=await panel.evaluate(()=>window.meetings!.command({action:'get'}));return r.snapshot?.session?.segments.some(s=>!s.provisional&&s.status==='complete'&&s.text.includes('mock APIs'))},{timeout:30000}).toBe(true)
     await panel.evaluate(async()=>{const id=(await window.meetings!.command({action:'get'})).snapshot!.session!.id;await window.meetings!.command({action:'attach-paste',sessionId:id,text:'export const testOnly = true'});})
@@ -81,9 +74,7 @@ test('meeting panel captures a synthetic microphone, transcribes through local C
     await panel.getByRole('button',{name:'Pause recording',exact:true}).click()
     await panel.getByRole('button',{name:'Resume recording',exact:true}).click()
     await panel.getByRole('button',{name:'Stop recording',exact:true}).click()
-    await panel.getByRole('button',{name:'More meeting controls',exact:true}).click()
-    await panel.getByRole('button',{name:'Meeting notes',exact:true}).click()
-    await expect(panel.getByRole('button',{name:'More meeting controls',exact:true})).toHaveAttribute('aria-pressed','false')
+    await panel.getByRole('button',{name:'AI Notes',exact:true}).click()
     await panel.getByRole('button',{name:'Update notes',exact:true}).click()
     await expect(panel.getByText('Frontend adapter owner: not specified.',{exact:true})).toBeVisible({timeout:10000})
     const id=(await panel.evaluate(()=>window.meetings!.command({action:'get'}))).snapshot!.session!.id
@@ -106,26 +97,27 @@ test('meeting panel captures a synthetic microphone, transcribes through local C
       expect(normalized,format+' contains structured notes').toContain('Frontend adapter owner: not specified.')
       expect(normalized,format+' includes transcript heading').toContain('Transcript')
     }
+    await control.getByRole('button',{name:'Screen Context',exact:true}).click()
+    await expect(control.locator('.meeting-screen-access summary')).toHaveText('Screen access · Allowed')
+    await control.locator('.meeting-screen-access summary').click()
+    await expect(control.getByRole('button',{name:'Show this Athena app',exact:true})).toBeVisible()
+    await expect(control.getByRole('button',{name:'Restart Athena',exact:true})).toBeEnabled()
+    await control.locator('.meeting-screen-access summary').click()
+    expect(await control.locator('select').count()).toBe(0)
+    await control.getByLabel('Allow screen access for my requests',{exact:true}).click()
+    await expect(control.getByLabel('Allow screen access for my requests',{exact:true})).toBeChecked()
+    await control.getByRole('button',{name:'Analyze active screen',exact:true}).click()
+    await expect(control.getByRole('button',{name:'Cancel capture',exact:true})).toBeVisible()
     await panel.getByRole('button',{name:'Screen Context',exact:true}).click()
-    await expect(panel.locator('.meeting-screen-access summary')).toHaveText('Screen access · Allowed')
-    await panel.locator('.meeting-screen-access summary').click()
-    await expect(panel.getByRole('button',{name:'Show this Athena app',exact:true})).toBeVisible()
-    await expect(panel.getByRole('button',{name:'Restart Athena',exact:true})).toBeEnabled()
-    await panel.locator('.meeting-screen-access summary').click()
-    expect(await panel.locator('select').count()).toBe(0)
-    await panel.getByLabel('Allow screen access for my requests',{exact:true}).click()
-    await expect(panel.getByLabel('Allow screen access for my requests',{exact:true})).toBeChecked()
-    await panel.getByRole('button',{name:'Analyze active screen',exact:true}).click()
-    await expect(panel.getByRole('button',{name:'Cancel capture',exact:true})).toBeVisible()
     await expect(panel.getByText('The Counter component increments count by one.',{exact:true})).toBeVisible({timeout:20000})
     const screenResult=await panel.evaluate(async()=> (await window.meetings!.command({action:'get'})).snapshot!.session!)
     expect(screenResult.answers.at(-1)?.screenContext?.method).toBe('local-text')
     expect(screenResult.screenReferences).toEqual([])
     expect(screenRequestSeen).toBe(true)
     await panel.screenshot({path:join(profile,'screen-context.png')})
-    await control.evaluate(async()=>{await window.athena!.activateAI({apiKey:'sk-meeting-regression-fixture-not-real'});await window.athena!.selectAIModel({model:'gpt-4.1'});await window.athena!.updateSettings({aiMode:'cloud',minimizeToTray:true});await window.athena!.sendChat({text:'Hello from ordinary chat'})})
-    await expect.poll(async()=>control.evaluate(()=>window.athena!.getChat()).then(c=>c.messages.at(-1)?.content)).toContain('Ordinary chat remains independent')
-    expect((await control.evaluate(()=>window.athena!.getChat())).messages.some(m=>m.content.includes('mock APIs'))).toBe(false)
+    await control.evaluate(async()=>{await window.athena!.updateSettings({minimizeToTray:true});const reply=await window.athena!.sendAthenaChat({text:'Hello from ordinary chat',sessionId:(await window.athena!.getAthenaChat()).sessionId});if(!reply.ok)throw Error(reply.message||'Local chat failed')})
+    await expect.poll(async()=>control.evaluate(()=>window.athena!.getAthenaChat()).then(c=>c.messages.at(-1)?.content)).toContain('Ordinary chat remains independent')
+    expect((await control.evaluate(()=>window.athena!.getAthenaChat())).messages.some(m=>m.content.includes('mock APIs'))).toBe(false)
     expect(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.webContents.getURL().includes('surface=floating')&&!w.isDestroyed()))).toBe(true)
 
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().includes('surface=control'))!.close())

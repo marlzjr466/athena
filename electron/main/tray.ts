@@ -17,8 +17,8 @@ export function createTray(controller: AthenaController): Tray {
   tray.setToolTip('Athena · Your desktop companion')
   const update = () => {
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Meeting Intelligence', click: () => controller.windows.showControl('meetings') },
-      { label: 'Restore Meeting Panel', click: () => { controller.windows.meeting?.show(); controller.windows.meeting?.focus() } },
+      { label: 'My Notes', click: () => controller.command('open-meetings') },
+      { label: 'Original meeting recorder', click: () => controller.command('open-recorder') },
       { label: 'Open Athena', click: () => controller.command('open-control') },
       { label: !controller.windows.floating.isDestroyed() && controller.windows.floating.isVisible() ? 'Hide Athena' : 'Show Athena', click: () => controller.command('toggle') },
       { type: 'separator' },

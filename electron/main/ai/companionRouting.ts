@@ -4,7 +4,7 @@ import type { ChatController } from './chatController'
 import type { ChatContextService } from './chatContextService'
 import { ChatError } from './AIProvider'
 
-export interface CompanionConversation { chat: ChatController; context: ChatContextService }
+export interface CompanionConversation { chat: ChatController; context: ChatContextService; hasMeetingIntent?(text:string):boolean }
 export const companionChannels: ReadonlySet<string> = new Set([
   IPC.chatGet, IPC.chatSend, IPC.chatStop, IPC.chatSession, IPC.chatContext,
 ])

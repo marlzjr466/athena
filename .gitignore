@@ -42,4 +42,5 @@ __pycache__/
 # Generated native executable
 /build/native/athena-screen-ocr
 /build/native/athena-desktop-accessibility
+/build/native/athena-meeting-audio
 /build/search-runtime/
