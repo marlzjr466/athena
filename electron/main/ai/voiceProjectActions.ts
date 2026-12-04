@@ -1,3 +1,4 @@
+import { requestsBackgroundOnly } from '../../../shared/realtimeBrowserIntent'
 import { mkdir, realpath, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { effortSchema } from '../../../shared/conversations'
@@ -9,6 +10,7 @@ import { nativeActionResultSchema } from './nativeActionRegistry'
 import { ChatError } from './AIProvider'
 import type { ChatController } from './chatController'
 import type { ChatContextService } from './chatContextService'
+import { spokenReasoningEffort } from './voiceActionPlan'
 
 const empty = z.object({}).strict()
 const query = z.object({ query: z.string().trim().max(160) }).strict()
@@ -23,7 +25,7 @@ export function voiceProjectActions(services: {
   pickFolder(createName?: string): Promise<string | undefined>
   reveal(folder: string): Promise<void>
   location?():Promise<string|undefined>
-  showConversation(): void
+  showConversation(background?:boolean): void
 }): NativeActionMetadata[] {
   const { chat, context } = services
   const selected = () => {
@@ -75,9 +77,17 @@ export function voiceProjectActions(services: {
   }
   const choice = z.object({sessionId:z.string().uuid(), model:z.string().trim().min(1).max(200), provider:z.string().trim().min(1).max(100).optional(), effort:effortSchema.optional()}).strict()
   const configure: NonNullable<NativeActionMetadata['run']> = async (input, options, signal, revalidate) => {
-    const target = selected(), route = target.config.accountRoute
-    if (input.sessionId !== target.id) throw new ChatError('The conversation changed. Select it again.')
+    const target = selected(), route = target.config.accountRoute, originalModel=target.config.model
+    if (input.sessionId!==undefined && input.sessionId !== target.id) throw new ChatError('The conversation changed. Select it again.')
     const effort = effortSchema.optional().parse(input.effort)
+    if(!input.model && effort && route?.provider!=='cursor'){
+      await revalidate();signal.throwIfAborted()
+      if(selected().id!==target.id || selected().config.model!==originalModel || selected().config.accountRoute!==route)
+        throw new ChatError('The conversation or model changed before the effort could be set.')
+      const changed=chat.command({action:'configure-effort',id:target.id,effort})
+      if(!changed.ok || selected().config.effort!==effort)throw new ChatError(changed.message??'Could not verify the reasoning effort.')
+      return {ok:true,verified:true,sessionId:target.id,message:'The current conversation now uses '+effort+' reasoning.'}
+    }
     if (!services.catalog) throw new ChatError('The connected model catalog is unavailable.')
     const requested = String(input.model ?? target.config.model ?? '')
     const normalize = (s:string) => s.toLowerCase().replace(/[-_\s]+/g, '')
@@ -105,7 +115,7 @@ export function voiceProjectActions(services: {
   }
   return [
     make('athena.chat.chooseModel','athena_chat_choose_model','Select a uniquely named available model on the current account.',choice,'conversationManagement',configure,{intent:(text,input)=>/\b(?:use|select|switch)\b/i.test(text) && (!input.effort || text.toLowerCase().includes(String(input.effort)))}),
-    make('athena.chat.changeEffort','athena_chat_change_effort','Change the reasoning effort on the active conversation model.',choice.omit({model:true,provider:true}).required(),'conversationManagement',configure,{intent:(text,input)=>/\b(?:set|use|change)\b/i.test(text) && text.toLowerCase().includes(String(input.effort))}),
+    make('athena.chat.changeEffort','athena_chat_change_effort','Change the reasoning effort on the active conversation. Omit sessionId for the current conversation.',z.object({sessionId:z.string().uuid().optional(),effort:effortSchema}).strict(),'conversationManagement',configure,{intent:(text,input)=>spokenReasoningEffort(text)===input.effort}),
     make('athena.navigation.location','athena_navigation_location','Report the current Athena page.',empty,'internalNavigation',async()=>{
       const page=await services.location?.()
       if(!page)throw new ChatError('The main window has no active page.')
@@ -142,8 +152,12 @@ export function voiceProjectActions(services: {
       return { ok: true, sessions: sessions.map(({ id, title, updatedAt }) => ({ id, title, updatedAt })), message: sessions.length ? `${sessions.length} conversations. ${sessions.slice(0, 6).map(item => item.title).join('; ')}.` : 'No matching conversations.' }
     }, read),
     make('athena.chat.taskStatus', 'athena_chat_task_status', 'Read the active conversation task status without reading its response aloud.', empty, 'conversationManagement', async () => ({ ok: true, message: `The active conversation is ${chat.snapshot().phase}.`, sessionId: selected().id }), read),
-    make('athena.project.list', 'athena_project_list', 'List recent projects from existing conversations. Stored names do not grant file access.', empty, 'projectManagement', async () => {
+    make('athena.project.list', 'athena_project_list', 'List recent projects from existing conversations. Stored names do not grant file access.', query.partial(), 'projectManagement', async input => {
       const projects = [...new Map((chat.snapshot().sessions ?? []).filter(item => item.project).map(item => [item.project!.id, { name: item.project!.name, sessionId: item.id }])).values()]
+      if(typeof input.query==='string' && input.query.trim()){
+        const matches=projects.filter(project=>project.name.toLocaleLowerCase()===String(input.query).trim().toLocaleLowerCase())
+        return {ok:matches.length===1,data:matches,message:matches.length===1?'I found your '+matches[0].name+' project.':matches.length?'Several saved projects have that name. Which folder do you mean?':'I couldn’t find that project in your saved projects.'}
+      }
       return { ok: true, data: projects, message: projects.length ? `Recent projects: ${projects.slice(0, 8).map(item => item.name).join(', ')}.` : 'No recent projects. Ask to open another project to choose a folder.' }
     }, read),
     make('athena.project.open', 'athena_project_open', 'Open a unique existing project by name, current, or last. Unknown folders require the native picker; names never grant access.', query, 'projectManagement', async (input, _options, signal, revalidate) => {
@@ -155,12 +169,12 @@ export function voiceProjectActions(services: {
       await context.workspaces.authorizedRoot(projects[0].project!.id)
       await revalidate(); signal.throwIfAborted()
       if(selected().workspaces.some(w=>w.id===projects[0].project!.id)) {
-        services.showConversation()
+        services.showConversation(requestsBackgroundOnly(_options.userText))
         return {ok:true,sessionId:selected().id,message:'This conversation is already in '+projects[0].project!.name+'.'}
       }
       const result = chat.command({ action: 'switch', id: projects[0].id })
       if (!result.ok || chat.selectedSessionId() !== projects[0].id) throw new ChatError(result.message ?? 'Could not verify the selected project.')
-      services.showConversation()
+      services.showConversation(requestsBackgroundOnly(_options.userText))
       return { ok: true, sessionId: projects[0].id, message: `Opened project ${projects[0].project!.name}.` }
     }, { intent: text => /\b(?:open|switch|use)\b/i.test(text), additionalPermissions: ['conversationManagement'] }),
     ...(['choose', 'create'] as const).map(action => make(`athena.project.${action}`, `athena_project_${action}`, action === 'choose' ? 'Ask the user to choose a project with the native folder picker. A cancelled picker is not a successful project change.' : 'Create one new folder beneath a parent the user selects in a native picker. Never reuse an existing directory or grant access to the parent.', action === 'choose' ? empty : folder, 'projectManagement', async (input, _options, signal, revalidate) => {
@@ -184,7 +198,7 @@ export function voiceProjectActions(services: {
       signal.throwIfAborted()
       chat.openWorkspace(workspace, [])
       if (selected().workspaces[0]?.id !== workspace.id) throw new ChatError('The selected project could not be verified.')
-      services.showConversation()
+      services.showConversation(requestsBackgroundOnly(_options.userText))
       return { ok: true, sessionId: selected().id, message: `${action === 'create' ? 'Created and opened' : 'Opened'} project ${workspace.name}. Its conversation permission mode still applies.` }
     }, { additionalPermissions: ['conversationManagement', ...(action === 'create' ? ['fileModification' as const] : [])], requiredOSPermission: 'personalFiles', intent: text => /\b(?:project|folder|directory)\b/i.test(text) && (action === 'create' ? /\b(?:create|make)\b/i.test(text) : /\b(?:open|select|choose)\b/i.test(text)) })),
     make('athena.project.openEditor', 'athena_project_open_editor', 'Open the current authorized conversation project folder in installed VS Code. Does not execute project commands.', empty, 'projectManagement', async (_input, _options, signal, revalidate) => {

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { realtimeUsageSchema } from './realtimeVoice'
 import type { UsageMetric } from './usage'
 import type { OpenAIBillingSnapshot } from './openAIBilling'
 
@@ -14,6 +15,7 @@ export const usageRecordSchema = z.object({
   status: z.enum(['pending', 'completed', 'failed', 'incomplete', 'cancelled', 'interrupted', 'unknown']),
   source: z.enum(['openai-response', 'legacy-conversation']), requestCount: z.number().int().nonnegative(),
   inputTokens: token, cachedInputTokens: token, outputTokens: token, reasoningTokens: token, totalTokens: token,
+  realtimeUsage:realtimeUsageSchema.optional(), estimatedUSD:z.number().nonnegative().optional(),
 })
 export type UsageRecord = z.infer<typeof usageRecordSchema>
 export type RequestUsage = Omit<UsageRecord, 'provider' | 'accountId'>

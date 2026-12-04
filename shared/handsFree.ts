@@ -96,7 +96,7 @@ export const handsFreeAudioSchema = z.object({
   mimeType: z.literal('audio/wav'),
   bytes: z.instanceof(Uint8Array).refine((bytes) => isValidHandsFreeWav(bytes) && bytes.byteLength <= MAX_AUDIO_BYTES),
 }).strict()
-export const handsFreeReplySchema = z.object({ liveRequest:z.string().uuid().optional(), id: z.string().uuid().optional(), text: z.string().trim().min(1).max(12_000), ownership: aiOwnershipSchema.optional(), diagnosticDirect: z.boolean().optional() }).strict()
+export const handsFreeReplySchema = z.object({ liveRequest:z.string().uuid().optional(), id: z.string().uuid().optional(), text: z.string().trim().min(1).max(12_000), ownership: aiOwnershipSchema.optional(), diagnosticDirect: z.boolean().optional(), delegationTranscriptMs:z.number().int().min(0).max(60_000).optional() }).strict()
 export const localInferenceTraceSchema = z.object({
   stage: z.enum(['request-start', 'first-token', 'complete']),
   timestamp: z.string().datetime(), durationMs: z.number().int().nonnegative().optional(),

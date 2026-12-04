@@ -1,3 +1,4 @@
+import type { MeetingActivity } from '../../../shared/meetings'
 import { LivePeer } from '../../services/speech/livePeer'
 import { MicrophoneSource, currentAudioDevices, onAudioDevices, routeSpeech } from '../../services/speech/audioDevices'
 import { useEffect, useRef, useState } from 'react'
@@ -9,7 +10,10 @@ import { desktop } from '../../services/desktop'
 import { PlaybackAmplitude } from '../../services/speech/playbackAmplitude'
 import { handsFreeAudio } from '../../services/speech/handsFreeAudio'
 import { useAthena } from '../../store/athenaStore'
+import { relayAvatarMeter } from '../../services/speech/avatarMeterRelay'
 import { setVoiceAmplitude } from '../../three/voiceAmplitude'
+import { microphoneBands } from '../../services/speech/avatarSpectrum'
+import type { AudioBands } from '../../../shared/speech'
 import { VoiceSegmentQueue, VoiceSentenceBuffer } from '../../../shared/voiceResponse'
 import type { AIOwnership } from '../../../shared/aiOwnership'
 import '../../styles/handsFree.css'
@@ -64,6 +68,11 @@ function speakable(text: string): string {
   return text.replace(/\n\nSources:\n[\s\S]*$/i, '').replace(/```[\s\S]*?```/g, ' code block omitted. ').replace(/`([^`]+)`/g, '$1').replace(/https?:\/\/\S+/g, 'link').replace(/[#*_>|~]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 3600)
 }
 
+function floatingPlayback(level:number,bands?:AudioBands) {
+  if(useAthena.getState().snapshot?.settings.avatarVariant==='classic')relayAvatarMeter({level,bands})
+  else setVoiceAmplitude(level,bands)
+}
+
 export function HandsFreeAssistant() {
   const settings = useAthena((state) => state.snapshot?.settings)
   const visible = useAthena((state) => state.snapshot?.visible ?? false)
@@ -74,6 +83,26 @@ export function HandsFreeAssistant() {
   const diagnosticDirectModeRef = useRef(false)
   const activeMeterAt = useRef(0)
   const cloudPeer = useRef<LivePeer | undefined>(undefined)
+  const meeting=useRef<MeetingActivity|undefined>(undefined)
+  const meetingWakeUntil=useRef(0)
+  useEffect(()=>{
+    const api=window.meetings
+    if(!api?.onActivity)return
+    let live=true,received=false
+    const accept=(next:MeetingActivity)=>{
+      const entering=next.status==='recording' && meeting.current?.status!=='recording'
+      meeting.current=next
+      if(entering){
+        meetingWakeUntil.current=0
+        cloudPeer.current?.enterMeetingMode()
+        followUpActive.current=false
+        void stopPlayback(true)
+      }
+    }
+    const off=api.onActivity(value=>{received=true;accept(value)})
+    void api.command({action:'activity'}).then(r=>{if(live&&!received&&r.activity)accept(r.activity)}).catch(()=>{})
+    return()=>{live=false;off()}
+  },[])
   useEffect(()=>desktop.onVoiceAutomationStopped?.(()=>cloudPeer.current?.stopAutomation()),[])
   useEffect(()=>desktop.onVoiceSubmissionEnded?.((id,complete)=>cloudPeer.current?.submittedTaskEnded(id,complete)),[])
   const runtime = useRef<CaptureRuntime | undefined>(undefined)
@@ -107,7 +136,7 @@ export function HandsFreeAssistant() {
   const overlappedPlayback = useRef(false)
   const audio = useRef<HTMLAudioElement | undefined>(undefined)
   const meter = useRef<PlaybackAmplitude | undefined>(undefined)
-  meter.current ??= new PlaybackAmplitude(setVoiceAmplitude)
+  meter.current ??= new PlaybackAmplitude(floatingPlayback)
   useEffect(() => () => { meter.current?.dispose(); meter.current = undefined }, [])
   const releaseRoute = useRef<(() => void) | undefined>(undefined)
   const audioUrl = useRef<string | undefined>(undefined)
@@ -182,12 +211,13 @@ export function HandsFreeAssistant() {
     audioUrl.current = undefined
   }
 
-  const stopPlayback = async () => {
+  const stopPlayback = async (playbackOnly=false) => {
     streamingQueue.current?.cancel()
     streamingQueue.current = undefined
     activeReplyId.current = undefined
     cleanupPlayback()
-    await desktop.stopHandsFreeSpeech().catch(() => ({ ok: true }))
+    if(playbackOnly)await desktop.stopHandsFreeSpeech({playbackOnly:true}).catch(()=>({ok:true}))
+    else await desktop.stopHandsFreeSpeech().catch(() => ({ ok: true }))
   }
 
   useEffect(() => desktop.onLocalVoicePlaybackStopped(() => {
@@ -300,7 +330,7 @@ export function HandsFreeAssistant() {
     const output = speakable(text)
     const currentSettings = settingsRef.current
     const allowFollowUp = keepFollowUp && Boolean(interactionRef.current?.followUpEnabled)
-    if (!output || !interactionRef.current?.autoVoiceResponse || !currentSettings?.voiceEnabled || currentSettings.voiceMuted || currentSettings.doNotDisturb) {
+    if (meeting.current?.status==='recording'&&meeting.current.silent || !output || !interactionRef.current?.autoVoiceResponse || !currentSettings?.voiceEnabled || currentSettings.voiceMuted || currentSettings.doNotDisturb) {
       if (allowFollowUp && followUpActive.current) { setStatus('follow-up'); armFollowUpExpiry() }
       else endVoiceConversation()
       return
@@ -360,7 +390,9 @@ export function HandsFreeAssistant() {
     if (!interaction) return
     const routingStarted = performance.now()
     trace('transcript-routing-start', undefined, `characters=${transcript.length}`)
-    const route = classifyHandsFreeTranscript(transcript, interaction.wakePhrases, followUpActive.current, interaction.followUpEnabled)
+    const listening=meeting.current?.status==='recording'
+    const meetingFollowUp=listening && Date.now()<meetingWakeUntil.current
+    const route = classifyHandsFreeTranscript(transcript, interaction.wakePhrases, listening?meetingFollowUp:followUpActive.current, listening?meetingFollowUp:interaction.followUpEnabled)
     trace('transcript-routing-complete', performance.now() - routingStarted, `kind=${route.kind}`)
     if (route.kind === 'ignore') {
       setStatus('standby')
@@ -374,7 +406,8 @@ export function HandsFreeAssistant() {
     clearTimeout(followUpTimer.current)
     const current = settingsRef.current
     if (route.kind === 'wake-only' || route.includedWakePhrase) {
-      if (current?.liveVoice.engine === 'live') {
+      relayAvatarMeter({level:0,cue:'wake'})
+      if (!listening && current && current.liveVoice.engine !== 'local') {
         const config=current.liveVoice
         const stream=runtime.current?.stream
         const allowed=config.cloudAllowed && !current.strictOffline && current.voiceEnabled && !current.voiceMuted && !current.doNotDisturb && interaction.autoVoiceResponse
@@ -382,25 +415,26 @@ export function HandsFreeAssistant() {
           const owner=ownership.current
           const connect=async(recovering=false)=>{
             const peer:LivePeer=new LivePeer({mode:'floating',stream,settings:config,initial:recovering || route.kind==='wake-only'?undefined:route.text,
-              volume:current.voiceVolume,amplitude:setVoiceAmplitude,
+              volume:current.voiceVolume,amplitude:floatingPlayback,onInterrupted:()=>relayAvatarMeter({level:0,cue:'interrupted'}),
+              allowSpeechInterruption:()=>interactionRef.current?.allowSpeechInterruption===true,
               state:(state,message)=>{
                 if (cloudPeer.current!==peer || disposed.current)return
                 const talking=state==='speaking'
                 void reportPlayback(talking)
-                setStatus(talking?'speaking':state==='listening'?'listening':'processing',message ?? (state==='working'?'Working on your request…':state==='connecting'?'Connecting to GPT-Live…':talking&&config.fullDuplex?'Speaking and listening':'GPT-Live connected'))
+                setStatus(talking?'speaking':state==='listening'?'listening':'processing',message ?? (state==='working'?'Working on your request…':state==='connecting'?'Connecting to OpenAI voice…':talking&&config.fullDuplex?'Speaking and listening':'OpenAI voice connected'))
               },
               pauseWork:paused=>owner?desktop.steerVoiceAutomation({paused,ownership:owner}):Promise.resolve(false),
               cancelWork:async()=>{await desktop.cancelHandsFreeReply()},
-              delegate:async (text,id)=>{
+              delegate:async (text,id,delegationTranscriptMs)=>{
                 if(!owner || cloudPeer.current!==peer || disposed.current) return 'The voice session has ended.'
-                const result=await desktop.answerHandsFree({id,text,ownership:owner,liveRequest:peer.request})
+                const result=await desktop.answerHandsFree({id,text,ownership:owner,liveRequest:peer.request,delegationTranscriptMs})
                 return (result.ok?result.text:result.message) || 'The task result is unavailable.'
               },
               ended:reason=>{
                 if(cloudPeer.current!==peer)return
                 cloudPeer.current=undefined;void reportPlayback(false)
                 if(!disposed.current){
-                  if(!recovering && /WebRTC connection failed|connection was interrupted/i.test(reason) && runtime.current?.stream===stream && ownership.current===owner && settingsRef.current?.liveVoice.cloudAllowed && !settingsRef.current.strictOffline){
+                  if(!recovering && /WebRTC connection failed|connection was interrupted/i.test(reason) && runtime.current?.stream===stream && ownership.current===owner && settingsRef.current?.liveVoice.engine===config.engine && settingsRef.current.liveVoice.cloudAllowed && !settingsRef.current.strictOffline){
                     void connect(true).catch(()=>setStatus('standby','Connection recovery failed. Wake Athena to try again.'))
                     return
                   }
@@ -426,12 +460,14 @@ export function HandsFreeAssistant() {
       }
     }
     if (route.kind === 'wake-only') {
+      if(listening){meetingWakeUntil.current=Date.now()+8000;setStatus('listening');return}
       const acknowledgement = chooseWakeAcknowledgement(previousWakeAcknowledgement.current)
       previousWakeAcknowledgement.current = acknowledgement
       if (speechEndedAt.current !== undefined) diagnostics.current.wakeRecognitionMs = Math.round(performance.now() - speechEndedAt.current)
       await say(acknowledgement, interaction.followUpEnabled, turn, true)
       return
     }
+    if(listening)meetingWakeUntil.current=0
     const request = route.text
     let awaitingAnswer = false
     try {
@@ -456,7 +492,7 @@ export function HandsFreeAssistant() {
       diagnostics.current.firstPlaybackStartMs = undefined
       diagnostics.current.firstAudioMs = undefined
       diagnostics.current.speechEndToAudioMs = undefined
-      const canSpeak = interaction.autoVoiceResponse && Boolean(settingsRef.current?.voiceEnabled) && !settingsRef.current?.voiceMuted && !settingsRef.current?.doNotDisturb
+      const canSpeak = !(meeting.current?.status==='recording'&&meeting.current.silent) && interaction.autoVoiceResponse && Boolean(settingsRef.current?.voiceEnabled) && !settingsRef.current?.voiceMuted && !settingsRef.current?.doNotDisturb
       const replyId = traceClock.current?.id ?? crypto.randomUUID()
       const turnOwner = ownership.current
       const sentences = new VoiceSentenceBuffer()
@@ -540,7 +576,7 @@ export function HandsFreeAssistant() {
       clearTimeout(followUpTimer.current); followUpTimer.current = undefined
       followUpActive.current = false
       if (leaseActive.current) {
-        if (activeReplyId.current || audio.current) void stopPlayback()
+        if (activeReplyId.current || audio.current) { relayAvatarMeter({level:0,cue:'interrupted'}); void stopPlayback() }
         void desktop.cancelHandsFreeReply(); void reportVoiceState({ state: 'paused' }); releaseVoiceLease(ownership.current)
       }
       if (interaction?.handsFreeEnabled && !visible) {
@@ -617,6 +653,10 @@ export function HandsFreeAssistant() {
           return stream
         }
         const onSpeechEnd = async (samples: Float32Array) => {
+          const m=meeting.current
+          if(m?.status==='recording' && (!m.system.frames || (m.system.lastSignal||0)>=Date.now()-samples.length/16-650)){
+            samples.fill(0);meetingWakeUntil.current=0;followUpActive.current=false;setStatus('standby');return
+          }
           cloudPeer.current?.resumeListening()
           if (cloudPeer.current || runtime.current !== active || active.processing || cancelled) { samples.fill(0); return }
           if (overlappedPlayback.current && !interactionRef.current?.allowSpeechInterruption) { samples.fill(0); return }
@@ -740,7 +780,11 @@ export function HandsFreeAssistant() {
             if (!current) return
             if (import.meta.env.DEV && speechStartedAt.current !== undefined && probabilities.isSpeech >= 0.5) lastSpeechFrameAt.current = performance.now()
             if (cloudPeer.current && probabilities.isSpeech>=0.7)cloudPeer.current.activity()
-            const floor = active.noiseFloor.observe(frameRms(frame), probabilities.isSpeech, current.automaticNoiseCalibration)
+            const rms=frameRms(frame)
+            if (settingsRef.current?.avatarVariant==='classic' && (phaseRef.current==='listening'||phaseRef.current==='follow-up'||cloudPeer.current)) {
+              relayAvatarMeter({source:'microphone',level:Math.min(1,rms*7),bands:rms>.004 ? microphoneBands(frame) : undefined})
+            }
+            const floor = active.noiseFloor.observe(rms, probabilities.isSpeech, current.automaticNoiseCalibration)
             const now = Date.now()
             if (currentAudioDevices().testActive && now - (activeMeterAt.current ?? 0) > 100) {
               activeMeterAt.current = now
@@ -767,7 +811,7 @@ export function HandsFreeAssistant() {
             if (phaseRef.current === 'speaking' || phaseRef.current === 'processing') {
               turnId.current++
               void desktop.cancelHandsFreeReply()
-              if (activeReplyId.current || audio.current) void stopPlayback()
+              if (activeReplyId.current || audio.current) { relayAvatarMeter({level:0,cue:'interrupted'}); void stopPlayback() }
             }
             setStatus('listening')
           },
@@ -834,7 +878,7 @@ export function HandsFreeAssistant() {
       if (active) releaseCapture(active)
       clearTimeout(followUpTimer.current); followUpTimer.current = undefined
       if (effectOwner && ownership.current?.correlationId === effectOwner.correlationId) {
-        if (activeReplyId.current || audio.current) void stopPlayback()
+        if (activeReplyId.current || audio.current) { relayAvatarMeter({level:0,cue:'interrupted'}); void stopPlayback() }
         void desktop.cancelHandsFreeReply(); void reportVoiceState({ state: 'paused' })
       }
       releaseVoiceLease(effectOwner)
@@ -862,7 +906,7 @@ export function HandsFreeAssistant() {
   }, [interaction?.handsFreeEnabled, settings?.voiceEnabled, settings?.voiceMuted, settings?.doNotDisturb])
 
   useEffect(()=>{
-    if(settings?.liveVoice.engine!=='live' || !settings.liveVoice.cloudAllowed || settings.strictOffline || settings.voiceMuted || !settings.voiceEnabled || settings.doNotDisturb || !interaction?.autoVoiceResponse)cloudPeer.current?.close('Cloud voice stopped.')
+    if(!settings || settings.liveVoice.engine==='local' || (cloudPeer.current && cloudPeer.current.engine!==settings.liveVoice.engine) || !settings.liveVoice.cloudAllowed || settings.strictOffline || settings.voiceMuted || !settings.voiceEnabled || settings.doNotDisturb || !interaction?.autoVoiceResponse)cloudPeer.current?.close('Cloud voice stopped.')
     else cloudPeer.current?.setVolume(settings.voiceVolume)
   },[settings?.liveVoice.engine,settings?.liveVoice.cloudAllowed,settings?.strictOffline,settings?.voiceMuted,settings?.voiceEnabled,settings?.doNotDisturb,settings?.voiceVolume,interaction?.autoVoiceResponse])
 

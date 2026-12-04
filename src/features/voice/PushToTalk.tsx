@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { Mic, X } from 'lucide-react'
 import { desktop } from '../../services/desktop'
 import { useAthena } from '../../store/athenaStore'
+import { relayAvatarMeter } from '../../services/speech/avatarMeterRelay'
 import { VoiceCapture } from '../../services/speech/voiceCapture'
 import type { VoicePhase } from '../../../shared/voice'
 import '../../styles/voice.css'
@@ -24,7 +25,10 @@ export function PushToTalk({ sessionId, disabled, onTranscript, onActive, toggle
         setPhase(state); setNotice(message ?? ''); current.current.onActive(state !== 'idle')
         if (state !== 'listening') setLevel(0)
       },
-      level: setLevel,
+      level: (value,bands) => {
+        setLevel(value)
+        if(useAthena.getState().snapshot?.settings.avatarVariant==='classic')relayAvatarMeter({source:'microphone',level:value,bands})
+      },
       transcript: (text, id) => { if (current.current.sessionId === id) current.current.onTranscript(text, id) },
     })
     capture.current = recorder

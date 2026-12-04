@@ -1,5 +1,7 @@
+import { meetingVoiceIntent } from '../../../shared/meetingIntent'
 import type { ChatSnapshot } from '../../../shared/chat'
 import { APPLICATIONS } from '../../../shared/desktopActions'
+import { effortSchema } from '../../../shared/conversations'
 
 export type VoiceActionStep = { name: string; input: Record<string, unknown> | ((previous: Record<string, unknown>) => Record<string, unknown>) }
 export type VoiceActionPlan = { kind: string; steps: VoiceActionStep[] }
@@ -11,21 +13,64 @@ const observedDesktopAction = (app: string, name: string, input: Record<string, 
 ] })
 const sessionInput = (previous: Record<string, unknown>) => ({ sessionId: String(previous.sessionId ?? '') })
 const withoutWake = (request: string) => request.trim().replace(/^(?:hey[, ]+)?athena[,! ]*/i, '')
+export function spokenReasoningEffort(request:string){
+  const words=commandText(request).toLowerCase().replace(/[’‘]/g,"'").replace(/\b(?:extra|very)[ -]+high\b/g,'xhigh')
+  if(/\b(?:if|instead of|maybe|or|example|never|don't|do not|without|explain|what (?:does|is)|how (?:does|do i)|huwag|wag|hindi)\b/.test(words))return
+  const levels=words.match(/\b(?:auto|none|minimal|low|medium|high|xhigh|max)\b/g)
+  if(!levels || new Set(levels).size!==1)return
+  const setting=/\b(?:reasoning|effort)\b/.test(words)
+  const directive=/^(?:(?:yeah|okay|actually|so|now|then|athena chat)[, ]+)*(?:set|use|change|switch|select|put|make|turn|adjust|raise|lower|bring|let's|let us|i'd like|i (?:want|prefer)|how about|paki[ -]?|gawin)\b/.test(words)
+  const elliptical=/^(?:(?:the|my|conversation) )?(?:(?:reasoning(?: effort)?|effort) (?:on |to )?)?(?:auto|none|minimal|low|medium|high|xhigh|max)(?: reasoning(?: effort)?)?$/.test(words)
+  if(!directive && !(setting && elliptical && /\bplease\b/i.test(request)))return
+  if(!setting && !/^(?:use|set|change|switch to) (?:it to )?(?:auto|none|minimal|low|medium|high|xhigh|max)$/.test(words))return
+  return effortSchema.parse(levels[0])
+}
+/** In a visible conversation a speaker can name its field, then dictate a
+ * sentence. Keep the entire payload verbatim and bind the target at execution. */
+export function focusedComposerDictation(request:string) {
+  const parts=/^([^.!?:\n]{1,200})[.!?:]\s+([\s\S]+)$/u.exec(withoutWake(request))
+  if(!parts)return
+  const introduction=commandText(parts[1]).replace(/^(?:(?:yeah|okay|actually|how about|let['’]s|sige|pwede mo bang)[, ]+)+/i,'').replace(/^a (?=type\b)/i,'')
+  const action=/^(?:type|enter|write|put|draft|i-?type|paki-?type|ilagay|isulat)\b/i.exec(introduction)
+  const field=/\b(?:input field|text (?:box|field)|message (?:box|field)|composer|(?:this|the|current|active) chat|dito)\b/i.exec(introduction)
+  if(!action || !field)return
+  // Any additional recipient, application, negation or condition leaves
+  // unconsumed words. Never turn text inside the message into a send command.
+  const rest=introduction.slice(action[0].length).replace(field[0],'')
+  const send=/\b(?:send|submit|i-?send|ipadala)\b/i.test(rest)
+  if(rest.replace(/\b(?:a|the|my|this|it|that|message|me|for|in|into|to|here|and|then|please|just|now|sa|ang|mo|ito|at|tapos|send|submit|i-?send|ipadala)\b|[\s,]/gi,''))return
+  return {text:parts[2].trim(),send}
+}
+/** Ground a model-selected passage in this microphone item. Commands inside
+ * the passage cannot authorize submission or change its recipient. */
+export function resolvedComposerDictation(request:string,proposed?:string){
+  const literal=proposed?.trim()
+  if(!literal || literal.length>4000 || dictatedConversation(request))return
+  const speech=request.toLocaleLowerCase(),words=literal.toLocaleLowerCase()
+  const at=speech.indexOf(words)
+  if(at<0 || at!==speech.lastIndexOf(words) || /[\p{L}\p{N}]/u.test(speech.charAt(at-1)) || /[\p{L}\p{N}]/u.test(speech.charAt(at+literal.length)))return
+  const instruction=request.slice(0,at)+' '+request.slice(at+literal.length)
+  if(!instruction.trim() || /\b(?:do not|don['’]t|instead|if|hindi|huwag|wag|kung|email|mail|slack|teams|whatsapp|textedit|notes|terminal)\b/i.test(instruction))return
+  // This fallback stages a reversible draft. Submission continues to require
+  // a separately grounded send instruction through the existing registry.
+  return {text:request.slice(at,at+literal.length),send:false}
+}
 function dictatedConversation(request: string) {
   const text = withoutWake(request)
   const active = /^(?:please )?(send|submit|draft|type|replace)(?: (?:a |the |my )?(?:message|draft))? (?:asking (?:it|Athena) to |saying |with |in (?:the |my )?active chat[:,] *|: *)([\s\S]+)$/i.exec(text)
   if (active) return [active[0], active[1], 'active chat', active[2]]
   // Speech recognition need not emit quotation marks or a colon. "Saying"
   // establishes a clear boundary; active/current is also an unambiguous target.
-  return /^(?:please )?(send|submit|draft|type|put) (?:this |a message )?(?:to|in|into) (?:my |the )?(.+?(?:chat|conversation|session))\s*(?::\s*|,?\s+saying\s+)([\s\S]+)$/i.exec(text)
+  return /^(?:(?:can|could|would) you |please )*(send|submit|draft|type|put) (?:this |a message )?(?:to|in|into) (?:my |the )?(.+?(?:chat|conversation|session))(?:\s*:\s*|[,.!;]?\s+saying\s*[,:]?\s+)([\s\S]+)$/i.exec(text)
     ?? /^(?:please )?(send|submit|draft|type|put) (?:this |a message )?(?:to|in|into) (?:my |the )?((?:active|current) (?:chat|conversation|session))[, ]+([\s\S]+)$/i.exec(text)
 }
 
 /** Parse explicit commands before asking the local model. No external content is an input here. */
-export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot | Pick<ChatSnapshot,'sessionId'|'sessions'>): VoiceActionPlan | undefined {
+export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot | Pick<ChatSnapshot,'sessionId'|'sessions'>,dictatedSpan?:string): VoiceActionPlan | undefined {
   const text = commandText(request).replace(/\bGoogle Chrome\b/gi,'Chrome').replace(/\bMicrosoft Edge\b/gi,'Edge').replace(/\bMozilla Firefox\b/gi,'Firefox')
   // Dictated content is opaque: never split it into automation instructions.
-  const send = dictatedConversation(request)
+  const field=focusedComposerDictation(request)??resolvedComposerDictation(request,dictatedSpan)
+  const send = field ? [request,field.send?'send':'draft','active chat',field.text] : dictatedConversation(request)
   if (send && /(?:chat|conversation|session)$/i.test(send[2])) {
     const query = send[2].replace(/\s*(?:chat|conversation|session)$/i, '').trim() || 'active'
     const steps: VoiceActionStep[] = [
@@ -52,8 +97,8 @@ export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot |
   if (/^(?:send|submit) (?:this|the|my) (?:draft|drafted message)$/i.test(text) && snapshot.sessionId) return one('athena_chat_send_message', { sessionId: snapshot.sessionId })
   if (/^(?:what|which|show|identify).{0,20}\b(?:model|project)\b.{0,35}(?:selected|active|using|current|open)\b|^(?:show|identify) (?:my |the )?current (?:model|project)$/i.test(text)) return one('athena_chat_target')
   if (/^(?:list|show) (?:the )?(?:chats|conversations) (?:in|for) (?:this|my current|the active) project$/i.test(text)) return one('athena_project_conversations')
-  const effort = /^(?:use|set|change) (?:the )?(?:reasoning (?:effort )?(?:to )?)?(low|medium|high|xhigh|max|minimal|none|auto)(?: reasoning(?: effort)?)?$/i.exec(text)
-  if (effort && snapshot.sessionId) return one('athena_chat_change_effort', { sessionId: snapshot.sessionId, effort: effort[1].toLowerCase() })
+  const effort = spokenReasoningEffort(request)
+  if (effort && snapshot.sessionId && !/\b(?:model|gpt|claude|gemini|provider|api)\b/i.test(text)) return one('athena_chat_change_effort', { sessionId: snapshot.sessionId, effort })
   const accountModel=/^(?:select|use|switch to) (?:the )?(?:model )?(.+?) (?:on|through|using) (.+?)(?: with (low|medium|high|xhigh|max|minimal|none|auto) reasoning)?$/i.exec(text)
   if (accountModel && snapshot.sessionId) return one('athena_chat_choose_model',{sessionId:snapshot.sessionId, model:accountModel[1],provider:accountModel[2],...(accountModel[3]?{effort:accountModel[3].toLowerCase()}:{})})
   const model = /^(?:use|switch to|select) (?:the )?(?:model )?(.+?) with (low|medium|high|xhigh|max|minimal|none|auto) reasoning(?: effort)?$/i.exec(text)
@@ -61,6 +106,8 @@ export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot |
   const explicitModel = /^(?:use|switch to|select) (?:the )?model (.+)$/i.exec(text)
   if (explicitModel && snapshot.sessionId) return one('athena_chat_choose_model', { sessionId: snapshot.sessionId, model: explicitModel[1] })
   if (/^hide (?:the |my )?(?:main (?:Athena )?window|Athena)$/i.test(text)) return one('athena_navigate', {page:'hide'})
+  const meeting=meetingVoiceIntent(text)
+  if(meeting)return one('athena_meeting_awareness',meeting)
   if(/^(?:what|which) (?:Athena |settings )?page (?:am I on|is (?:currently )?open)\b/i.test(text))return one('athena_navigation_location')
   const direction = /^(?:go |navigate )?(back|forward) (?:in|inside) Athena$/i.exec(text)
   if (direction) return one('athena_navigate', {page:direction[1].toLowerCase()})
@@ -83,6 +130,8 @@ export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot |
   if (/^(?:open|show|reveal) (?:this|the active|my current) project(?: folder)? in (?:Finder|(?:Windows )?Explorer)$/i.test(text)) return one('athena_project_reveal')
   const editorProject = /^(?:open|launch) (?:VS\s*Code|Visual Studio Code) and open (?:my |the )?(.+?) project$/i.exec(text)
   if (editorProject) return {kind:'open-project-in-editor',steps:[{name:'athena_project_open',input:{query:editorProject[1]}},{name:'athena_project_open_editor',input:{}}]}
+  const checkProject=/^(?:check(?: on)?|look (?:at|for)|find|show me) (?:my |the )?(.+?) project(?: for me)?$/i.exec(text)
+  if(checkProject)return one('athena_project_list',{query:checkProject[1]})
   const openProject = /^(?:open|switch to|use) (?:my |the )?(.+?)(?: project)?$/i.exec(text)
   if (openProject && (/(?: project)$/i.test(text) || snapshot.sessions?.some(session => session.project?.name.toLowerCase() === openProject[1].toLowerCase()))) return one('athena_project_open', { query: snapshot.sessions?.some(session => session.project?.name.toLowerCase() === text.replace(/^(?:open|switch to|use) (?:my |the )?/i, '').toLowerCase()) ? text.replace(/^(?:open|switch to|use) (?:my |the )?/i, '') : openProject[1] })
   if (/^(?:what (?:branch am I on|is (?:my |the )?(?:current )?branch)|(?:show|report|check|get) (?:my |the )?(?:current branch|git status|working.tree changes|project changes))$/i.test(text)) return one('athena_git_status')
@@ -154,9 +203,9 @@ export function resolveVoiceActionPlan(request: string, snapshot: ChatSnapshot |
   if (site) return one('athena_browser_action', { action: 'open', url: /youtube/i.test(site[1]) ? 'https://www.youtube.com/' : 'https://www.google.com/' })
   const search = /^(?:(?:open )?(Google|YouTube)(?: and search) for|search (Google|YouTube) for|find (?:a )?video (?:about|called)) (.+)$/i.exec(text)
   if (search) return one('athena_browser_action', { action: 'open', url: /google/i.test(search[1] ?? search[2] ?? '') ? `https://www.google.com/search?q=${encodeURIComponent(search[3])}` : `https://www.youtube.com/results?search_query=${encodeURIComponent(search[3])}` })
-  if (/^(?:pause|resume|play)(?: (?:the |this )?(?:video|YouTube|it|playback))?$/i.test(text)) return one('athena_browser_action', { action: 'media', operation: /^pause/i.test(text) ? 'pause' : 'play' })
+  if (/^(?:pause|resume|play)(?: (?:the |this )?(?:video|YouTube|it|playback)| playing)?$/i.test(text)) return one('athena_browser_action', { action: 'media', operation: /^pause/i.test(text) ? 'pause' : 'play' })
   if (/^(?:play|open) (?:the )?first video$/i.test(text)) return one('athena_browser_action', { action: 'first-video' })
-  const numbered = /^(?:play|open|click) (?:the )?(first|second|third|fourth|fifth|\d+)(?:st|nd|rd|th)? (?:video|result)$/i.exec(text)
+  const numbered = /^(?:play|open|click) (?:the )?(first|second|third|fourth|fifth|\d+)(?:st|nd|rd|th)? (?:video|(?:search )?result)$/i.exec(text)
   if (numbered) return one('athena_browser_action', { action: 'video-result', index: ['first','second','third','fourth','fifth'].indexOf(numbered[1].toLowerCase()) + 1 || Number(numbered[1]) })
   if (/^close (?:the |this |current )*(?:browser )?tab$/i.test(text)) return one('athena_browser_action', {action:'close-tab'})
   const address = /^(?:open|visit|navigate to) (https?:\/\/\S+)$/i.exec(text)

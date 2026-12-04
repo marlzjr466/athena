@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +14,7 @@ describe('floating Codex automation ownership',()=>{
   let cwd:string
   beforeEach(()=>{cwd=mkdtempSync(join(tmpdir(),'athena-voice-thread-'))})
   afterEach(()=>{vi.restoreAllMocks();rmSync(cwd,{recursive:true,force:true})})
-  function fixture() {
+  function fixture(runtime={} as CodexCLIService) {
     const receipts:string[]=[], actions:string[]=[]
     let observation=false, status='verified', answer='A model claim.', confirmed=true, lastFailure:string|undefined
     let submittedSearch=false
@@ -33,11 +33,40 @@ describe('floating Codex automation ownership',()=>{
       host.finalText?.(JSON.stringify({status,message:answer}))
       yield {type:'done'}
     })
-    const service=new CodexVoiceAutomation({cwd,service:{} as CodexCLIService,selection,tools,announce,forget})
+    const service=new CodexVoiceAutomation({cwd,service:runtime,selection,tools,announce,forget})
     return {service,stream,selection,tools,dispose,forget,announce,receipts,actions,report:(s:string,m:string)=>{status=s;answer=m},
       markSearchSubmitted:()=>{submittedSearch=true},markObserved:()=>{observation=true},fail:()=>{confirmed=false},toolFailed:(reason:string)=>{lastFailure=reason},
       allowPreInputRetry:(scope:{target?:CodexBrowserTarget}={})=>{retryScope=scope},restrictSearchRetry}
   }
+  it('dispatches a warm verified playback action without another model turn and retains its actual outcome',async()=>{
+    const rpc={}, account=vi.fn(async()=>({email:'account'}))
+    const runtime={connection:async()=>({rpc,accountId:'fixture'}),account} as unknown as CodexCLIService
+    const f=fixture(runtime)
+    f.stream.mockImplementation(async function*(messages,options):AsyncIterable<AIChunk>{
+      const host=options!.nativeCodex!
+      host.persist({threadId:'thread-a',account:'fixture:account',cwd,voiceAutomation:true,submission:'completed',
+        turnId:'turn-a',lastMessageId:messages[0].id})
+      host.finalText?.(JSON.stringify({status:'verified',message:'Updated.'}))
+      yield {type:'done'}
+    })
+    f.actions.push('Chrome is focused.')
+    await f.service.run('lease','a','Open Chrome',()=>true)
+    const bindComputerTurn=vi.fn(),execute=vi.fn(async()=>{
+      f.actions.splice(0,f.actions.length,'Verified that playback is paused.')
+      return '{"ok":true}'
+    })
+    f.tools.mockImplementationOnce(()=>({
+      definitions:[],assertAccess:()=>{},verifiedResults:()=>f.actions,verifiedActions:()=>f.actions,
+      hasObservation:()=>true,canRunLocalPlayback:id=>id==='thread-a',bindComputerTurn,execute,
+    }))
+    const paused=await f.service.run('lease','b','Pause it.',()=>true)
+    expect(paused).toMatchObject({ok:true,text:'Verified that playback is paused.'})
+    expect(execute).toHaveBeenCalledExactlyOnceWith('athena_browser_action',{action:'media',operation:'pause'},expect.any(AbortSignal))
+    expect(bindComputerTurn).toHaveBeenCalledWith({rpc,threadId:'thread-a',turnId:'local:b',cwd:realpathSync(cwd)},false)
+    expect(f.stream).toHaveBeenCalledTimes(1)
+    await f.service.run('lease','c','What do you see?',()=>true)
+    expect(f.stream.mock.calls[1][1]?.nativeCodex?.voiceContext).toContain('playback is paused')
+  })
   it('reuses one native thread and model across follow-ups, returning only actual verified results',async()=>{
     const f=fixture()
     f.receipts.push('Chrome is focused.')
@@ -93,6 +122,18 @@ describe('floating Codex automation ownership',()=>{
     expect((await f.service.run('lease','2','What is visible?',()=>true)).text).toBe('There are two visible tabs.')
     expect((await f.service.run('lease','3','Play a video',()=>true)).ok).toBe(false)
   })
+  it('can report a verified launch plus a named control from the local observation',async()=>{
+    const f=fixture()
+    f.actions.push('VS Code is open.')
+    f.markObserved()
+    f.report('observation','I think there is a control named Unknown.')
+    const instruction='Open VS Code and describe one visible control.'
+    expect((await f.service.run('lease','a',instruction,()=>true)).ok).toBe(false)
+    f.receipts.push('Observed 12 controls in VS Code. Identified controls: Explorer.')
+    expect(await f.service.run('lease','b',instruction,()=>true)).toMatchObject({
+      ok:true,text:'VS Code is open. Observed 12 controls in VS Code. Identified controls: Explorer.',
+    })
+  })
   it.each(['observation','verified','blocked'])('cannot report a requested change from a screenshot (model status %s)',async status=>{
     const f=fixture()
     f.markObserved(); f.receipts.push('Observed the approved browser window.')
@@ -127,6 +168,10 @@ describe('floating Codex automation ownership',()=>{
     const result=await f.service.run('lease','1','Open a new tab and play the first result',()=>true)
     expect(result).toEqual({ok:false,message:'Opened a tab in the current Chrome window. The remaining objective could not be verified.'})
     expect(f.announce.mock.lastCall?.[0].phase).toBe('failed')
+    f.service.disconnect('lease')
+    await f.service.run('lease','2','Continue what you were doing earlier.',()=>true)
+    expect(f.stream.mock.calls[1][0][0].content).toContain('Open a new tab and play the first result')
+    expect(f.forget).toHaveBeenCalledWith('voice:lease')
   })
   it('binds an explicitly spoken retry to the previous exact search, native thread and target',async()=>{
     const f=fixture(),objective='Search for relaxing piano.',spoken='Um. I just focused it now. Can you try?'

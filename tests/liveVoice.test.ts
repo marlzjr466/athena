@@ -15,11 +15,11 @@ describe('GPT-Live main-process session and voice library',()=>{
   const build=()=>new LiveVoiceService(file,()=>settings,async()=>key,async()=>'test-account',()=>allowed,next=>{settings=next},fetcher)
   const offer=()=>({action:'start' as const,request:randomUUID(),mode:'floating' as const,sdp:'v=0 fixture'})
   const answer=()=>Response.json({session:{id:'session-fixture'},transport:{type:'webrtc',sdp:'v=0 answer'}})
-  beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'athena-live-fixture-'));file=join(dir,'ledger');settings=structuredClone(liveVoiceDefaults);allowed=true;key='fixture-key';fetcher.mockReset()})
+  beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'athena-live-fixture-'));file=join(dir,'ledger');settings={...structuredClone(liveVoiceDefaults),engine:'live'};allowed=true;key='fixture-key';fetcher.mockReset()})
   afterEach(()=>{rmSync(dir,{recursive:true,force:true});vi.useRealTimers()})
   it('migrates the voice default and keeps a previous local selection and microphone consent',()=>{
     const saved=restoreSettings({localVoice:{...restoreSettings({}).localVoice,engine:'higgs-tts-3-4b'}})
-    expect(saved.localVoice.engine).toBe('chatterbox-turbo');expect(saved.liveVoice).toMatchObject({engine:'live',cloudAllowed:false,monthlyUSD:80,idleSeconds:60,voices:[]})
+    expect(saved.localVoice.engine).toBe('chatterbox-turbo');expect(saved.liveVoice).toMatchObject({engine:'realtime',cloudAllowed:false,monthlyUSD:80,idleSeconds:60,voices:[]})
     expect(fetcher).not.toHaveBeenCalled()
   })
   it('creates an original voice once, reuses the returned ID, and preserves explicit selections on regeneration',async()=>{

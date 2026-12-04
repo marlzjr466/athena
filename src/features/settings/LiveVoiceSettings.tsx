@@ -5,6 +5,7 @@ import { useAthena } from '../../store/athenaStore'
 import { desktop } from '../../services/desktop'
 import { LivePeer } from '../../services/speech/livePeer'
 import { MicrophoneSource, onAudioDevices } from '../../services/speech/audioDevices'
+import { realtimeVoices } from '../../../shared/realtimeVoice'
 import { acousticTraits, BUILTIN_VOICES, initialDesign, sampleLines, designSchema, type LiveReply, type LiveVoiceSettings, type VoiceDesign, type VoiceMemoryView, type LiveCommand } from '../../../shared/liveVoice'
 
 const currency=(value=0)=>'$'+value.toFixed(4)
@@ -13,6 +14,8 @@ const message=(error:unknown)=>error instanceof Error?error.message.replace(/^Er
 export function LiveVoiceSettings() {
   const settings=useAthena(s=>s.snapshot!.settings), update=useAthena(s=>s.update)
   const live=settings.liveVoice
+  const realtime=live.engine==='realtime'
+  const engineName=realtime?'GPT-Realtime 2.1':'GPT-Live 1.1'
   const [status,setStatus]=useState<LiveReply>({})
   const [notice,setNotice]=useState(''),[working,setWorking]=useState('')
   const [design,setDesign]=useState<VoiceDesign>(live.design)
@@ -42,7 +45,7 @@ export function LiveVoiceSettings() {
     return ()=>{mounted=false;clearInterval(timer);off();offSpeech();stop()}
   },[])
   useEffect(()=>{
-    if(settings.strictOffline || settings.voiceMuted || !settings.voiceEnabled || settings.doNotDisturb || live.engine!=='live')stop()
+    if(settings.strictOffline || settings.voiceMuted || !settings.voiceEnabled || settings.doNotDisturb || live.engine==='local')stop()
     else peer.current?.setVolume(settings.voiceVolume)
   },[settings.strictOffline,settings.voiceMuted,settings.voiceEnabled,settings.doNotDisturb,settings.voiceVolume,live.engine])
   async function run(label:string,fn:()=>Promise<void>){
@@ -69,7 +72,7 @@ export function LiveVoiceSettings() {
     }
     if(token!==generation.current){release();return}
     const connection=new LivePeer({mode,settings:live,volume:settings.voiceVolume,language,stream,voice,
-      state:(phase,detail)=>setNotice(detail??({connecting:'Connecting to OpenAI…',speaking:'Playing GPT-Live audio.',listening:'GPT-Live connected.',working:'Processing…'}[phase])),
+      state:(phase,detail)=>setNotice(detail??({connecting:'Connecting to OpenAI…',speaking:'Playing OpenAI voice audio.',listening:'Voice connected.',working:'Processing…'}[phase])),
       ended:reason=>{if(peer.current===connection){peer.current=null;release();busy.current=false;setWorking('');const {connectedMs,firstAudioMs,receivedPackets,outputFragments}=connection.metrics
         setNotice([reason,connectedMs?'Connected in '+connectedMs+' ms.':'',firstAudioMs?'First audible output in '+firstAudioMs+' ms.':connectedMs?'No audible output detected. Received '+receivedPackets+' audio packets and '+outputFragments+' speech updates.':''].filter(Boolean).join(' '));void refresh().catch(()=>{})}}})
     peer.current=connection
@@ -88,17 +91,23 @@ export function LiveVoiceSettings() {
     }catch(error){setMemory(undefined);setNotice(message(error))}
   }
   const paidUnavailable=!!working || !status.credential || settings.strictOffline || !settings.voiceEnabled || settings.voiceMuted || settings.doNotDisturb
-  return <Section title="GPT-Live 1.1" description="Floating conversations use OpenAI speech-to-speech. Wake-word detection stays on this device.">
+  return <Section title={engineName} description="Floating conversations use OpenAI speech-to-speech. Wake-word detection stays on this device.">
     <SettingRow title="Allow cloud voice after wake" description="Sends microphone audio and delegated task results to OpenAI while a voice session is active. API usage is billed."><Toggle label="Allow cloud voice after wake" checked={live.cloudAllowed} onChange={cloudAllowed=>void change({cloudAllowed})}/></SettingRow>
     <SettingRow title="OpenAI API connection" description={status.credential===undefined?'Checking the saved credential…':status.credential?'Using the verified key from AI Settings.':'Connect an OpenAI API key in AI Settings.'}><button className="button secondary" disabled={!!working||settings.strictOffline} onClick={()=>void run('check',async()=>{const r=await desktop.liveVoice({action:'check'});setNotice(r.message??'Connection checked.')})}>Test connection</button></SettingRow>
-    <SettingRow title="Speaking voice" description="Voice changes take effect at the next session."><CustomSelect ariaLabel="GPT-Live speaking voice" value={live.voice} options={[...options(BUILTIN_VOICES),...live.voices.map(v=>({value:v.id,label:v.name}))]} onChange={voice=>void change({voice,chosen:true})}/></SettingRow>
+     {realtime ? <>
+      <SettingRow title="Speaking voice"><CustomSelect ariaLabel="Realtime speaking voice" value={live.realtime.voice} options={options(realtimeVoices)} onChange={v=>void change({realtime:{...live.realtime,voice:v as typeof live.realtime.voice}})}/></SettingRow>
+      <SettingRow title="Reasoning effort"><CustomSelect ariaLabel="Voice reasoning effort" value={live.realtime.effort} options={options(['minimal','low','medium','high'])} onChange={v=>void change({realtime:{...live.realtime,effort:v as typeof live.realtime.effort}})}/></SettingRow>
+      {([['interactive','Jarvis-style interaction and direct tools'],['screen','Screen awareness'],['adaptive','Refresh the shared window on speech and actions'],['deduplicate','Skip unchanged screenshots'],['annotations','Visual pointing and annotations']] as const).map(([key,label])=><SettingRow key={key} title={label}><Toggle label={label} checked={live.realtime[key]} onChange={value=>void change({realtime:{...live.realtime,[key]:value}})}/></SettingRow>)}
+      <SettingRow title="Minimum screenshot interval"><CustomSelect ariaLabel="Minimum screenshot interval" value={String(live.realtime.captureIntervalMs)} options={[1000,3000,5000,10000,30000].map(ms=>({value:String(ms),label:ms/1000+' s'}))} onChange={v=>void change({realtime:{...live.realtime,captureIntervalMs:Number(v)}})}/></SettingRow>
+      <SettingRow title="Fallback when Realtime is unavailable"><CustomSelect ariaLabel="Realtime fallback engine" value={live.realtime.fallbackEngine} options={[{value:'live',label:'OpenAI GPT-Live 1.1'},{value:'local',label:'Local voice'}]} onChange={v=>void change({realtime:{...live.realtime,fallbackEngine:v as 'live'|'local'}})}/></SettingRow>
+    </> : <SettingRow title="Speaking voice"   description="Voice changes take effect at the next session."><CustomSelect ariaLabel="GPT-Live speaking voice" value={live.voice} options={[...options(BUILTIN_VOICES),...live.voices.map(v=>({value:v.id,label:v.name}))]} onChange={voice=>void change({voice,chosen:true})}/></SettingRow>}
     <SettingRow title="Preview language"><CustomSelect ariaLabel="Preview language" value={language} options={options(Object.keys(sampleLines))} onChange={v=>setLanguage(v as typeof language)}/></SettingRow>
-    <SettingRow title="Test GPT-Live" description="Previews send silence and play a short sample. Conversation tests use the microphone. Both use the voice budget."><div className="voice-actions"><button className="button secondary" disabled={paidUnavailable} onClick={()=>void start('preview')}>Preview voice</button><button className="button secondary" disabled={paidUnavailable} onClick={()=>void start('test')}>Test voice conversation</button>{(working==='test'||working==='preview')&&<button className="button secondary" onClick={stop}>Stop</button>}</div></SettingRow>
+    <SettingRow title={'Test '+engineName} description="Previews send silence and play a short sample. Conversation tests use the microphone. Both use the voice budget."><div className="voice-actions"><button className="button secondary" disabled={paidUnavailable} onClick={()=>void start('preview')}>Preview voice</button><button className="button secondary" disabled={paidUnavailable} onClick={()=>void start('test')}>Test voice conversation</button>{(working==='test'||working==='preview')&&<button className="button secondary" onClick={stop}>Stop</button>}</div></SettingRow>
     <SettingRow title="Full-duplex conversation" description="Keep listening during Athena’s spoken reply."><Toggle label="Full-duplex conversation" checked={live.fullDuplex} onChange={fullDuplex=>void change({fullDuplex})}/></SettingRow>
-    <SettingRow title="Automatic local fallback"><Toggle label="Automatic local fallback" checked={live.fallback} onChange={fallback=>void change({fallback})}/></SettingRow>
+    <SettingRow title="Automatic voice fallback"><Toggle label="Automatic voice fallback" checked={live.fallback} onChange={fallback=>void change({fallback})}/></SettingRow>
     <SettingRow title="Conversation instructions"><textarea aria-label="Conversation instructions" className="settings-input" defaultValue={live.personality} maxLength={3000} onBlur={e=>void change({personality:e.target.value})}/></SettingRow>
     <SettingsDisclosure title="Voice conversation memory">
-      <SettingRow title="Conversation retention" description="Keep recent dialogue and older conversation notes on this device. Athena shares a bounded history with GPT-Live when reconnecting. Saved preferences carry across conversations.">
+      <SettingRow title="Conversation retention" description="Keep recent dialogue and older conversation notes on this device. Athena shares a bounded history with the active cloud voice engine when reconnecting. Saved preferences carry across conversations.">
         <CustomSelect ariaLabel="Voice conversation retention" value={String(live.historyDays)} options={[{value:'0',label:'Until Athena quits'},...([1,7,30] as const).map(d=>({value:String(d),label:d+' days after last activity'}))]} onChange={days=>{setMemory(undefined);void change({historyDays:Number(days) as LiveVoiceSettings['historyDays']})}}/>
       </SettingRow>
       <SettingRow title="Conversation history"><div className="voice-actions"><button className="button secondary" onClick={()=>void manage('inspect')}>Review history</button><button className="button secondary" disabled={status.active} onClick={()=>void manage('new')}>New conversation</button></div></SettingRow>
@@ -111,7 +120,7 @@ export function LiveVoiceSettings() {
         <div className="voice-actions"><button className="button secondary" disabled={status.active||!note.trim()} onClick={()=>void manage(noteId?'edit-note':'save-note',noteId||undefined,note.trim())}>Save memory</button><button className="button secondary" disabled={status.active||!noteId} onClick={()=>void manage('remove-note',noteId)}>Remove memory</button></div>
       </>}
     </SettingsDisclosure>
-    <SettingsDisclosure title="Custom Voice Designer">
+    {!realtime && <SettingsDisclosure title="Custom Voice Designer">
       <SettingRow title="Adult voice profile"><CustomSelect ariaLabel="Adult voice profile" value={design.profile} options={options(['Athena Youthful','Calm guide','Custom adult voice'])} onChange={profile=>setDesign(profile==='Athena Youthful'?initialDesign:profile==='Calm guide'?{...initialDesign,name:'Calm guide',profile,description:'An original adult voice with a warm mid-range pitch, smooth resonance, and unhurried, clear conversational delivery.',traits:[3,3,4,5,3,2,2]}:{...design,profile:'Custom adult voice'})}/></SettingRow>
       <SettingRow title="Voice name"><input className="settings-input" aria-label="Voice name" maxLength={80} value={design.name} onChange={e=>setDesign({...design,name:e.target.value})}/></SettingRow>
       <SettingRow title="Acoustic description" description="Describe an original adult voice. Adjustments below become part of the design prompt."><textarea className="settings-input" aria-label="Acoustic description" rows={4} maxLength={2200} value={design.description} onChange={e=>setDesign({...design,description:e.target.value})}/></SettingRow>
@@ -120,10 +129,10 @@ export function LiveVoiceSettings() {
       {live.voices.length>0&&<><SettingRow title="Saved custom voices"><CustomSelect ariaLabel="Saved custom voices" value={library} options={[{value:'',label:'Select a voice'},...live.voices.map(v=>({value:v.id,label:v.name}))]} onChange={value=>{const v=live.voices.find(item=>item.id===value);setLibrary(value);setRename(v?.name??'');if(v)setDesign(v.design)}}/></SettingRow>
       {saved&&<><SettingRow title="Library name"><input aria-label="Library name" className="settings-input" maxLength={80} value={rename} onChange={e=>setRename(e.target.value)}/><button className="button secondary" disabled={!rename.trim()} onClick={()=>void change({voices:live.voices.map(v=>v.id===saved.id?{...v,name:rename.trim()}:v)})}>Save voice</button></SettingRow>
       <div className="voice-actions"><button className="button secondary" disabled={paidUnavailable} onClick={()=>void start('preview',saved.id)}>Preview saved voice</button><button className="button secondary" disabled={!!working||!status.credential||settings.strictOffline||!designSchema.safeParse(design).success} onClick={()=>void generate(true)}>Regenerate voice</button><button className="button secondary" onClick={()=>void change({voice:saved.id,chosen:true})}>Set as default</button><button className="button secondary" onClick={()=>{void change({voices:live.voices.filter(v=>v.id!==saved.id),...(live.voice===saved.id?{voice:'marin'}:{})});setLibrary('')}}>Remove local reference</button></div></>}</>}
-    </SettingsDisclosure>
+    </SettingsDisclosure>}
     <SettingsDisclosure title="Usage and budget">
       {([['monthlyUSD','Monthly voice budget (USD)',0,10000],['idleSeconds','Inactivity timeout (seconds)',5,600],['maxSeconds','Maximum session duration (seconds)',15,3600]] as const).map(([key,title,min,max])=><SettingRow key={key} title={title}><input className="settings-input" aria-label={title} type="number" defaultValue={live[key]} min={min} max={max} step={key==='monthlyUSD'?0.01:1} onBlur={e=>{if(e.target.value&&e.target.validity.valid)void change({[key]:e.target.valueAsNumber});else{e.target.value=String(live[key]);setNotice('Enter a value between '+min+' and '+max+'.')}}}/></SettingRow>)}
-      <SettingRow title="Estimated voice usage" description="UTC reporting periods. Active time is $0.05/min with a 15-second initialization minimum. Athena closes idle sessions. Backend model usage is billed separately."><span>Today {currency(status.daily)} · Month {currency(status.monthly)}</span></SettingRow>
+      <SettingRow title="Estimated voice usage" description="Both OpenAI voice engines share this monthly allowance. GPT-Live uses active minutes. Realtime estimates use provider token receipts. Delegated work is billed separately."><span>Today {currency(status.daily)} · Month {currency(status.monthly)}</span></SettingRow>
       <SettingRow title="Athena voice budget remaining"><span>{status.monthly===undefined?'Checking…':currency(Math.max(0,live.monthlyUSD-status.monthly))}</span></SettingRow>
       {!!status.uncertain&&<SettingRow title="Unconfirmed session allowance held" description="Athena reserves the maximum authorized duration when OpenAI does not confirm the outcome."><span>{currency(status.uncertain)}</span></SettingRow>}
       {status.active&&<SettingRow title="Current session" description={'Provider-reported duration: '+(status.reported??0)+' seconds'}><span>{status.seconds}s · {currency(status.cost)}</span></SettingRow>}

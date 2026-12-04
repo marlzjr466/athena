@@ -115,11 +115,11 @@ export class MicrophoneSource {
   private key?: string
   private stale = false
   private off: () => void
-  constructor(private constraints: () => MediaTrackConstraints, private changed: () => void) {
+  constructor(private constraints: () => MediaTrackConstraints, private changed: () => void, private fixedDevice?:string) {
     let previous = currentAudioDevices().input.deviceId
     this.off = onAudioDevices(next => {
       const id = next.input.deviceId
-      if (id !== previous) {
+      if (!this.fixedDevice && id !== previous) {
         previous = id
         const track = this.stream?.getAudioTracks()[0]
         const actual = track?.getSettings()
@@ -142,7 +142,7 @@ export class MicrophoneSource {
   }
   private async open(attempt = 0): Promise<MediaStream> {
     this.stream?.getTracks().forEach(t => t.stop()); this.stream = undefined; this.stale = false
-    const constraints = await microphoneConstraints(this.constraints())
+    const constraints = this.fixedDevice ? {video:false,audio:{...this.constraints(),deviceId:{exact:this.fixedDevice}}} : await microphoneConstraints(this.constraints())
     if (this.closed) throw new Error('Microphone capture was cancelled.')
     let stream: MediaStream
     try { stream = await navigator.mediaDevices.getUserMedia(constraints) }

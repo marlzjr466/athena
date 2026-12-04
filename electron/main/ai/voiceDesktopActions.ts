@@ -1,8 +1,8 @@
-import type { InstalledApplications } from '../desktop/installedApplications'
+import type { InstalledApplication, InstalledApplications } from '../desktop/installedApplications'
 import { knownApplication } from '../desktop/desktopContext'
 import { z } from 'zod'
 import { APPLICATIONS, windowActionSchema, accessibilityScrollSchema } from '../../../shared/desktopActions'
-import { parseBrowserSearchRequest, parseBrowserTabRequest } from '../../../shared/applicationAutomation'
+import { canonicalSiteURL, matchesSearchTopic, parseBrowserSearchRequest, parseBrowserTabRequest } from '../../../shared/applicationAutomation'
 import { voiceBrowserActionSchema } from '../../../shared/voiceBrowser'
 import { nativeActionResultSchema, type NativeActionMetadata } from './nativeActionRegistry'
 import { ChatError } from './AIProvider'
@@ -22,7 +22,7 @@ export function dictatedBrowserText(instruction:string, candidate:unknown, searc
   const request=instruction.trim().replace(/^(?:hey\s+)?athena[,!: ]+/i,'')
     .replace(/^(?:(?:can|could|would) you\s+|please\s+)+/i,'').replace(/[.!?]+$/u,'').trim()
   const parsed=parseBrowserSearchRequest(instruction)
-  if(parsed)return parsed.query.toLowerCase()===candidate.trim().toLowerCase()
+  if(parsed)return searchOnly?matchesSearchTopic(parsed.query,candidate,instruction):parsed.query===candidate
   if(searchOnly || !/\b(?:type|enter|fill)\b/i.test(request))return false
   if(instruction.includes('"'+candidate+'"') || instruction.includes('“'+candidate+'”'))return true
   const entry=/^(?:type|enter)\s+(.+?)(?:\s+(?:into|in)\s+(?:the\s+)?[^.!?]+)?$/iu.exec(request)
@@ -32,7 +32,7 @@ export function voiceDesktopActions(desktop: DesktopTools, browser: VoiceBrowser
   contextAction?(input:Record<string,unknown>,text:string,signal:AbortSignal,revalidate:()=>Promise<void>):Promise<Record<string,unknown>>
   selectWindow?(selection:'current'|'other'|'other-display',name:string|undefined,signal:AbortSignal):Promise<Record<string,unknown>>
   catalog:InstalledApplications
-  trusted(key:string):boolean
+  trusted(app:InstalledApplication):boolean
   confirm(message:string,signal:AbortSignal):Promise<boolean>
 }): NativeActionMetadata[] {
   const common = { confirmation: 'explicit-user-command' as const, cancellable: true as const, resultSchema: nativeActionResultSchema }
@@ -76,13 +76,13 @@ export function voiceDesktopActions(desktop: DesktopTools, browser: VoiceBrowser
           if(changing && /terminal|powershell|command prompt|iterm|console/i.test(target.name))throw new ChatError('Use authorized project terminal tools for terminal input.')
           if(changing && !await discovery.confirm('Allow '+operation+' in '+target.name+'? Review the target and its effects.',signal))throw new ChatError('Application action declined.')
           await revalidate()
-          if(!discovery.trusted(target.key))throw new ChatError('Application authorization changed.')
+          if(!discovery.trusted(target))throw new ChatError('Application authorization changed.')
           const selector=String(input.label??input.shortcut??input.operation??'')
           return installedReceipt(await desktop.installedAction(target,operation,selector,signal,String(input.text??input.direction??'')))
         }}
     }) : []),
     { ...common, id: 'athena.desktop.runningApps', toolName: 'athena_desktop_running_apps', description: 'List running desktop applications. Names and foreground status only; no window contents.', inputSchema: z.object({}).strict(), requiredPermission: 'desktopApplicationControl', requiredOSPermission: 'applicationDetection', repeatable: true,
-      run: async (_input, _options, signal) => { const apps = await desktop.runningApplications(signal); return { ok: true, data: apps, message: apps.length ? `Running applications: ${apps.slice(0, 12).map(app => app.name).join(', ')}.` : 'No visible application windows were found.' } } },
+      run: async (_input, _options, signal) => { const apps = (await desktop.runningApplications(signal)).map(({app, name, active}) => ({app, name, active})); return { ok: true, data: apps, message: apps.length ? `Running applications: ${apps.slice(0, 12).map(app => app.name).join(', ')}.` : 'No visible application windows were found.' } } },
     { ...common, id: 'athena.desktop.inspectActive', toolName: 'athena_desktop_inspect_active', description: 'Inspect the actual frontmost supported application. Never infer a window behind Athena.', inputSchema: z.object({}).strict(), requiredPermission: 'desktopUIInteraction', additionalPermissions: ['desktopApplicationControl'], requiredOSPermission: 'accessibilityControl', repeatable: true,
       additionalOSPermissions: ['applicationDetection'], intent: text => /\b(?:inspect|read|show|what|check)\b/i.test(text),
       run: async (_input, _options, signal) => {
@@ -133,14 +133,14 @@ export function voiceDesktopActions(desktop: DesktopTools, browser: VoiceBrowser
           if(input.action==='tabs')return true
           if(input.action==='select')return typeof input.query==='string' && input.query.toLowerCase()===tab.query?.toLowerCase()
           if(input.action==='open' || input.action==='window' && input.operation==='navigate')
-            return typeof input.url==='string' && URL.canParse(input.url) && new URL(input.url).href===tab.destination
+            return !!tab.destination && typeof input.url==='string' && canonicalSiteURL(input.url)===tab.destination
           return input.action==='window' && input.operation==='current' && !!tab.browser && input.url===undefined
         }
         if(input.action==='window' || input.action==='open'){
           const search=parseBrowserSearchRequest(text)
           if(search){
             if(input.browser!==undefined && input.browser!==search.browser)return false
-            const exactURL=typeof input.url==='string' && URL.canParse(input.url) && new URL(input.url).href===search.destination
+            const exactURL=!!search.destination && typeof input.url==='string' && canonicalSiteURL(input.url)===search.destination
             if(input.action==='open' || input.operation==='navigate')return exactURL
             if(input.operation==='new-tab')return search.newTab && (input.url===undefined || exactURL)
             return input.operation==='current' && !!search.browser && input.url===undefined

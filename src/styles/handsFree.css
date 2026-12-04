@@ -30,3 +30,6 @@
 .hands-free-status .hands-free-diagnostic[aria-pressed="true"] { color: #07111b; background: var(--cyan, #6be8ff); }
 .hands-free-status .hands-free-diagnostic:disabled { opacity: .55; cursor: default; }
 .hands-free-status button:focus-visible { outline: 2px solid var(--cyan, #6be8ff); outline-offset: 2px; }
+
+.floating-meeting-indicator{position:absolute;top:5%;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:4px;padding:2px 7px;border-radius:10px;background:#10252bed;color:#d2f7ee;font:10px system-ui;pointer-events:none;z-index:3}
+.floating-meeting-indicator>span{height:5px;width:5px;border-radius:50%;background:#70dbbd}

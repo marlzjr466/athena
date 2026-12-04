@@ -1,3 +1,5 @@
+import type { AudioBands } from '../../../shared/speech'
+import { spectrumReader } from './avatarSpectrum'
 import { MicrophoneSource } from './audioDevices'
 import type { AthenaAPI } from '../../../shared/contracts'
 import { MAX_AUDIO_BYTES, MAX_RECORDING_MS, type VoiceIdentity, type VoicePhase } from '../../../shared/voice'
@@ -30,7 +32,7 @@ interface Recording extends VoiceIdentity {
   audioContext?: AudioContext; analyser?: AnalyserNode; levelFrame?: number
   source?: MicrophoneSource; inputNode?: MediaStreamAudioSourceNode; destination?: MediaStreamAudioDestinationNode
 }
-interface CaptureHooks { state(phase: VoicePhase, message?: string): void; transcript(text: string, sessionId: string): void; level?(value: number): void; meter?(available: boolean): void }
+interface CaptureHooks { state(phase: VoicePhase, message?: string): void; transcript(text: string, sessionId: string): void; level?(value: number, bands?: AudioBands): void; meter?(available: boolean): void }
 
 export class VoiceCapture {
   private active?: Recording
@@ -56,12 +58,14 @@ export class VoiceCapture {
       recording.audioContext = context; recording.analyser = analyser
       this.hooks.meter?.(true)
       const values = new Uint8Array(analyser.fftSize)
+      const readBands=spectrumReader(analyser,context.sampleRate)
       const sample = () => {
         if (this.active !== recording || recording.phase === 'idle') return
         analyser.getByteTimeDomainData(values)
         let sum = 0
         for (const value of values) { const normalized = (value - 128) / 128; sum += normalized * normalized }
-        this.hooks.level?.(Math.min(1, Math.sqrt(sum / values.length) * 3.2))
+        const level=Math.min(1, Math.sqrt(sum / values.length) * 3.2)
+        this.hooks.level?.(level,level ? readBands() : undefined)
         recording.levelFrame = requestAnimationFrame(sample)
       }
       void context.resume().catch(() => {})

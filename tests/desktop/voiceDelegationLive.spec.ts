@@ -24,7 +24,7 @@ for(const interrupt of [false,true])test(interrupt?'synthetic stop clicking inte
       execFileSync('/usr/bin/say',['-v','Samantha','--file-format=WAVE','--data-format=LEI16@16000','-o',stopFile,'Stop clicking.'])
       stopPhrase=(await readFile(stopFile)).toString('base64')
     }
-    const settings={...liveVoiceDefaults,cloudAllowed:true,maxSeconds:40,idleSeconds:30,monthlyUSD:0.1}
+    const settings={...liveVoiceDefaults,engine:'live' as const,cloudAllowed:true,maxSeconds:40,idleSeconds:30,monthlyUSD:0.1}
     await writeFile(join(profile,'settings.json'),JSON.stringify({floatingEnabled:false,randomActions:false,randomMovement:false,voiceEnabled:true,voiceMuted:false,liveVoice:settings,automationPermissions:{conversationManagement:true}}))
     app=await electron.launch({executablePath:process.env.ATHENA_VOICE_TEST_BINARY ?? resolve('release/mac-arm64/Athena.app/Contents/MacOS/Athena'),
       args:['--use-fake-device-for-media-stream','--mute-audio','--autoplay-policy=no-user-gesture-required','--user-data-dir='+profile]})

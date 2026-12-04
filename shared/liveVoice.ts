@@ -1,3 +1,4 @@
+import { realtimePreferences, realtimeUsageSchema, realtimeCallSchema, type ToolReceipt } from './realtimeVoice'
 import { z } from 'zod'
 
 export const LIVE_MODEL = 'gpt-live-1.1'
@@ -25,7 +26,7 @@ export function designPrompt(design:VoiceDesign) {
 }
 export const savedVoiceSchema = z.object({ id:voiceId, name:z.string().min(1).max(80), prompt:z.string().max(4000), account:z.string().min(1), createdAt:z.number(), design:designSchema })
 export const liveVoiceSchema = z.object({
-  engine:z.enum(['live','local']).default('live'), cloudAllowed:z.boolean().default(false), fallback:z.boolean().default(true),
+  engine:z.enum(['realtime','live','local']).default('realtime'), realtime:realtimePreferences.default(realtimePreferences.parse({})), cloudAllowed:z.boolean().default(false), fallback:z.boolean().default(true),
   fullDuplex:z.boolean().default(true), voice:z.union([z.enum(BUILTIN_VOICES),voiceId]).default('marin'),
   chosen:z.boolean().default(false), voices:z.array(savedVoiceSchema).max(100).default([]),
   design:designSchema.default(initialDesign),
@@ -46,18 +47,26 @@ export interface VoiceMemoryView {
   id:string; conversations:{id:string;updated:number}[]; recent:VoiceEntry[]; summary:string[];
   notes:{id:string;text:string}[]; compacted:number; persistent:boolean
 }
+export const voiceMetricsSchema=z.object({
+  connectedMs:z.number(),firstAudioMs:z.number(),speechEndToAudioMs:z.number(),speechEndToToolMs:z.number(),toolMs:z.number(),interruptionMs:z.number(),delegations:z.number(),
+  captureMs:z.number().optional(),functionToInputMs:z.number().optional(),inputAndVerificationMs:z.number().optional(),
+}).strict()
 export const liveCommandSchema = z.discriminatedUnion('action',[
   z.object({action:z.literal('checkpoint'),request,entries:z.array(voiceEntrySchema).max(64)}),
   z.object({action:z.literal('memory'),operation:z.enum(['inspect','new','select','clear','save-note','remove-note','edit-note']),id:z.string().uuid().optional(),text:z.string().trim().min(1).max(400).optional()}),
   z.object({action:z.literal('status')}),z.object({action:z.literal('check')}),
   z.object({action:z.literal('generate'), design:designSchema, regenerate:z.boolean().optional()}),
   z.object({action:z.literal('start'), request, sdp:z.string().startsWith('v=0').max(64000), mode:z.enum(['floating','preview','test']), language:z.enum(['English','Filipino','Taglish']).default('English'),initial:z.string().max(3000).optional(),voice:voiceId.optional()}),
+  z.object({action:z.literal('function'),request,call:realtimeCallSchema}),
+  z.object({action:z.literal('cancel-functions'),request}),
+  z.object({action:z.literal('pause-functions'),request,paused:z.boolean()}),
+  z.object({action:z.literal('tokens'),request,response:z.string().min(1).max(150),usage:realtimeUsageSchema}),
   z.object({action:z.literal('usage'), request, seconds:z.number().nonnegative().finite().max(86400)}),
-  z.object({action:z.literal('stop'), request, finalSeconds:z.number().nonnegative().finite().max(86400).optional()}),
+  z.object({action:z.literal('stop'), request, metrics:voiceMetricsSchema.optional(), finalSeconds:z.number().nonnegative().finite().max(86400).optional()}),
   z.object({action:z.literal('billing')}),
 ])
 export type LiveCommand = z.input<typeof liveCommandSchema>
 export interface LiveReply {
-  conversationId?:string; memory?:VoiceMemoryView; endConversation?:boolean; restoredItems?:number; credential?:boolean; message?:string; sdp?:string; sessionId?:string; expiresAt?:number
+  protocol?:'realtime'|'live'; receipt?:ToolReceipt; seed?:Array<{role:'user'|'assistant';text:string}>; conversationId?:string; memory?:VoiceMemoryView; endConversation?:boolean; restoredItems?:number; credential?:boolean; message?:string; sdp?:string; sessionId?:string; expiresAt?:number
   saved?:z.infer<typeof savedVoiceSchema>; uncertain?:number; daily?:number; monthly?:number; seconds?:number; reported?:number; cost?:number; threshold?:number; active?:boolean
 }

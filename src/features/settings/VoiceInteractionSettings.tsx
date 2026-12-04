@@ -4,6 +4,7 @@ import { CustomSelect } from '../../components/ui/CustomSelect'
 import { Section, SettingRow, Slider, Toggle } from '../../components/ui/Controls'
 import { desktop } from '../../services/desktop'
 import { useAthena } from '../../store/athenaStore'
+import { handsFreeStatus } from '../voice/handsFreeStatus'
 
 const sensitivities = [
   { value: 'low', label: 'Low · fewer false activations' },
@@ -17,10 +18,10 @@ const suppressionLevels = [
 ]
 
 export function VoiceInteractionSettings() {
-  const { snapshot, update } = useAthena()
+  const { snapshot, update, handsFreePending, setHandsFree } = useAthena()
   const settings = snapshot?.settings
   const interaction = settings?.voiceInteraction
-  const handsFreeState = snapshot?.handsFreeState
+  const voiceDiagnostics = snapshot?.handsFreeState?.diagnostics
   const [notice, setNotice] = useState('')
   const [microphone, setMicrophone] = useState('Checking…')
   const [inputDevice, setInputDevice] = useState('Checking connected inputs…')
@@ -51,15 +52,9 @@ export function VoiceInteractionSettings() {
   const change = (patch: Partial<typeof interaction>) => { setNotice(''); void update({ voiceInteraction: { ...interaction, ...patch } }) }
   const toggleHandsFree = async (enabled: boolean) => {
     setNotice('')
-    if (!enabled) {
-      const result = await desktop.disableHandsFree()
-      setNotice(result.ok ? 'Hands-free listening is off.' : 'Could not turn hands-free listening off.')
-      return
-    }
-    const result = await desktop.enableHandsFree()
-    refreshMicrophone()
-    if (result.ok) setNotice('Hands-free is enabled. Microphone startup and listening status are shown below.')
-    else setNotice(result.message ?? 'Hands-free Athena could not be enabled.')
+    const result = await setHandsFree(enabled)
+    if (enabled) refreshMicrophone()
+    if (!result.ok) setNotice(result.message ?? 'Could not change hands-free listening.')
   }
   const savePhrases = () => {
     const parsed = [...new Set(phrases.split(',').map((entry) => entry.trim()).filter(Boolean))]
@@ -69,10 +64,10 @@ export function VoiceInteractionSettings() {
   }
   return <Section title="Hands-free voice interaction" description="Athena listens for the configured name only after explicit opt-in. Local Silero speech detection rejects noise before local Whisper; passive audio is never sent to an AI provider or saved.">
     <SettingRow title="Hands-Free Athena" description="Always listen locally for Athena’s name while the floating companion is visible. Requires microphone permission and a local Whisper model.">
-      <Toggle label="Hands-Free Athena" checked={interaction.handsFreeEnabled} onChange={(enabled) => { void toggleHandsFree(enabled) }} />
+      <Toggle label="Hands-Free Athena" checked={interaction.handsFreeEnabled} disabled={handsFreePending} onChange={(enabled) => { void toggleHandsFree(enabled) }} />
     </SettingRow>
-    <SettingRow title="Hands-free status" description="This reflects the actual microphone and wake-listener state, not just the saved preference."><span role="status">{!interaction.handsFreeEnabled ? 'Off' : handsFreeState?.state === 'error' ? handsFreeState.message ?? 'Microphone unavailable' : handsFreeState?.state === 'standby' ? 'Listening for Athena' : handsFreeState?.state === 'listening' ? 'Hearing speech' : handsFreeState?.state === 'follow-up' ? 'Ready for follow-up' : handsFreeState?.state === 'processing' ? handsFreeState.message ?? 'Processing' : handsFreeState?.state === 'speaking' ? 'Athena is speaking' : handsFreeState?.message ?? 'Starting microphone…'}</span></SettingRow>
-    {import.meta.env.DEV && handsFreeState?.diagnostics && <SettingRow title="Voice diagnostics" description="Recent stage durations in milliseconds; no speech or transcript content is recorded. Updates only when the voice state changes."><div role="status">{Object.entries(handsFreeState.diagnostics).map(([stage, duration]) => `${stage}: ${duration}`).join(' · ')}</div></SettingRow>}
+    <SettingRow title="Hands-free status" description="Current microphone and wake-listener status."><span role="status">{handsFreeStatus(snapshot)}</span></SettingRow>
+    {import.meta.env.DEV && voiceDiagnostics && <SettingRow title="Voice diagnostics" description="Recent stage durations in milliseconds; no speech or transcript content is recorded. Updates only when the voice state changes."><div role="status">{Object.entries(voiceDiagnostics).map(([stage, duration]) => `${stage}: ${duration}`).join(' · ')}</div></SettingRow>}
     <SettingRow title="Microphone status" description="Athena checks both this app’s permission and operating-system microphone authorization."><div className="voice-actions"><span>{microphone}</span><button type="button" className="chat-action" onClick={refreshMicrophone}>Refresh</button>{interaction.handsFreeEnabled && <button type="button" className="chat-action" onClick={() => void toggleHandsFree(false)}>Stop Listening</button>}</div></SettingRow>
     <SettingRow title="Input device" description="A disconnected device or exhausted local speech service is diagnosed here before retries continue."><span role="status">{inputDevice}</span></SettingRow>
     <SettingRow title="Voice detection sensitivity" description="Local Silero VAD uses speech confidence—not microphone loudness alone—to decide when a person is speaking."><CustomSelect ariaLabel="Voice detection sensitivity" value={interaction.wakeSensitivity} options={sensitivities} onChange={(wakeSensitivity) => change({ wakeSensitivity: wakeSensitivity as typeof interaction.wakeSensitivity })} /></SettingRow>

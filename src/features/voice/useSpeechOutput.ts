@@ -23,7 +23,7 @@ export function useSpeechOutput(chat: ChatSnapshot, settings?: Settings, enabled
 
   useEffect(() => {
     const player = new SpeechPlayer(desktop, setStatus, () => settingsRef.current?.voiceVolume ?? 0.8, () => settingsRef.current?.voiceSpeed ?? 1,
-      (level) => { void desktop.reportSpeechLevel({ level }).catch(() => {}) })
+      (level,bands) => { void desktop.reportSpeechLevel({ level,bands }).catch(() => {}) })
     playerRef.current = player
     const unsubscribe = desktop.onSpeech((state) => {
       if (state.ownership?.origin !== 'athena-local' || state.ownership.sessionId !== chatRef.current.sessionId) return

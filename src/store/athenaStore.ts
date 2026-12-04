@@ -10,20 +10,30 @@ interface AthenaStore {
   page: string
   previousPages: string[]
   nextPages: string[]
+  handsFreePending: boolean
   setPage(page: string): void
   update(patch: SettingsPatch): Promise<void>
+  setHandsFree(enabled: boolean): ReturnType<typeof desktop.enableHandsFree>
   command(command: DesktopCommand): Promise<void>
   dismissError(): void
 }
-export const useAthena = create<AthenaStore>((set) => ({
+export const useAthena = create<AthenaStore>((set, get) => ({
   snapshot: null, error: null, page: 'companion',
   previousPages: [], nextPages: [],
+  handsFreePending: false,
   setPage: (page) => set(state => page === state.page ? state : {
     page, previousPages: [...state.previousPages, state.page].slice(-40), nextPages: [],
   }),
   update: async (patch) => {
     try { set({ snapshot: await desktop.updateSettings(patch), error: null }) }
     catch (error) { set({ error: error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : 'Unable to save this setting.' }) }
+  },
+  setHandsFree: async (enabled) => {
+    if (get().handsFreePending) return { ok: false, message: 'A hands-free change is already in progress.' }
+    set({ handsFreePending: true })
+    try { return await (enabled ? desktop.enableHandsFree() : desktop.disableHandsFree()) }
+    catch (error) { return { ok: false, message: error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : 'Could not change hands-free listening.' } }
+    finally { set({ handsFreePending: false }) }
   },
   command: async (command) => {
     try { await desktop.command(command) }
