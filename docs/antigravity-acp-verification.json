@@ -1,0 +1,104 @@
+{
+  "verifiedOn": "2026-11-28",
+  "platform": "macOS arm64",
+  "deployment": {
+    "application": "release/mac-arm64/Athena.app",
+    "signature": "Local macOS signing identity, verified with codesign --verify --deep --strict",
+    "coldRelaunch": true
+  },
+  "runtime": {
+    "command": "agy acp --disable-telemetry --sandbox",
+    "cliVersion": "1.5.19",
+    "protocol": "ACP v1, JSON-RPC over stdio",
+    "authentication": "oauth-personal",
+    "plan": "Google AI Pro",
+    "eligibleModelsInTestAccount": 8,
+    "interactiveModel": "gemini-4-neon",
+    "interactiveEffort": "high",
+    "interactiveAccess": "Ask Before Changes",
+    "nativeMode": "default"
+  },
+  "sessions": {
+    "athenaConversationId": "d7ad2bce-f7d2-4d19-b340-7ed3fba3e2fd",
+    "nativeSessionId": "f24e55a3-f4e1-47f2-a4f0-a2bd267b0bac",
+    "fixture": "Athena-ACP-check-k318ehu1",
+    "nativeLogWindows": [
+      { "log": "acp-server-20261128_214212-62838.log", "new": 1, "resume": 0, "prompts": 2 },
+      { "log": "acp-server-20261128_214616-63072.log", "new": 0, "resume": 1, "prompts": 3 },
+      { "log": "acp-server-20261128_215040-63273.log", "new": 0, "resume": 1, "prompts": 2 }
+    ],
+    "distinctNativeIdsAcrossTheseSevenTurns": 1,
+    "historicalMessagesVisibleAfterRestart": "Confirmed by the user in the signed application"
+  },
+  "fileAndPermissionEvidence": [
+    {
+      "athenaReplyId": "bf7bc56a-fcbf-4a53-a0ec-a21a1c4b841f",
+      "file": "greeting.py",
+      "nativeActivities": { "execute": 3, "read": 2, "edit": 1 },
+      "manualApprovals": 4,
+      "diffVerifiedOnDisk": true,
+      "resultingSha256": "a55c14346b5c0e11da873793db175efd28d4840a330a5edba18d03d7d7310626",
+      "independentTest": "python3 -B -m unittest -v, 1 test passed"
+    },
+    {
+      "athenaReplyId": "cafbdf16-4c0e-4fbd-a096-8cd1dd9a89d1",
+      "localTime": "2026-11-28T21:47:53+08:00",
+      "file": "denial-check.txt",
+      "recordedDecision": "manual allow",
+      "nativeEditStatus": "complete",
+      "verifiedChange": "create"
+    },
+    {
+      "athenaReplyId": "2c07497e-c82b-4787-98d8-2c86b2971cc2",
+      "localTime": "2026-11-28T21:51:18+08:00",
+      "file": "denial-check.txt",
+      "recordedDecision": "rejected",
+      "nativeEditStatus": "error",
+      "verifiedChangeCount": 0,
+      "followingReadReplyId": "b7e7cba2-3f39-4d46-8437-6019ac34788b",
+      "followingReadStatus": "error",
+      "presentAtIndependentFilesystemCheck": false
+    }
+  ],
+  "acceptance": {
+    "nativeRuntimeAndAuthentication": "PASS",
+    "progressiveResponseAndFollowUp": "PASS, user observed streaming and recall; Athena stored the responses on the native session",
+    "restartAndResume": "PASS, Google logged session/resume and retained the original ID",
+    "pythonFileEditAndTest": "PASS, verified native activity, file hash and independent test run",
+    "nativePermissions": "PASS for the final denial and the earlier allowed edit, recorded separately above",
+    "twoProjectsAndIndependentModes": "PASS in live protocol tests; closing one session left the other usable",
+    "modelAndThinkingOptionChanges": "PASS in live protocol tests for two selectable models",
+    "routing": "Antigravity ACP used for all seven turns. Codex App Server 0.171.0 and local Ollama catalog probes also succeeded. Other authenticated providers were not exercised end-to-end.",
+    "unverified": [
+      "Windows packaged execution",
+      "A full application scaffold and build in a human-driven Antigravity conversation",
+      "A live model turn interpreting an image attachment",
+      "Which action removed the file between its earlier approved creation and the final absence check"
+    ]
+  },
+  "regression": {
+    "vitest": { "passed": 2557, "skipped": 61, "failed": 0 },
+    "signedGuiColdLaunchTest": "passed",
+    "liveAcpSessionIsolationTest": "passed",
+    "typecheck": "passed",
+    "build": "passed"
+  },
+  "implementationFiles": {
+    "acpAndAccountRouting": [
+      "electron/main/ai/antigravityACP.ts", "electron/main/ai/AntigravityProvider.ts",
+      "electron/main/ai/unifiedAccounts.ts", "electron/main/ai/AIProvider.ts", "electron/main/ai/nativeActionRegistry.ts",
+      "shared/unifiedAccounts.ts", "shared/antigravity.ts"
+    ],
+    "sessionPersistenceAndIpc": [
+      "electron/main/ai/chatController.ts", "electron/main/ai/conversationRepository.ts",
+      "electron/main/main.ts", "electron/main/ipcHandlers.ts", "shared/agent.ts", "shared/ai.ts"
+    ],
+    "interface": [
+      "src/features/chat/ConversationControls.tsx", "src/features/chat/AgentActivity.tsx", "src/features/settings/AntigravitySettings.tsx"
+    ],
+    "tests": [
+      "tests/antigravityACP.test.ts", "tests/antigravityConversationControls.test.tsx",
+      "tests/providerExecutionRouting.test.ts", "tests/desktop/antigravityACP.spec.ts"
+    ]
+  }
+}

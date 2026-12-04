@@ -26,6 +26,23 @@ describe('Antigravity conversation controls', () => {
     useChat.setState({ snapshot: { ...emptyChatSnapshot(), phase: 'idle', sessionId, config: { provider: 'OpenAI', model: 'gpt-6.1-sol', effort: 'auto' } }, pending: false, issue: null })
   })
 
+  it('keeps unsupported native access modes disabled and lets the user correct an unavailable saved effort', async () => {
+    act(() => useChat.setState({ snapshot: { ...useChat.getState().snapshot,
+      config: { provider: 'OpenAI', model: 'gemini-4-hydrogen', effort: 'max', agentMode: 'ask', accountRoute: { provider: 'antigravity', accountId: 'antigravity' } },
+    } }))
+    render(<ConversationControls config={{ ...status, antigravityAccessModes: ['ask', 'workspace-auto'] }} />)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Coding agent permissions' }))
+    expect(screen.getByRole('option', { name: /Full Access/ })).toBeDisabled()
+    expect(screen.getByRole('option', { name: /Read Only/ })).toBeDisabled()
+    fireEvent.click(screen.getByRole('option', { name: /Workspace Auto Edit/ }))
+    await waitFor(() => expect(api.chatSession).toHaveBeenCalledWith({ action: 'agent-mode', id: sessionId, mode: 'workspace-auto' }))
+    const effort = screen.getByRole('combobox', { name: 'Reasoning effort' })
+    expect(effort).toHaveTextContent(/Max.*unavailable/)
+    fireEvent.click(effort)
+    fireEvent.click(screen.getByRole('option', { name: 'Auto' }))
+    await waitFor(() => expect(api.chatSession).toHaveBeenCalledWith({ action: 'configure-effort', id: sessionId, effort: 'auto' }))
+  })
+
   it('shows an unavailable saved model instead of presenting Gemini as the active selection', async () => {
     render(<ConversationControls config={status} />)
     expect(screen.getByRole('combobox', { name: 'Conversation model' })).toHaveTextContent('gpt-6.1-sol · unavailable; choose a model')

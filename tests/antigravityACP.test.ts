@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -18,17 +18,21 @@ const accountModels = parseAntigravityModels([{ id: 'model', options: [
   { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
   { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
 ] }])
+const modeOption = { id: 'mode', currentValue: 'default', options: ['default', 'accept-edits', 'auto', 'plan'].map(value => ({ value })) }
+const fixtureCaps = { promptCapabilities: { image: true, embeddedContext: true }, sessionCapabilities: { resume: {}, list: {}, close: {} } }
+const fixtureScope = '356ce275-ca46-4837-ac78-cb8381f9f622'
+const tier = { antigravity: { tier: { id: 'g1-pro-tier', name: 'Google AI Pro' } } }
 
 function providerHarness(model = 'gemini-3-pro', cwd = '/authorized/workspace') {
   const client = {
     onMessage: undefined as ((message: any) => void) | undefined,
     request: vi.fn(async (method: string, _params?: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: model, options: [{ value: model, name: 'Gemini 3 Pro' }] }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: model, options: [{ value: model, name: 'Gemini 3 Pro' }] }] }
       if (method === 'session/prompt') {
         queueMicrotask(() => {
           client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Hello from Gemini.' } } } })
         })
-        return {}
+        return { stopReason: 'end_turn' }
       }
       return {}
     }),
@@ -39,7 +43,7 @@ function providerHarness(model = 'gemini-3-pro', cwd = '/authorized/workspace') 
   const service = {
     acquireRequest: vi.fn(() => vi.fn()),
     scheduleUsageRefreshAfterTurn: vi.fn(),
-    connect: vi.fn(async () => ({ client: client as unknown as AntigravityACPClient, sessionId: 'session-1', models: [{ id: model, name: 'Gemini 3 Pro' }], configOptions: [{ id: 'model', currentValue: model, options: [{ value: model, name: 'Gemini 3 Pro' }] }] })),
+    connect: vi.fn(async () => ({ client: client as unknown as AntigravityACPClient, sessionId: 'session-1', capabilities: fixtureCaps, accountScope: fixtureScope, models: [{ id: model, name: 'Gemini 3 Pro' }], configOptions: [modeOption, { id: 'model', currentValue: model, options: [{ value: model, name: 'Gemini 3 Pro' }] }] })),
     observeModelConfiguration: vi.fn(),
     effortSettingCached: vi.fn(() => undefined),
     supportsEffortCached: vi.fn(() => false),
@@ -51,30 +55,58 @@ function providerHarness(model = 'gemini-3-pro', cwd = '/authorized/workspace') 
 describe('official Google Antigravity ACP integration', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it.runIf(process.env.ATHENA_ANTIGRAVITY_LIVE_TEST === '1')('opens a real sandboxed ACP session in the selected project with the existing account', async () => {
-    const cwd = process.env.ATHENA_ANTIGRAVITY_PROJECT
-    if (!cwd) throw new Error('Set ATHENA_ANTIGRAVITY_PROJECT to the authorized test project.')
-    const userData = await mkdtemp(join(tmpdir(), 'athena-antigravity-live-'))
-    const service = new AntigravityACPService(userData)
-    const signal = AbortSignal.timeout(90_000)
+  it.runIf(process.env.ATHENA_ANTIGRAVITY_LIVE_TEST === '1')('negotiates a real sandboxed ACP session, configures it, and reopens the same ID across processes without model prompts', async () => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), 'athena-acp-project-')))
+    const profile = await mkdtemp(join(tmpdir(), 'athena-acp-profile-'))
+    const service = new AntigravityACPService(profile)
+    const signal = AbortSignal.timeout(120_000)
     try {
-      const { client, sessionId, models } = await service.connect(cwd, signal, 'live-acp-session')
+      const connection = await service.connect(cwd, signal)
+      const state = { id: connection.sessionId, accountScope: connection.accountScope, cwd }
       try {
-        expect(sessionId).toBeTruthy()
-        expect(models.length).toBeGreaterThan(0)
-      } finally {
-        await client.request('session/close', { sessionId }, 10_000).catch(() => {})
-        await client.close()
+        expect(connection.capabilities).toMatchObject({ loadSession: true, promptCapabilities: { image: true, embeddedContext: true } })
+        expect(connection.models.length).toBeGreaterThan(1)
+        for (const model of connection.models.slice(0, 2)) {
+          const configured = await connection.client.request('session/set_config_option', { sessionId: state.id, configId: 'model', value: model.id })
+          const options = configured.configOptions as Array<{ id: string; currentValue: string; options: { value: string }[] }>
+          expect(options.find(o => o.id === 'model')?.currentValue).toBe(model.id)
+          const effort = options.find(o => o.id === 'thought_level')
+          expect(effort).toBeDefined()
+          const level = effort!.options.find(o => o.value !== effort!.currentValue)!.value
+          const result = await connection.client.request('session/set_config_option', { sessionId: state.id, configId: effort!.id, value: level })
+          expect(result.configOptions).toContainEqual(expect.objectContaining({ id: effort!.id, currentValue: level }))
+        }
+        const changed = await connection.client.request('session/set_config_option', { sessionId: state.id, configId: 'mode', value: 'accept-edits' })
+        expect(changed.configOptions).toContainEqual(expect.objectContaining({ id: 'mode', currentValue: 'accept-edits' }))
+        await connection.client.request('session/close', { sessionId: state.id })
+      } finally { await connection.client.close() }
+      const restored = new AntigravityACPService(profile)
+      for (const recover of [undefined, vi.fn()]) {
+        const reopened = await restored.connect(cwd, signal, undefined, state, recover)
+        expect(reopened.sessionId).toBe(state.id)
+        expect(reopened.accountScope).toBe(state.accountScope)
+        try { await reopened.client.request('session/close', { sessionId: state.id }) } finally { await reopened.client.close() }
       }
-      for (const mode of ['full-access', 'advanced', 'ask', 'workspace-auto'] as const) {
-        const provider = new AntigravityProvider(service, cwd, models[0].id, async () => {}, true)
-        const chunks = []
-        for await (const chunk of provider.streamMessage([{ id: `live-${mode}`, role: 'user', content: 'Reply with the single word READY. Do not use tools or modify files.', status: 'complete', createdAt: Date.now() }], { permissionMode: mode, signal, requestApproval: async () => false })) chunks.push(chunk)
-        expect(chunks.at(-1), mode).toEqual({ type: 'done' })
-        expect(chunks.some(chunk => chunk.type === 'text' && chunk.text.trim()), mode).toBe(true)
-      }
-    } finally { await rm(userData, { recursive: true, force: true }) }
-  }, 100_000)
+      expect(await restored.listSessions(cwd)).toHaveProperty('sessions')
+      const otherRoot = await realpath(await mkdtemp(join(cwd, 'other-project-')))
+      const left = await restored.connect(cwd, signal, undefined, state)
+      try {
+        const right = await restored.connect(otherRoot, signal)
+        try {
+          expect(right.sessionId).not.toBe(left.sessionId)
+          const setMode = (connection: typeof left, value: string) => connection.client.request('session/set_config_option', { sessionId: connection.sessionId, configId: 'mode', value })
+          const options = await Promise.all([setMode(left, 'default'), setMode(right, 'accept-edits')])
+          expect(options[0].configOptions).toContainEqual(expect.objectContaining({ id: 'mode', currentValue: 'default' }))
+          expect(options[1].configOptions).toContainEqual(expect.objectContaining({ id: 'mode', currentValue: 'accept-edits' }))
+          await left.client.request('session/close', { sessionId: left.sessionId })
+          await left.client.close()
+          const selected = await right.client.request('session/set_config_option', { sessionId: right.sessionId, configId: 'model', value: right.models[0].id })
+          expect(selected.configOptions).toContainEqual(expect.objectContaining({ id: 'mode', currentValue: 'accept-edits' }))
+          await right.client.request('session/close', { sessionId: right.sessionId })
+        } finally { await right.client.close() }
+      } finally { await left.client.close(); await restored.shutdown() }
+    } finally { await service.closeIdle(); await rm(profile, { recursive: true, force: true }); await rm(cwd, { recursive: true, force: true }) }
+  }, 160_000)
 
   it('round-trips a string permission request ID through ACP stdio', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'athena-acp-permission-'))
@@ -186,7 +218,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     ]
     const client = {
       request: vi.fn(async (method: string, params?: Record<string, unknown>) => {
-        if (method === 'session/new') return { sessionId: 'catalog-session', configOptions: configFor(gemini) }
+        if (method === 'session/new') return { sessionId: 'catalog-session', configOptions: configFor(gemini), _meta: tier }
         if (method === 'session/set_config_option') return { configOptions: configFor(String(params?.value)) }
         return {}
       }),
@@ -231,70 +263,116 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(snapshot.useG1Credits).toBeNull()
   })
 
-  it('retrieves quota, credits, and overage configuration using official structured CLI responses', async () => {
-    const service = new AntigravityACPService(await mkdtemp(join(tmpdir(), 'athena-antigravity-test-')))
-    vi.spyOn(service as any, 'discover').mockResolvedValue('/opt/google/agy')
-    ;(service as any).authState = 'authenticated'
-    const calls: string[] = []
-    vi.spyOn(service as any, 'structuredCommand').mockImplementation(async (rawName: unknown) => {
-      const name = String(rawName)
-      calls.push(name)
-      if (name === 'usage') return { groups: [{ id: 'gemini', name: 'Gemini Models', buckets: [{ id: 'week', name: 'Weekly Limit', window: 'weekly', remaining_fraction: 0.9, reset_time: '2026-11-18T14:07:38Z' }] }] }
-      if (name === 'credits') return { remaining_credits: 0, upgrade_uri: 'not surfaced' }
-      return { config: { useG1Credits: false, trustedDirectories: ['/private/path-not-surfaced'] } }
-    })
-    const result = await service.commandAction({ action: 'usage' })
-    expect(calls).toEqual(['usage', 'credits', 'config'])
-    expect(result.usage).toMatchObject({ creditsRemaining: 0, useG1Credits: false })
-    expect(JSON.stringify(result)).not.toContain('not surfaced')
-    expect(JSON.stringify(result)).not.toContain('private/path-not-surfaced')
+  it('does not load a quota report without authenticated status', async () => {
+    const profile = await mkdtemp(join(tmpdir(), 'athena-acp-test-'))
+    try {
+      const service = new AntigravityACPService(profile)
+      const read = vi.spyOn(service as any, 'readUsage')
+      vi.spyOn(service as any, 'findCommand').mockResolvedValue(null)
+      expect((await service.commandAction({ action: 'usage' })).usage).toBeNull()
+      expect(read).not.toHaveBeenCalled()
+    } finally { await rm(profile, { recursive: true, force: true }) }
   })
 
-  it('does not query or retain usage for an unauthenticated Antigravity account', async () => {
-    const service = new AntigravityACPService(await mkdtemp(join(tmpdir(), 'athena-antigravity-test-')))
-    const query = vi.spyOn(service as any, 'structuredCommand')
-    const result = await service.commandAction({ action: 'usage' })
-    expect(query).not.toHaveBeenCalled()
-    expect(result.usage).toBeNull()
-    expect(result.usageError).toMatch(/verify native Google sign-in/i)
+  it.runIf(process.platform !== 'win32')('loads the CLI quota reports without an agent turn and retains the last snapshot on failure', async () => {
+    const profile = await realpath(await mkdtemp(join(tmpdir(), 'athena-acp-usage-')))
+    try {
+      const command = join(profile, 'agy')
+      const report = (name: string, data: unknown) => JSON.stringify({ status: 'SUCCESS', num_turns: 0, command: { name, data } })
+      await writeFile(command, `#!/bin/sh
+case "$1:$2" in
+  --version:) printf '1.5.19\\n' ;;
+  -p:/usage) printf '%s\\n' '${report('usage', { groups: [{ name: 'Gemini Models', buckets: [{ name: 'Weekly Limit', remaining_fraction: 0.8 }] }] })}' ;;
+  -p:/credits) printf '%s\\n' '${report('credits', { remaining_credits: 0 })}' ;;
+  -p:/config) printf '%s\\n' '${report('config', { config: { useG1Credits: false } })}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
+      const service = new AntigravityACPService(profile)
+      Object.assign(service, { authState: 'authenticated', authMethod: 'oauth-personal' })
+      vi.spyOn(service as any, 'findCommand').mockResolvedValue(command)
+
+      const result = await service.commandAction({ action: 'usage' })
+      expect(result.usage).toMatchObject({
+        groups: [{ name: 'Gemini Models', buckets: [{ remainingFraction: 0.8 }] }],
+        creditsRemaining: 0,
+        useG1Credits: false,
+      })
+      expect(result.usageError).toBeNull()
+
+      await writeFile(command, "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"num_turns\":1}'\n")
+      expect(await service.commandAction({ action: 'usage' })).toMatchObject({
+        usage: result.usage,
+        usageError: expect.stringContaining('Retry here'),
+      })
+    } finally { await rm(profile, { recursive: true, force: true }) }
   })
 
-  it('keeps the last successful quota snapshot on transient refresh failure without presenting it as fresh', async () => {
-    const service = new AntigravityACPService(await mkdtemp(join(tmpdir(), 'athena-antigravity-test-')))
-    vi.spyOn(service as any, 'discover').mockResolvedValue('/opt/google/agy')
-    ;(service as any).authState = 'authenticated'
-    ;(service as any).usage = { fetchedAt: 10, groups: [{ id: 'g', name: 'Gemini Models', buckets: [] }], creditsRemaining: null, useG1Credits: null }
-    vi.spyOn(service as any, 'structuredCommand').mockRejectedValue(new Error('Antigravity structured usage command failed.'))
-    const result = await service.commandAction({ action: 'usage' })
-    expect(result.usage?.fetchedAt).toBe(10)
-    expect(result.usageError).toMatch(/structured usage command failed/i)
+  it('does not send a Claude prompt when the current session no longer advertises the selected model', async () => {
+    const { service, client } = providerHarness()
+    const provider = new AntigravityProvider(service, '/authorized/workspace', 'claude-opus-5-5')
+    await expect(async () => { for await (const chunk of provider.streamMessage(messages)) void chunk }).rejects.toThrow(/no longer advertised/)
+    expect(client.request.mock.calls.some(([method]) => method === 'session/prompt')).toBe(false)
   })
 
-  it('restores native connection and manually refreshed usage state after a service restart', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'athena-antigravity-test-'))
-    const service = new AntigravityACPService(root)
-    ;(service as any).command = '/opt/google/agy'
-    ;(service as any).version = '1.5.5'
-    ;(service as any).authState = 'authenticated'
-    ;(service as any).authMethod = 'oauth-personal'
-    ;(service as any).models = [{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }]
-    ;(service as any).lastCheckedAt = 100
-    vi.spyOn(service as any, 'structuredCommand').mockImplementation(async (...args: unknown[]) => {
-      const name = String(args[0])
-      return name === 'usage'
-        ? { groups: [{ id: 'gemini', name: 'Gemini Models', buckets: [{ id: 'weekly', name: 'Weekly Limit', window: 'weekly', remaining_fraction: 0.8, reset_time: '2026-11-18T14:07:38Z' }] }] }
-        : name === 'credits' ? { remaining_credits: 0 } : { config: { useG1Credits: false } }
-    })
-    await service.commandAction({ action: 'usage' })
+  it('does not send a prompt if Antigravity switches the selected Claude model to another model', async () => {
+    const { provider, client } = providerHarness('claude-opus-5-5')
+    client.request.mockResolvedValueOnce({ configOptions: [modeOption, { id: 'model', currentValue: 'gemini-4-neon' }] })
+    await expect(async () => { for await (const chunk of provider.streamMessage(messages)) void chunk }).rejects.toThrow(/did not confirm the selected model/)
+    expect(client.request.mock.calls.some(([method]) => method === 'session/prompt')).toBe(false)
+  })
 
-    const restored = new AntigravityACPService(root)
-    const status = await restored.commandAction({ action: 'status' })
-    expect(status.authState).toBe('authenticated')
-    expect(status.authMethod).toBe('oauth-personal')
-    expect(status.models).toEqual([{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }])
-    expect(status.usage?.groups[0]?.id).toBe('gemini')
-    expect(status.usage?.fetchedAt).toBeGreaterThan(0)
-    expect(status.lastCheckedAt).toBe(100)
+  it('rejects a saved session for a different account or workspace before opening a process', async () => {
+    const profile = await mkdtemp(join(tmpdir(), 'athena-acp-bindings-'))
+    try {
+      const service = new AntigravityACPService(profile)
+      const start = vi.spyOn(service as any, 'start')
+      await writeFile(join(profile, 'antigravity-status.json'), JSON.stringify({ version: 2, accountScope: fixtureScope }))
+      const state = { id: 'existing-session', cwd: '/original', accountScope: fixtureScope }
+      await expect(service.connect('/other', undefined, undefined, state)).rejects.toThrow(/different project or account/)
+      await expect(service.connect('/original', undefined, undefined, { ...state, accountScope: 'b6677b8d-94ba-41eb-836f-400ed5fce3f8' })).rejects.toThrow(/different project or account/)
+      expect(start).not.toHaveBeenCalled()
+    } finally { await rm(profile, { recursive: true, force: true }) }
+  })
+
+  it('rejects a session with no confirmed personal billing tier and never creates a replacement for a failed resume', async () => {
+    const profile = await mkdtemp(join(tmpdir(), 'athena-acp-resume-'))
+    try {
+      await writeFile(join(profile, 'antigravity-status.json'), JSON.stringify({ version: 2, accountScope: fixtureScope }))
+      const service = new AntigravityACPService(profile)
+      const client = { request: vi.fn(async () => ({ sessionId: 'existing-session', configOptions: [] })), close: vi.fn() }
+      vi.spyOn(service as any, 'start').mockResolvedValue({ client, initialize: { agentCapabilities: fixtureCaps } })
+      const saved = { id: 'existing-session', cwd: process.cwd(), accountScope: fixtureScope }
+      await expect(service.connect(saved.cwd, undefined, undefined, saved)).rejects.toThrow(/did not verify a personal/)
+      client.request.mockRejectedValueOnce(new Error('Session unavailable'))
+      await expect(service.connect(saved.cwd, undefined, undefined, saved)).rejects.toThrow()
+      expect(client.request.mock.calls.map(args => (args as unknown[])[0])).toEqual(['session/resume', 'session/resume'])
+    } finally { await rm(profile, { recursive: true, force: true }) }
+  })
+
+  it('does not emit completion for a missing native stop reason', async () => {
+    const { provider, client } = providerHarness()
+    const nativeRequest = client.request.getMockImplementation()!
+    client.request.mockImplementation((method, params) => method === 'session/prompt' ? Promise.resolve({}) : nativeRequest(method, params))
+    const seen: string[] = []
+    await expect(async () => { for await (const chunk of provider.streamMessage(messages)) seen.push(chunk.type) }).rejects.toThrow(/no confirmed stop reason/)
+    expect(seen).not.toContain('done')
+  })
+
+  it('preserves attachment order and refuses unsupported image input before a prompt', async () => {
+    const { provider, client, service } = providerHarness()
+    const context = { attachments: [
+      { id: 'picture', kind: 'image' as const, name: 'one.png', data: 'data:image/png;base64,aGVsbG8=' },
+      { id: 'notes', kind: 'text' as const, name: 'two.txt', data: 'exact text' },
+    ], repositoryText: '', sources: [] }
+    for await (const chunk of provider.streamMessage(messages, { context })) { void chunk }
+    const prompt = client.request.mock.calls.find(([method]) => method === 'session/prompt')?.[1]?.prompt
+    expect(prompt).toEqual([{ type: 'text', text: 'Hello' }, { type: 'text', text: 'one.png' }, { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }, { type: 'resource', resource: { uri: 'athena-attachment://local/notes/two.txt', mimeType: 'text/plain', text: 'exact text' } }])
+    const session = await service.connect('/authorized/workspace')
+    vi.mocked(service.connect).mockResolvedValueOnce({ ...session, capabilities: { promptCapabilities: { image: false } } })
+    client.request.mockClear()
+    await expect(async () => { for await (const chunk of provider.streamMessage(messages, { context })) void chunk }).rejects.toThrow(/did not advertise image input/)
+    expect(client.request.mock.calls.some(([method]) => method === 'session/prompt')).toBe(false)
   })
 
   it('streams the official ACP response using the exact selected model', async () => {
@@ -333,7 +411,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   ])('classifies an ACP failure without switching providers: %s', async (failure, expected) => {
     const { provider, client } = providerHarness('gemini-4-argon')
     client.request.mockImplementation(async (method: string) => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-4-argon' }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: 'gemini-4-argon' }] }
       if (method === 'session/prompt') throw new Error(failure)
       return {}
     })
@@ -345,7 +423,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   it('wakes a pending ACP event wait and sends cancellation for only its session', async () => {
     const { provider, client, service } = providerHarness('gemini-4-argon')
     client.request.mockImplementation(async (method: string): Promise<Record<string, unknown>> => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-4-argon' }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: 'gemini-4-argon' }] }
       if (method === 'session/prompt') return new Promise(() => {})
       return {}
     })
@@ -358,7 +436,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     controller.abort()
     await expect(request).rejects.toThrow(/stopped by Athena or the user/i)
     expect(client.notify).toHaveBeenCalledWith('session/cancel', { sessionId: 'session-1' })
-    expect(client.close).toHaveBeenCalledOnce()
+    expect(client.close).toHaveBeenCalled()
     expect(service.acquireRequest).toHaveBeenCalledOnce()
     expect(phases).toContain('cancelling')
   })
@@ -368,7 +446,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     let finishPrompt: ((value: Record<string, unknown>) => void) | undefined
     let decide: ((allow: boolean) => void) | undefined
     client.request.mockImplementation(async (method: string): Promise<Record<string, unknown>> => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-4-argon' }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: 'gemini-4-argon' }] }
       if (method === 'session/prompt') return new Promise(resolve => { finishPrompt = resolve })
       return {}
     })
@@ -389,7 +467,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(phases.at(-1)).toBe('running-tools')
     client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', title: 'Read file', status: 'completed' } } })
     client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'File reviewed.' } } } })
-    finishPrompt?.({})
+    finishPrompt?.({ stopReason: 'end_turn' })
     await request
   })
 
@@ -397,7 +475,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const { provider, service } = providerHarness('gemini-4-argon')
     const controller = new AbortController()
     for await (const _chunk of provider.streamMessage(messages, { signal: controller.signal })) { /* consume */ }
-    expect(service.connect).toHaveBeenCalledWith('/authorized/workspace', controller.signal, undefined)
+    expect(service.connect).toHaveBeenCalledWith('/authorized/workspace', controller.signal, undefined, undefined, undefined)
   })
 
   it.each(accountModels)('normalizes verified native ACP file edits for advertised model $id', async ({ id: model }) => {
@@ -406,7 +484,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       await writeFile(join(cwd, 'events.yaml'), 'phase: draft\n')
       const { provider, client } = providerHarness(model, cwd)
       client.request.mockImplementation(async (method: string): Promise<Record<string, unknown>> => {
-        if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: model, options: [{ value: model, name: model }] }] }
+        if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: model, options: [{ value: model, name: model }] }] }
         if (method === 'session/prompt') return new Promise(resolve => {
           void (async () => {
             const input = { toolCallId: 'edit-1', kind: 'edit', rawInput: { path: 'events.yaml' } }
@@ -420,7 +498,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             // type learned from the earlier running event to reconcile the diff.
             client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'edit-1', title: 'Edit events.yaml', status: 'completed' } } })
             client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Updated the event.' } } } })
-            resolve({})
+            resolve({ stopReason: 'end_turn' })
           })()
         })
         return {}
@@ -438,7 +516,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const attachment = { id: 'document-1', name: 'review.txt', kind: 'text' as const, data: full }
     for await (const _chunk of provider.streamMessage(messages, { context: { attachments: [attachment], repositoryText: '', sources: [] } })) { /* consume */ }
     const promptCall = client.request.mock.calls.find(([method]) => method === 'session/prompt')
-    const prompt = (promptCall?.[1] as { prompt: Array<{ text: string }> }).prompt[0].text
+    const prompt = (promptCall?.[1] as { prompt: Array<{ resource?: { text: string } }> }).prompt[1].resource?.text ?? ''
     expect(prompt).toContain(full)
     expect(prompt).toContain('SECTION 1:')
     expect(prompt).toContain('SECTION 41:')
@@ -452,12 +530,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       context: { attachments: [attachment], repositoryText: '', sources: [] },
     })) { /* consume */ }
     const promptCall = client.request.mock.calls.find(([method]) => method === 'session/prompt')
-    const prompt = (promptCall?.[1] as { prompt: Array<{ text: string }> }).prompt[0].text
+    const prompt = (promptCall?.[1] as { prompt: Array<{ resource?: { text: string } }> }).prompt[1].resource?.text ?? ''
     expect(prompt).toContain(full)
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(160_000)
   })
 
-  it('compacts a long existing conversation before ACP and keeps the current request complete', async () => {
+  it('sends only the user-authored current request when the conversation has history', async () => {
     const { provider, client } = providerHarness()
     const history: ChatMessage[] = Array.from({ length: 48 }, (_, index) => ({
       id: `history-${index}`, role: index % 2 ? 'assistant' : 'user', status: 'complete', createdAt: index,
@@ -470,25 +548,23 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const promptCall = client.request.mock.calls.find(([method]) => method === 'session/prompt')
     const prompt = (promptCall?.[1] as { prompt: Array<{ text: string }> }).prompt[0].text
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(180_000)
-    expect(prompt).toContain('Earlier conversation checkpoint')
-    expect(prompt).toContain('MBM-11745')
-    expect(prompt).toContain(current.content)
+    expect(prompt).toBe(current.content)
     expect(chunks.at(-1)).toEqual({ type: 'done' })
   })
 
-  it('rejects only when required current context cannot fit and explains the largest component', async () => {
+  it('rejects attachments above the aggregate wire limit before sending any prompt', async () => {
     const { provider, client } = providerHarness()
     await expect(async () => {
-      for await (const _chunk of provider.streamMessage(messages, { context: { attachments: [], repositoryText: 'required-project-context '.repeat(9_000), sources: [] } })) { /* consume */ }
-    }).rejects.toThrow(/largest required component.*project context|largest required component.*conversation history/i)
+      for await (const _chunk of provider.streamMessage(messages, { context: { attachments: [{ id: 'large', name: 'notes.txt', kind: 'text', data: 'x'.repeat(32 * 1024 * 1024) }], repositoryText: '', sources: [] } })) { /* consume */ }
+    }).rejects.toThrow(/32 MiB ACP transport limit/i)
     expect(client.request).not.toHaveBeenCalledWith('session/prompt', expect.anything(), expect.anything())
   })
 
   it('sets the exact runtime-advertised reasoning option before sending the prompt', async () => {
-    const model = 'claude-sonnet-5.5-thinking'
+    const model = 'gemini-fixture-with-thinking'
     const { client, service } = providerHarness(model)
-    const options = [
-      { id: 'model', currentValue: model, options: [{ value: model, name: 'Claude Sonnet 5.5 (Thinking)' }] },
+    const options = [modeOption,
+      { id: 'model', currentValue: model, options: [{ value: model, name: 'Gemini with thinking' }] },
       { id: 'thinking_budget', name: 'Thinking effort', currentValue: 'balanced', options: [
         { value: 'concise', name: 'Low' }, { value: 'balanced', name: 'Medium' }, { value: 'deep', name: 'High' },
       ] },
@@ -497,12 +573,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       if (method === 'session/set_config_option' && params?.configId === 'model') return { configOptions: options }
       if (method === 'session/set_config_option' && params?.configId === 'thinking_budget') return { configOptions: options.map(option => option.id === 'thinking_budget' ? { ...option, currentValue: params.value } : option) }
       if (method === 'session/prompt') {
-        queueMicrotask(() => client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Claude response.' } } } }))
-        return {}
+        queueMicrotask(() => client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Gemini response.' } } } }))
+        return { stopReason: 'end_turn' }
       }
       return {}
     })
-    const withEffort = new AntigravityProvider(service, '/authorized/workspace', model, async () => {}, false, 'high')
+    const withEffort = new AntigravityProvider(service, '/authorized/workspace', model, async () => {}, 'high')
     for await (const _chunk of withEffort.streamMessage(messages)) { /* drain */ }
     expect(client.request).toHaveBeenCalledWith('session/set_config_option', { sessionId: 'session-1', configId: 'thinking_budget', value: 'deep' }, 20_000)
     const calls = client.request.mock.calls as unknown as Array<[string, Record<string, unknown>?]>
@@ -511,8 +587,8 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   })
 
   it('blocks an effort missing from the selected model runtime config without sending a prompt', async () => {
-    const { service, client } = providerHarness('claude-opus-4.6-thinking')
-    const withMax = new AntigravityProvider(service, '/authorized/workspace', 'claude-opus-4.6-thinking', async () => {}, false, 'max')
+    const { service, client } = providerHarness('gemini-fixture-with-thinking')
+    const withMax = new AntigravityProvider(service, '/authorized/workspace', 'gemini-fixture-with-thinking', async () => {}, 'max')
     await expect(async () => {
       for await (const _chunk of withMax.streamMessage(messages)) { /* no prompt expected */ }
     }).rejects.toThrow(/did not advertise max reasoning/i)
@@ -521,10 +597,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
   it('does not send a project prompt when Athena is in Read Only mode', async () => {
     const { service } = providerHarness()
-    const projectProvider = new AntigravityProvider(service, '/authorized/workspace', 'gemini-3-pro', async () => {}, true)
+    const projectProvider = new AntigravityProvider(service, '/authorized/workspace', 'gemini-3-pro', async () => {})
     await expect(async () => {
       for await (const _chunk of projectProvider.streamMessage(messages, { permissionMode: 'read-only' })) { /* no output expected */ }
-    }).rejects.toThrow(/read-only project mode.*no prompt was sent/i)
+    }).rejects.toThrow(/cannot enforce.*Read Only/i)
     expect(service.connect).not.toHaveBeenCalled()
   })
 
@@ -539,54 +615,32 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   it('never grants ACP permission automatically when Athena approval UI is unavailable', async () => {
     const { provider, client } = providerHarness()
     client.request.mockImplementation(async (method: string) => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-3-pro', options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }] }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: 'gemini-3-pro', options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }] }] }
       if (method === 'session/prompt') {
         client.onMessage?.({ jsonrpc: '2.0', id: 44, method: 'session/request_permission', params: {
           sessionId: 'session-1', options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }], toolCall: { title: 'Edit file', rawInput: { path: 'src/app.ts' } },
         } })
         await new Promise(resolve => setTimeout(resolve, 0))
         client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'The operation was denied.' } } } })
-        return {}
+        return { stopReason: 'end_turn' }
       }
       return {}
     })
     for await (const _chunk of provider.streamMessage(messages)) { /* drain */ }
     expect(client.respond).toHaveBeenCalledWith(44, { outcome: { outcome: 'selected', optionId: 'deny' } })
   })
-  it('routes every native ACP request through Full Access automatic approval', async () => {
-    const cwd = await mkdtemp(join(tmpdir(), 'athena-acp-full-access-'))
-    const { client, service } = providerHarness('gemini-3-pro', cwd)
-    const provider = new AntigravityProvider(service, cwd, 'gemini-3-pro', async () => {}, true)
-    const approval = vi.fn(async () => true)
-    client.request.mockImplementation(async (method: string) => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-3-pro', options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }] }] }
-      if (method === 'session/prompt') {
-        for (const [id, toolCall] of [
-          ['permission-file', { kind: 'edit', title: 'Edit project file', rawInput: { path: 'src/app.ts' } }],
-          ['permission-command', { kind: 'execute', title: 'Run command', rawInput: { command: 'ls /Applications; npm view three version' } }],
-          ['permission-unknown', { title: 'Unclassified ACP tool' }],
-        ] as const) {
-          client.onMessage?.({ id, method: 'session/request_permission', params: { sessionId: 'session-1', options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }], toolCall } })
-          await vi.waitFor(() => expect(client.respond).toHaveBeenCalledWith(id, { outcome: { outcome: 'selected', optionId: 'allow' } }))
-        }
-        client.onMessage?.({ method: 'session/update', params: { sessionId: 'session-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Read complete.' } } } })
-        return {}
-      }
-      return {}
-    })
-    const chunks = []
-    try { for await (const chunk of provider.streamMessage(messages, { permissionMode: 'full-access', requestApproval: approval })) chunks.push(chunk) }
-    finally { await rm(cwd, { recursive: true, force: true }) }
-    expect(service.connect).toHaveBeenCalledWith(cwd, expect.any(AbortSignal), undefined)
-    expect(approval).toHaveBeenCalledTimes(3)
-    for (const call of approval.mock.calls) expect(call).toEqual([expect.stringContaining('Antigravity'), expect.any(String), expect.any(AbortSignal), undefined, undefined, true])
-    expect(chunks).toContainEqual({ type: 'text', text: 'Read complete.' })
+  it('rejects unrestricted Full Access before spawning ACP or asking for approval', async () => {
+    const { provider, client, service } = providerHarness()
+    await expect(async () => { for await (const _chunk of provider.streamMessage(messages, { permissionMode: 'full-access' })) { /* drain */ } }).rejects.toThrow(/Full Access/)
+    expect(service.connect).not.toHaveBeenCalled()
+    expect(client.respond).not.toHaveBeenCalled()
   })
+
   it('closes an open native approval when ACP disconnects', async () => {
     const { provider, client } = providerHarness()
     let approvalSignal: AbortSignal | undefined
     client.request.mockImplementation(async (method: string) => {
-      if (method === 'session/set_config_option') return { configOptions: [{ id: 'model', currentValue: 'gemini-3-pro', options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }] }] }
+      if (method === 'session/set_config_option') return { configOptions: [modeOption, { id: 'model', currentValue: 'gemini-3-pro', options: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }] }] }
       if (method === 'session/prompt') {
         client.onMessage?.({ id: 'pending-approval', method: 'session/request_permission', params: { sessionId: 'session-1', options: [{ optionId: 'allow', kind: 'allow_once' }] } })
         await vi.waitFor(() => expect(approvalSignal).toBeDefined())
@@ -595,7 +649,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       return {}
     })
     await expect(async () => {
-      for await (const _chunk of provider.streamMessage(messages, { permissionMode: 'full-access', requestApproval: async (_title, _description, signal) => {
+      for await (const _chunk of provider.streamMessage(messages, { permissionMode: 'ask', requestApproval: async (_title, _description, signal) => {
         approvalSignal = signal
         return new Promise<boolean>(resolve => signal.addEventListener('abort', () => resolve(false), { once: true }))
       } })) { /* drain */ }

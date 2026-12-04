@@ -1,0 +1,83 @@
+{
+  "completedOn": "2026-11-29",
+  "platform": "macOS arm64",
+  "integrationAudit": {
+    "existingClaude": "Claude API uses the Anthropic Messages adapter and its configured API key. Enterprise and custom inference connections retain their own endpoints and credentials.",
+    "existingNativeAgents": "Selected account identity routes ChatGPT to Codex App Server, Google Antigravity to its ACP service, and Cursor to its ACP service.",
+    "requestedClaudeRoute": "The production catalog has no authorized personal Claude subscription route. Explicit selections are rejected before provider dispatch. No adapter or SDK was added to Athena's production dependencies."
+  },
+  "release": {
+    "adapter": "@agentclientprotocol/claude-agent-acp",
+    "adapterVersion": "0.113.0",
+    "releaseUrl": "https://github.com/agentclientprotocol/claude-agent-acp/releases/tag/v0.113.0",
+    "testArtifact": "claude-agent-acp-darwin-arm64.zip",
+    "archiveSha256": "68064a101b35cb4b671861270909435c083fdcd35701043394d6e376b192b482",
+    "distribution": "Tested from the official release in a temporary directory. No system-wide adapter installation.",
+    "agentSdk": "0.3.331",
+    "bundledClaudeCode": "2.1.331",
+    "installedClaudeCode": "2.1.332",
+    "externalExecutableCheck": "The adapter's --cli --version returned 2.1.332 when CLAUDE_CODE_EXECUTABLE pointed to the installed Claude Code binary.",
+    "windows": "The maintainer publishes Windows x64 and arm64 builds. Windows execution was not tested."
+  },
+  "auth": {
+    "eligibility": "BLOCKED",
+    "reason": "Anthropic restricts third-party products routing requests on users' behalf through Free, Pro, Max, or Ultra plan credentials. Athena has no separate agreement covering this route.",
+    "directUse": "Anthropic permits an end user to sign in to unmodified Claude Code directly under the published conditions. The requested Athena model-selector integration would send Athena conversations through the Agent SDK.",
+    "credentialRules": "https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use",
+    "sdkMetering": "https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan",
+    "installedCliStatus": { "loggedIn": false, "authMethod": "none", "apiProvider": "firstParty" },
+    "effectiveInferenceOrBillingRoute": null
+  },
+  "realAdapterCheck": {
+    "result": "PASS",
+    "scope": "Unauthenticated release executable in a temporary project and isolated Claude configuration",
+    "transport": "JSON-RPC over stdio",
+    "methodsSent": ["initialize", "auth/status"],
+    "protocolVersionReturned": 1,
+    "authMethodsReturned": [],
+    "authStateReturned": "unauthenticated",
+    "capabilitiesAdvertised": {
+      "prompt": ["image", "embeddedContext"],
+      "mcp": ["http", "sse", "acp"],
+      "session": ["load", "resume", "list", "close", "options", "status", "fork"]
+    },
+    "sessionsCreated": 0,
+    "promptsSubmitted": 0
+  },
+  "acceptance": {
+    "A_connection": "PASS for ACP v1 startup and auth reporting. Authenticated subscription execution is BLOCKED.",
+    "B_coding": "BLOCKED. No authorized subscription turn or live file, terminal, streaming, or sub-agent result.",
+    "C_continuation": "BLOCKED. Session resumption was advertised, with no authorized subscription session to resume.",
+    "D_permissionDenial": "BLOCKED. No native Claude tool approval or denial was exercised.",
+    "E_modelAndEffort": "BLOCKED. No personal-plan model catalog or accepted effort was verified.",
+    "F_providerIsolation": "Provider selection tests verify account ownership for identical model IDs. A rejected Claude subscription request performs no catalog lookup or provider execution.",
+    "G_regressions": "See the automated and packaged-application checks below."
+  },
+  "regressions": {
+    "vitest": { "passed": 2567, "skipped": 57, "failed": 0 },
+    "electronProjectUi": { "passed": 3, "checks": ["Git branches and restart", "Project editor and workspace switching", "Attachment previews and download"] },
+    "liveCodex": { "version": "0.171.0", "authVerified": true, "models": 10 },
+    "liveAntigravity": "ACP startup, session configuration, and resumption across processes",
+    "liveCursor": "ACP session model selection and configuration",
+    "liveLocalModelCatalog": 3,
+    "notVerifiedLive": ["Claude API and enterprise inference", "Floating voice", "Windows execution"]
+  },
+  "signedApplication": {
+    "baseline": "The previous build returned 'Invalid conversation operation.' for an explicit claude-subscription model selection.",
+    "launchServices": "PASS. A fresh offline profile opened the signed staging bundle through macOS Launch Services. The real model-selection IPC and Add Account view both returned the specific restriction. The selected configuration and message history were preserved.",
+    "instrumentedLaunch": "One staging run launched under the Playwright Electron main-process debugger exited during startup before the provider check. The subsequent Launch Services run completed the same check.",
+    "signing": "Athena and four helpers were locally signed. The deployed bundle passed codesign --verify --deep --strict. The build was not notarized.",
+    "productionRestart": { "result": "PASS", "bundle": "release/mac-arm64/Athena.app", "previousPid": 20631, "newPid": 38648, "finishedLaunching": true },
+    "providerInferenceDuringClaudeChecks": false
+  },
+  "filesChanged": [
+    "shared/unifiedAccounts.ts",
+    "shared/conversations.ts",
+    "electron/main/ipcHandlers.ts",
+    "electron/main/ai/chatController.ts",
+    "src/features/settings/AISettings.tsx",
+    "tests/aiIPC.test.ts",
+    "tests/aiSettings.test.tsx",
+    "docs/claude-acp-verification.json"
+  ]
+}

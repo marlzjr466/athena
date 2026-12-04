@@ -26,7 +26,12 @@ export function AntigravitySettings({ selectedModel }: { selectedModel: string |
       const result = await desktop.antigravity({ action })
       if (!result || !Array.isArray(result.models)) throw new Error('Antigravity returned an invalid status response.')
       updateStatus(result)
-      if (mounted.current) setNotice(action === 'usage' ? result.usageError ?? '' : action === 'status' ? '' : result.message)
+      if (mounted.current) {
+        setNotice(action === 'usage' || action === 'status' ? '' : result.message)
+        if (action !== 'usage' && action !== 'logout' && result.authState === 'authenticated' && !result.usage && !result.usageError) {
+          void refresh('usage')
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : ''
       if (mounted.current) setNotice(message || (action === 'usage' ? 'Antigravity usage could not be refreshed.' : 'Antigravity ACP could not complete the request.'))
@@ -37,7 +42,6 @@ export function AntigravitySettings({ selectedModel }: { selectedModel: string |
   }
   useEffect(() => {
     mounted.current = true
-    // The main process returns its cached status and only discovers the CLI on first launch.
     void refresh('status')
     return () => { mounted.current = false }
   }, [])
@@ -64,13 +68,13 @@ export function AntigravitySettings({ selectedModel }: { selectedModel: string |
   }))) })).filter(group => group.quotas.length) : []
   const usageData: UsageDashboardData = {
     provider: 'Google Antigravity Subscription', account: status.authState === 'authenticated' ? 'Managed by Antigravity' : 'Not authenticated',
-    usageType: 'Subscription quota', source: "Google's documented Antigravity CLI structured usage commands",
+    usageType: 'Subscription quota', source: 'Official Antigravity CLI',
     availability: status.authState !== 'authenticated' ? 'authentication-required' : status.usage ? status.usageError ? 'partial' : 'available' : 'unavailable',
     refreshedAt: status.usage?.fetchedAt ?? null, error: status.usageError,
-    explanation: `Quota pools and reset times are shown only when Google's authenticated CLI returns them.${status.usage?.useG1Credits === null || status.usage?.useG1Credits === undefined ? '' : ` Overages: ${status.usage.useG1Credits ? 'Always' : 'Never'}.`}`,
+    explanation: status.usage ? status.usage.useG1Credits === null ? undefined : `Overages: ${status.usage.useG1Credits ? 'Always' : 'Never'}.` : 'You can also run /usage in the official Antigravity CLI.',
     quotaGroups: usageGroups,
     metrics: status.usage?.creditsRemaining === null || status.usage?.creditsRemaining === undefined ? [] : [{ id: 'credits-remaining', label: 'AI credit balance', value: status.usage.creditsRemaining, unit: 'credits', detail: 'Reported by Antigravity CLI' }],
-    officialUrl: 'https://antigravity.google/docs/cli/commands/usage', officialLabel: 'Antigravity usage documentation',
+    officialUrl: 'https://antigravity.google/docs/cli/reference/', officialLabel: 'Antigravity usage documentation',
   }
 
   return <>
@@ -79,11 +83,11 @@ export function AntigravitySettings({ selectedModel }: { selectedModel: string |
       <span className={`ai-status ${status.authState === 'authenticated' ? 'ai-active' : ''}`}>{connectionBusy ? '○ Connecting…' : status.authState === 'authenticated' ? '● Connected' : status.installed ? '○ Sign-in required or unverified' : '○ CLI not installed'}</span>
     </SettingRow>
     {status.lastCheckedAt && <p className="card-description">Last connection check {new Date(status.lastCheckedAt).toLocaleString()} · cached status is revalidated when you verify or send a request.</p>}
-    <SettingRow title="Google account" description="The documented ACP interface does not expose the personal account name. Antigravity owns account identity and authentication.">
-      <span>{status.authState === 'authenticated' ? 'Managed by Antigravity' : 'Not verified'}</span>
+    <SettingRow title="Google account" description="Google manages sign-in. Athena verifies the personal plan reported by the native ACP session.">
+      <span>{status.authState === 'authenticated' ? status.plan ?? 'Managed by Antigravity' : 'Not verified'}</span>
     </SettingRow>
     <SettingRow title="Current conversation model" description="Model choice is saved per conversation and can be changed in the Chat Conversation composer.">
-      <span>{selectedModel && !/^gemini(?:-|$)/i.test(selectedModel) ? 'No Gemini model selected' : selectedModel ? status.models.find(model => model.id === selectedModel)?.name ?? `${selectedModel} · unavailable` : 'No model selected'}</span>
+      <span>{selectedModel ? status.models.find(model => model.id === selectedModel)?.name ?? `${selectedModel} · unavailable in Athena` : 'No model selected'}</span>
     </SettingRow>
     <div className="ai-actions">
       <button className="button primary" disabled={connectionBusy || !status.installed || !isDesktop} onClick={() => void refresh('login')}>Sign in with Google</button>
@@ -93,7 +97,7 @@ export function AntigravitySettings({ selectedModel }: { selectedModel: string |
     {!status.installed && <div className="ai-provider-note" role="status"><strong>Sign-in is unavailable until the official `agy` CLI is installed.</strong><p className="card-description">Google’s installer places it in <code>~/.local/bin/agy</code>. Athena checks that location and will enable native sign-in after you install it.</p><a className="button secondary" href="https://antigravity.google/docs/getting-started" target="_blank" rel="noreferrer">Open Google’s CLI install instructions</a></div>}
     <p className="card-description">Sign in opens the ACP agent’s native <code>oauth-personal</code> flow. Sign out opens the official CLI in Terminal; enter <code>/logout</code> there, then refresh. Google account names and tokens stay in Antigravity’s own credential store.</p>
     <p className="card-description">Athena starts ACP with Google’s documented <code>--sandbox</code> flag and does not pass <code>--dangerously-skip-permissions</code>. ACP permission requests use Athena’s approval prompt. Antigravity permission rules that already auto-allow an action remain controlled by Google’s runtime; review those rules before attaching a project.</p>
-    <p className="card-description">Google AI Free, Pro, and Ultra personal plans may use eligible models advertised by the authenticated Antigravity runtime. Model access and quota remain controlled by Antigravity and may include Gemini or partner models depending on account eligibility and runtime version. Athena does not rotate accounts, use Gemini API keys, or switch to another provider.</p>
+    <p className="card-description">The composer lists models advertised by your signed-in Antigravity account. Personal sign-in is for interactive chats you supervise. Autonomous workers require a separately authorized integration.</p>
     {notice && <p className="ai-provider-note" role="status">{notice}</p>}
     </Section>
     <UsageDashboard data={{ ...usageData, stale: status.usage ? Date.now() - status.usage.fetchedAt > 15 * 60_000 : false }} refreshing={usageBusy} onRefresh={status.installed && status.authState === 'authenticated' && isDesktop ? () => refresh('usage') : undefined} />
