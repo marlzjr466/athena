@@ -1,11 +1,10 @@
 import { z } from 'zod'
-import type { AgentExecution } from './agent'
+import type { AgentActivity, AgentExecution } from './agent'
 import type { Attachment, ConversationConfig, ConversationSummary, SourceReference, WorkspaceReference } from './conversations'
 import type { SlashCommandMeta } from './slashCommands'
 import type { AIOwnership } from './aiOwnership'
 import type { AutomationProgress } from './automation'
 import type { ChoiceInteraction } from './chatInteraction'
-import type { ChangePreview } from './agent'
 
 export const MAX_MESSAGE_LENGTH = 12_000
 export const MAX_RESPONSE_LENGTH = 48_000
@@ -21,6 +20,7 @@ export function stripTrailingSourcesSection(content: string): string {
 export const chatInputSchema = z.object({ text: z.string().trim().min(1).max(MAX_MESSAGE_LENGTH), sessionId: z.string().uuid().optional(), requestId: z.string().uuid().optional(), commandId: z.string().min(1).max(500).optional() }).strict()
 export const chatCopySchema = z.object({ text: z.string().max(MAX_RESPONSE_LENGTH) }).strict()
 export interface ChatMessage {
+  queuedFrom?: string
   nativeTurnId?: string
   nativeCodexQuestion?: import('./codex').NativeCodexQuestion
   ownership?: AIOwnership
@@ -62,8 +62,8 @@ export type ChatPhase = 'idle' | 'thinking' | 'speaking'
 export interface ChatSnapshot { codexAccess?: import('./codex').CodexAccessStatus; nativeCodex?: import('./codex').NativeCodexThread; mediaFocus?: { messageId:string; requestedAt:number }; ownership?: AIOwnership; revision: number; messages: ChatMessage[]; phase: ChatPhase; error: string | null; sessionId?: string; sessions?: ConversationSummary[]; config?: ConversationConfig; draft?: string; attachments?: Attachment[]; workspaces?: Array<WorkspaceReference & { authorized: boolean }>; hasMore?: boolean; contextNotice?: string; cursorModelNotice?: string; voiceSearchPreview?: ChatMessage; automationProgress?: AutomationProgress }
 export interface ChatResult { ok: boolean; message?: string }
 export type AIChunk =
-  | { type: 'text'; text: string }
-  | { type: 'activity'; id: string; tool: string; label: string; status: 'running' | 'complete' | 'error' | 'cancelled'; changes?: ChangePreview[]; summary?: string; fullOutput?: string }
+  | { type: 'text'; text: string; itemId?: string; replace?: boolean }
+  | ({ type: 'activity' } & Omit<AgentActivity, 'startedAt' | 'finishedAt' | 'parentActivityId' | 'subagent'>)
   | { type: 'interaction'; interaction: ChoiceInteraction }
   | { type: 'artifact'; artifact: GeneratedArtifact }
   | { type: 'done' }

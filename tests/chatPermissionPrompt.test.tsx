@@ -82,7 +82,8 @@ describe('conversation permission prompt placement', () => {
     expect(prompt.parentElement).toHaveClass('agent-approval-host')
     expect(prompt.parentElement?.parentElement).toHaveClass('chat-composer-shell')
     expect(composer && (prompt.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy()
-    expect(screen.queryByLabelText('Agent activity')?.querySelector('.agent-approval')).toBeNull()
+    expect(document.querySelector('.chat-transcript .agent-approval')).toBeNull()
+    expect(screen.getByText('Waiting for approval')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Allow once' }))
     await waitFor(() => expect(mocks.chatSession).toHaveBeenCalledWith({ action: 'agent-approval', id: sessionId, approvalId, allow: true }))
     const host = prompt.parentElement

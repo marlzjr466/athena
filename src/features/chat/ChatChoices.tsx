@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react'
+import { useId, useRef, useState, type FormEvent } from 'react'
 import { parseChoiceInteraction, type ChoiceInteraction } from '../../../shared/chatInteraction'
 
 export { parseChoiceInteraction }
@@ -10,8 +10,9 @@ export function parseChoicePrompt(content: string): ChoicePrompt | null {
   return parsed ? { mode: parsed.interaction.mode, options: parsed.interaction.options.filter(option => !parsed.interaction.freeTextOptions.includes(option) && !/^other(?:\s*[:—–-].*)?$/i.test(option)) } : null
 }
 
-export function ChatChoices({ interaction, disabled, onAnswer }: { interaction: ChoiceInteraction; disabled: boolean; onAnswer(answer: string): Promise<boolean> }) {
+export function ChatChoices({ interaction, disabled, onAnswer, activeTurn = false }: { activeTurn?: boolean; interaction: ChoiceInteraction; disabled: boolean; onAnswer(answer: string): Promise<boolean> }) {
   const name = useId()
+  const lock = useRef(false)
   const [selected, setSelected] = useState<string[]>([])
   const [other, setOther] = useState('')
   const [sending, setSending] = useState(false)
@@ -24,12 +25,13 @@ export function ChatChoices({ interaction, disabled, onAnswer }: { interaction: 
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (disabled || sending || sent || !selected.length || (selectedNeedsText && !other.trim())) return
+    if (disabled || lock.current || sending || sent || !selected.length || (selectedNeedsText && !other.trim())) return
     const choices = selected.map(choice => {
       if (interaction.freeTextOptions.includes(choice)) return `${choice}: ${other.trim()}`
       if (choice === 'Other' && interaction.allowOther) return `Other: ${other.trim()}`
       return choice
     })
+    lock.current = true
     setSending(true)
     setFailed(false)
     try {
@@ -37,11 +39,11 @@ export function ChatChoices({ interaction, disabled, onAnswer }: { interaction: 
       if (accepted) setSent(true)
       else setFailed(true)
     } catch { setFailed(true) }
-    finally { setSending(false) }
+    finally { lock.current = false; setSending(false) }
   }
   const options = [...interaction.options, ...(interaction.allowOther ? ['Other'] : [])]
   const alreadyAnswered = interaction.status === 'answered'
-  return <form className="chat-choices" onSubmit={(event) => void submit(event)}>
+  return <form className={activeTurn ? "chat-choices native-question" : "chat-choices"} onSubmit={(event) => void submit(event)}>
     <fieldset disabled={disabled || sending || sent || alreadyAnswered}>
       <legend>{interaction.question}</legend>
       {options.map((option, index) => <label key={`${index}-${option}`} className="chat-choice">
@@ -50,7 +52,7 @@ export function ChatChoices({ interaction, disabled, onAnswer }: { interaction: 
       </label>)}
       {selectedNeedsText && <textarea aria-label="Explain your choice" placeholder="Add your answer…" value={other} onChange={event => { setOther(event.target.value); setFailed(false) }} maxLength={1000} rows={2} />}
       {alreadyAnswered && interaction.answer && <p className="chat-message-note">Answer sent: {interaction.answer}</p>}
-      <button type="submit" className="button primary" disabled={alreadyAnswered || !selected.length || (selectedNeedsText && !other.trim())}>{alreadyAnswered || sent ? 'Choice sent' : sending ? 'Sending…' : 'Send choice'}</button>
+      <button type="submit" className={activeTurn ? "button primary question-submit" : "button primary"} disabled={alreadyAnswered || !selected.length || (selectedNeedsText && !other.trim())}>{alreadyAnswered || sent ? 'Choice sent' : sending ? 'Sending…' : activeTurn ? 'Submit answer' : 'Send choice'}</button>
       {failed && <p role="alert" className="chat-error">Athena could not send that choice. Your selection is saved here; try again.</p>}
     </fieldset>
   </form>

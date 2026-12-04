@@ -87,3 +87,22 @@ describe('safe rich clipboard content', () => {
     expect(input.value).toContain('Before *formatted*  \nnext lineafter')
   })
 })
+
+it('keeps a streaming choice separate from an ordinary list and submits through the active turn', async () => {
+  const text = 'Which label should I use?\n- Amber\n- Indigo'
+  expect(parseChoicePrompt('Which label should I use?\nHere are the completed steps:\n- Build\n- Test')).toBeNull()
+  const { desktop } = await import('../src/services/desktop')
+  const route = vi.fn(async () => ({ok:true}))
+  Object.assign(desktop,{chatSession:route})
+  const message: Message = {...assistant,status:'streaming',content:text,execution:{
+    startedAt:1,updatedAt:2,status:'working',activities:[],timeline:[{id:'progress',kind:'text',createdAt:2,text}],
+  }}
+  const normalSend = vi.fn(async () => true)
+  render(<ChatMessage message={message} sessionId="chat-a" canRetry={false} retryDisabled onRetry={() => {}} onAnswerChoice={normalSend}/>)
+  const submit = screen.getByRole('button',{name:'Submit answer'})
+  expect(submit).toBeDisabled()
+  fireEvent.click(screen.getByRole('radio',{name:'Indigo'}))
+  fireEvent.click(submit)
+  await waitFor(() => expect(route).toHaveBeenCalledWith(expect.objectContaining({action:'turn-input',id:'chat-a',executionId:message.id,text:'Indigo'})))
+  expect(normalSend).not.toHaveBeenCalled()
+})

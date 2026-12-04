@@ -35,6 +35,7 @@ export function conversationScrollKey(messages: readonly ChatMessage[]): string 
       execution?.status,
       activities,
       timeline?.length,
+      timeline?.filter(event => event.question || event.delivery).map(event => [event.id, event.question?.status, event.delivery]),
       latestTimeline ? [latestTimeline.kind, latestTimeline.activityId, textFingerprint(latestTimeline.text)] : undefined,
     ]
   })

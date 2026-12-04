@@ -7,18 +7,117 @@ import { SubagentBudgetLedger } from '../electron/main/ai/subagentBudget'
 import { SubagentExecutionBudget } from '../electron/main/ai/subagentExecutionBudget'
 import { subagentDefaults } from '../shared/subagents'
 import { useChat } from '../src/store/chatStore'
-import { mutationFileSummary, normalizeActivityFileIdentity, timelineBlocks } from '../src/features/chat/agentTimelinePresentation'
+import { normalizeActivityFileIdentity, timelineBlocks } from '../src/features/chat/agentTimelinePresentation'
+import { activityGroupTitle, conversationActivityBlocks, conversationOperations } from '../src/features/chat/conversationActivity'
+const fileTitle = (activities: AgentExecution['activities']) => activityGroupTitle(activities.flatMap((activity) => conversationOperations(activity, '/workspace')), '/workspace')
 
 afterEach(() => vi.useRealTimers())
 
 describe('inline live agent activity', () => {
+  it('groups six distinct types in order and keeps repeats and compaction accessible', () => {
+    const activities: AgentExecution['activities'] = [
+      { id: 'read', tool: 'codex.commandExecution', label: "sed -n '1,50p' game/scripts/hud.gd", status: 'complete', startedAt: 1, exitCode: 0, durationMs: 250, fullOutput: 'file output' },
+      { id: 'read-2', tool: 'read_file', label: 'Read file', targetPaths: ['/workspace/game/project.godot'], status: 'complete', startedAt: 2 },
+      { id: 'list', tool: 'execute_command', label: 'ls game/scripts/', status: 'complete', startedAt: 3 },
+      { id: 'search', tool: 'codex.commandExecution', label: 'rg status game | head -20', status: 'complete', startedAt: 4, commandParts: [
+        { kind: 'search', path: 'game', query: 'status' }, { kind: 'read' }, { kind: 'unknown' }, { kind: 'unknown' },
+      ] },
+      { id: 'image', tool: 'codex.imageView', label: 'preview.png', status: 'complete', startedAt: 5 },
+      { id: 'context', tool: 'codex.contextCompaction', label: 'Context compacted', status: 'complete', startedAt: 6 },
+      { id: 'check', tool: 'execute_command', label: 'fixture-check', status: 'complete', startedAt: 7 },
+      { id: 'image-2', tool: 'codex.imageView', label: 'after.png', status: 'complete', startedAt: 8 },
+      { id: 'context-2', tool: 'context_compaction', label: 'Compacted context', status: 'complete', startedAt: 9 },
+      { id: 'created', tool: 'create_file', label: 'Create · specs/define.md', status: 'complete', startedAt: 10 },
+      { id: 'updated', tool: 'codex.fileChange', label: 'File change', status: 'complete', startedAt: 11, changes: [{ id: 'diff', path: 'game/record_io.gd', status: 'applied', operation: 'edit', diff: '--- a/game/record_io.gd\n+++ b/game/record_io.gd\n@@ -1 +1 @@\n-a\n+b' }] },
+      { id: 'reasoning', tool: 'codex.reasoning', label: 'Reasoning', summary: 'Never count me as an operation', status: 'complete', startedAt: 12 },
+    ]
+    const execution: AgentExecution = { startedAt: 1, updatedAt: 12, status: 'complete', activities }
+    const groups = conversationActivityBlocks(execution, undefined, '/workspace').filter((block) => block.kind === 'activity-group')
+    const title = 'Read files · Listed files · Searched code · Ran commands · Viewed images · Compacted context'
+    expect(groups.map((group) => activityGroupTitle(group.rows))).toEqual([
+      title, 'Created file · Updated file',
+    ])
+    expect(groups[0].rows.map((row) => row.activity.id)).toEqual([
+      'read', 'read-2', 'list', 'search', 'search', 'image', 'context', 'check', 'image-2', 'context-2',
+    ])
+    render(<AgentTimeline execution={execution} workspaceRoot="/workspace" />)
+    fireEvent.click(screen.getByText(title))
+    const read = screen.getByLabelText('Read: game/scripts/hud.gd (complete)')
+    expect(read).toBeVisible()
+    expect(screen.getByLabelText('Read: game/project.godot (complete)')).toBeVisible()
+    expect(screen.getByLabelText('Listed: game/scripts/ (complete)')).toBeVisible()
+    fireEvent.click(screen.getByText('Created file · Updated file'))
+    expect(screen.getByLabelText('Created: specs/define.md (complete)')).toBeVisible()
+    expect(screen.getByLabelText('Updated: game/record_io.gd (complete)')).toBeVisible()
+    expect(screen.queryByText(activities[0].label)).toBeNull()
+    fireEvent.click(read)
+    expect(screen.getByText(activities[0].label)).toBeVisible()
+    expect(screen.getByText(/0.3s · Exit 0/)).toBeVisible()
+    fireEvent.click(screen.getByLabelText('Viewed an image: preview.png (complete)'))
+    expect(screen.getByText('preview.png', { selector: 'code' })).toBeVisible()
+    const compactions = screen.getAllByLabelText(/^Compacted context.*\(complete\)$/)
+    expect(compactions).toHaveLength(2)
+    fireEvent.click(compactions[0])
+    expect(screen.getByText('codex.contextCompaction', { selector: 'code' })).toBeVisible()
+  })
+
+  it('keeps repeated types in separate groups across progress messages', () => {
+    const activities: AgentExecution['activities'] = [
+      { id: 'compact', tool: 'codex.contextCompaction', status: 'complete', label: 'Compacted context', startedAt: 7 },
+      { id: 'read', tool: 'read_file', status: 'complete', label: 'Read · src/a.ts', startedAt: 7 },
+      { id: 'search', tool: 'search_code', status: 'complete', label: 'Search · fixture', startedAt: 7 },
+      { id: 'check', tool: 'execute_command', status: 'complete', label: 'fixture-check', startedAt: 7 },
+      { id: 'image1', tool: 'codex.imageView', status: 'complete', label: 'before.png', startedAt: 7 },
+      { id: 'image2', tool: 'codex.imageView', status: 'complete', label: 'after.png', startedAt: 7 },
+    ]
+    const op = (activityId: string) => ({ id: 'item-' + activityId, kind: 'activity' as const, activityId, createdAt: 7 })
+    const execution: AgentExecution = { startedAt: 1, updatedAt: 9, status: 'complete', activities, timeline: [
+      { id: 'start', kind: 'text', createdAt: 1, text: 'Inspecting the project.' },
+      op('compact'), op('read'), op('search'), op('check'), op('image1'),
+      { id: 'progress', kind: 'text', createdAt: 8, text: 'Checking the previews.' },
+      op('image2'),
+      { id: 'final', kind: 'text', createdAt: 9, text: 'Verified both previews.' },
+    ] }
+    render(<AgentTimeline execution={execution} />)
+    const timeline = screen.getByLabelText('Live agent progress')
+    const sequence = [...timeline.children].map((element) => element.querySelector('.agent-inline-activity-summary, .agent-timeline-kind')?.textContent ?? element.textContent)
+    const firstTitle = 'Compacted context · Read file · Searched code · Ran a command · Viewed an image'
+    expect(sequence).toEqual(['Inspecting the project.', firstTitle, 'Checking the previews.', 'Viewed an image', 'Verified both previews.'])
+    fireEvent.click(screen.getByText(firstTitle))
+    expect(screen.getByLabelText('Viewed an image: before.png (complete)')).toBeVisible()
+    expect(screen.queryByLabelText('Viewed an image: after.png (complete)')).toBeNull()
+    fireEvent.click(timeline.querySelectorAll('.agent-inline-activity-group > summary')[1])
+    expect(screen.getByLabelText('Viewed an image: after.png (complete)')).toBeVisible()
+  })
+
+  it('requires concrete targets and successful receipts before claiming shell file operations', () => {
+    const operations = (label: string, fields: Partial<AgentExecution['activities'][number]> = {}) => conversationOperations({
+      id: 'shell', tool: 'codex.commandExecution', label, status: 'complete', startedAt: 1, ...fields,
+    })
+    expect(operations('cat # stdin only').map((row) => row.action)).toEqual(['command'])
+    expect(operations('rg --files src/').map((row) => row.action)).toEqual(['list'])
+    expect(operations('rg "function" src/').map((row) => row.action)).toEqual(['searchCode'])
+    expect(operations('touch alpha.ts').map((row) => row.action)).toEqual(['command'])
+    expect(operations('python3 <<EOF\nopen("alpha.ts", "w")\nEOF').map((row) => row.action)).toEqual(['command'])
+    expect(operations('cat file.ts | head', { commandActions: ['read'] }).map((row) => row.action)).toEqual(['command'])
+    expect(operations('rm file.ts', { status: 'error', exitCode: 1 }).map((row) => row.action)).toEqual(['command'])
+    expect(operations('rm file.ts', { exitCode: 0 })).toMatchObject([{ action: 'delete', target: 'file.ts', successful: true }])
+    expect(operations('mv file.ts other.ts', { exitCode: 0 })).toMatchObject([{ action: 'move', target: 'file.ts → other.ts' }])
+    expect(operations('mkdir new', { exitCode: 0 })).toMatchObject([{ action: 'createDirectory', target: 'new' }])
+    expect(operations('npm run build').map((row) => row.action)).toEqual(['build'])
+  })
+
   it('shows the active run, provider-reported model, elapsed tool time, and exit status for an incomplete task', () => {
-    const execution: AgentExecution = {startedAt:1,updatedAt:2001,finishedAt:2001,status:'error',activities:[],providerId:'chatgpt-subscription',modelId:'fixture-model',
+    const execution: AgentExecution = {startedAt:1,updatedAt:2001,finishedAt:2001,status:'error',activities:[{id:'command',tool:'execute_command',label:'npm test',startedAt:1,status:'error'}],providerId:'chatgpt-subscription',modelId:'fixture-model',
       taskCheckpoint:{taskId:'run-two',model:'fixture-model',requestedModel:'fixture-model',responseModel:'fixture-model',effort:'high',originalRequest:'fixture',workspaceIds:[],instructionMessageIds:[],completedOperationIds:[],modifiedFiles:[],verificationOperationIds:[],pendingActions:['verify'],updatedAt:2001,continuationAttempts:0,verificationGates:{productionBuild:'not-run',developmentServer:'not-run',browserVerification:'not-run'},control:{continuations:0,compactions:0,transportRecoveries:0,toolCalls:1,toolRounds:1,status:'blocked',operations:[
         {id:'prior-op',runId:'run-one',key:'0'.repeat(64),tool:'older_tool',status:'complete',readOnly:true,at:0},
         {id:'selected-op',runId:'run-two',key:'1'.repeat(64),tool:'execute_command',status:'failed',readOnly:false,at:1,finishedAt:2001,outcome:'missing-input',exitCode:2},
       ]}}}
-    render(<AgentActivity execution={execution}/>)
+    render(<><AgentTimeline execution={execution} /><AgentActivity execution={execution} /></>)
+    expect(screen.queryByText('Execution diagnostics')).toBeNull()
+    const operations = screen.getByText('Ran tests').closest('details')!
+    fireEvent.click(operations.querySelector('summary')!)
+    expect(operations).toContainElement(screen.getByText('Execution diagnostics'))
     fireEvent.click(screen.getByText('Execution diagnostics'))
     expect(screen.getByTitle('selected-op')).toHaveTextContent(/execute_command.*missing-input.*exit 2.*2.0s/)
     expect(screen.getByText(/Provider reported fixture-model/)).toHaveTextContent('high effort')
@@ -32,7 +131,7 @@ describe('inline live agent activity', () => {
       { id: '33333333-3333-4333-8333-333333333333', title: 'Capture screen', decision: 'rejected', at: 3 },
     ] }
     render(<AgentTimeline execution={execution} />)
-    const history = screen.getByText(/Permissions · 1 automatically approved · 1 manually approved · 1 rejected/)
+    const history = screen.getByText('Permissions', { exact: true })
     fireEvent.click(history)
     fireEvent.click(screen.getByText('Permissions', { selector: '.agent-timeline-kind' }))
     expect(screen.getByText(/Edit file · Automatically approved/)).toBeInTheDocument()
@@ -46,18 +145,18 @@ describe('inline live agent activity', () => {
     const execution: AgentExecution = { startedAt: 1, updatedAt: 20, status: 'complete', activities }
     render(<AgentTimeline execution={execution} />)
     const group = document.querySelector('.agent-inline-activity-group')!
-    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Edited 3 files')
+    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Updated files')
     expect(group.querySelector('.agent-inline-operation-count')).toHaveTextContent('17 operations')
   })
 
   it('counts repeated operations on one file once and keeps distinct directories separate', () => {
     const repeated = Array.from({ length: 10 }, (_, index) => ({ id: `repeat-${index}`, tool: 'edit_file', label: 'Edit · src/shared.ts', startedAt: index, status: 'complete' as const }))
-    expect(mutationFileSummary(repeated, '/workspace').fileCount).toBe(1)
+    expect(fileTitle(repeated)).toBe('Updated file')
     const separate = [
       { id: 'one', tool: 'edit_file', label: 'Edit · src/one/index.ts', startedAt: 1, status: 'complete' as const },
       { id: 'two', tool: 'edit_file', label: 'Edit · src/two/index.ts', startedAt: 2, status: 'complete' as const },
     ]
-    expect(mutationFileSummary(separate, '/workspace').fileCount).toBe(2)
+    expect(fileTitle(separate)).toBe('Updated files')
     expect(normalizeActivityFileIdentity('src/one/index.ts', '/workspace')).not.toBe(normalizeActivityFileIdentity('src/two/index.ts', '/workspace'))
   })
 
@@ -65,15 +164,15 @@ describe('inline live agent activity', () => {
     expect(normalizeActivityFileIdentity('./docs/../src/app.ts', '/workspace/project')).toBe(normalizeActivityFileIdentity('/workspace/project/src/app.ts'))
   })
 
-  it('counts edits from multiple agents to one target as one unique file', () => {
+  it('keeps a reported patch distinct from an update to the same target', () => {
     const activities: AgentExecution['activities'] = [
       { id: 'parent-edit', tool: 'edit_file', label: 'Edit · src/app.ts', startedAt: 1, status: 'complete' },
       { id: 'child-edit', parentActivityId: 'worker', tool: 'apply_patch', label: 'Patch · ./src/app.ts', startedAt: 2, status: 'complete' },
     ]
-    expect(mutationFileSummary(activities, '/workspace').fileCount).toBe(1)
+    expect(fileTitle(activities)).toBe('Updated file · Applied patch')
   })
 
-  it('includes completed child-agent edits in the activity group without duplicating file identities', () => {
+  it('counts child-agent operations without attributing their files to the parent header', () => {
     const execution: AgentExecution = { startedAt: 1, updatedAt: 4, status: 'complete', activities: [
       { id: 'delegate', tool: 'spawn_subagent', label: 'Sub-agent · reviewer', startedAt: 1, status: 'complete' },
       { id: 'child-a', parentActivityId: 'delegate', tool: 'edit_file', label: 'Edit · src/shared.ts', startedAt: 2, status: 'complete' },
@@ -81,13 +180,13 @@ describe('inline live agent activity', () => {
     ], timeline: [{ id: 'event', kind: 'activity', activityId: 'delegate', createdAt: 1 }] }
     render(<AgentTimeline execution={execution} workspaceRoot="/workspace" />)
     const group = document.querySelector('.agent-inline-activity-group')!
-    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Edited 1 file')
+    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Started sub-agent')
     expect(group.querySelector('.agent-inline-operation-count')).toHaveTextContent('3 operations')
   })
 
   it('excludes failed edits from successful file counts', () => {
     const activities: AgentExecution['activities'] = [{ id: 'failed', tool: 'edit_file', label: 'Edit · src/failed.ts', startedAt: 1, status: 'error' }]
-    expect(mutationFileSummary(activities, '/workspace').fileCount).toBe(0)
+    expect(fileTitle(activities)).toBe('File update')
   })
 
   it('counts creating then editing a file as one unique changed file', () => {
@@ -95,7 +194,7 @@ describe('inline live agent activity', () => {
       { id: 'create', tool: 'create_file', label: 'Create · src/new.ts', startedAt: 1, status: 'complete' },
       { id: 'edit', tool: 'edit_file', label: 'Edit · /workspace/src/new.ts', startedAt: 2, status: 'complete' },
     ]
-    expect(mutationFileSummary(activities, '/workspace').fileCount).toBe(1)
+    expect(fileTitle(activities)).toBe('Created file · Updated file')
   })
 
   it('treats a successful file move source and destination as the same file identity', () => {
@@ -103,7 +202,7 @@ describe('inline live agent activity', () => {
       { id: 'source', path: 'src/old.ts', status: 'applied', diff: '--- src/old.ts\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old' },
       { id: 'destination', path: 'lib/new.ts', status: 'applied', diff: '--- /dev/null\n+++ lib/new.ts\n@@ -0,0 +1,1 @@\n+new' },
     ] }, { id: 'edit-after-move', tool: 'edit_file', label: 'Edit · /workspace/lib/new.ts', startedAt: 2, status: 'complete' }]
-    expect(mutationFileSummary(activities, '/workspace')).toEqual({ fileCount: 1, verb: 'Edited' })
+    expect(fileTitle(activities)).toBe('Moved file · Updated file')
   })
 
   it('keeps read and mutation file counts in separate categories', () => {
@@ -113,13 +212,13 @@ describe('inline live agent activity', () => {
     ] }
     render(<AgentTimeline execution={execution} workspaceRoot="/workspace" />)
     const group = document.querySelector('.agent-inline-activity-group')!
-    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Edited 1 file · Read 1 file')
+    expect(group.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Updated file · Read file')
     expect(group.querySelector('.agent-inline-operation-count')).toHaveTextContent('2 operations')
   })
 
   it('preserves accurate counts when rendering restored activity data', () => {
     const restored = Array.from({ length: 17 }, (_, index) => ({ id: `restored-${index}`, tool: 'edit_file', label: `Edit · /workspace/${index < 6 ? 'a.ts' : index < 16 ? 'b.ts' : 'c.ts'}`, startedAt: index + 1, status: 'complete' as const }))
-    expect(mutationFileSummary(restored, '/workspace')).toMatchObject({ fileCount: 3 })
+    expect(fileTitle(restored)).toBe('Updated files')
   })
 
   it('deduplicates repeated activity IDs in both file and operation counts', () => {
@@ -131,7 +230,7 @@ describe('inline live agent activity', () => {
     expect(group?.kind === 'activity-group' ? group.activities : []).toHaveLength(1)
     render(<AgentTimeline execution={execution} />)
     const header = document.querySelector('.agent-inline-activity-group')!
-    expect(header.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Edited 1 file')
+    expect(header.querySelector('.agent-inline-activity-summary')).toHaveTextContent('Updated file')
     expect(header.querySelector('.agent-inline-operation-count')).toHaveTextContent('1 operation')
   })
 
@@ -198,13 +297,13 @@ describe('inline live agent activity', () => {
     const view = render(<AgentTimeline execution={execution} />)
     const timeline = screen.getByLabelText('Live agent progress')
     expect(timeline.querySelectorAll('.agent-inline-activity-group')).toHaveLength(1)
-    expect(timeline.textContent?.indexOf('I am checking')).toBeLessThan(timeline.textContent?.indexOf('Ran command') ?? 0)
-    expect(timeline.textContent?.indexOf('Ran command')).toBeLessThan(timeline.textContent?.indexOf('I will review') ?? 0)
+    expect(timeline.textContent?.indexOf('I am checking')).toBeLessThan(timeline.textContent?.indexOf('Ran tests') ?? 0)
+    expect(timeline.textContent?.indexOf('Ran tests')).toBeLessThan(timeline.textContent?.indexOf('I will review') ?? 0)
     const activityGroup = timeline.querySelector('.agent-inline-activity-group') as HTMLDetailsElement
     expect(activityGroup.open).toBe(false)
     fireEvent.click(activityGroup.querySelector(':scope > summary')!)
     await waitFor(() => expect(activityGroup.open).toBe(true))
-    const operation = screen.getByLabelText('Terminal: npm test (running)')
+    const operation = screen.getByLabelText('Ran tests (running)')
     expect(operation).toBeVisible()
     expect(operation.closest('details')?.open).toBe(false)
     fireEvent.click(operation)
@@ -222,27 +321,29 @@ describe('inline live agent activity', () => {
   it('updates the same inline group as events stream, preserves expansion, and keeps errors inside the collapsed activity details', async () => {
     const first: AgentExecution = { startedAt: 50, updatedAt: 60, status: 'working', activities: [
       { id: 'read', tool: 'read_file', label: 'Read · src/a.ts', startedAt: 51, status: 'complete' },
-      { id: 'terminal', tool: 'run_tests', label: 'Terminal · npm test', startedAt: 52, status: 'running', fullOutput: 'running' },
-    ], timeline: [{ id: 'e1', kind: 'activity', activityId: 'read', createdAt: 51 }, { id: 'e2', kind: 'activity', activityId: 'terminal', createdAt: 52 }] }
+      { id: 'list', tool: 'list_directory', label: 'List · src/', startedAt: 52, status: 'complete' },
+    ], timeline: [{ id: 'e1', kind: 'activity', activityId: 'read', createdAt: 51 }, { id: 'e2', kind: 'activity', activityId: 'list', createdAt: 52 }] }
     const view = render(<AgentTimeline execution={first} />)
     const section = document.querySelector('.agent-inline-activity-group') as HTMLDetailsElement
     expect(section.open).toBe(false)
     expect(section).toHaveTextContent('2 operations')
-    expect(section).toHaveTextContent('Read 1 file')
-    expect(section).toHaveTextContent('Ran command')
+    expect(section).toHaveTextContent('Read file')
+    expect(section).toHaveTextContent('Listed directory')
 
     const second: AgentExecution = { ...first, updatedAt: 70, activities: [...first.activities, { id: 'edit', tool: 'edit_file', label: 'Edit · src/a.ts', startedAt: 53, status: 'error', summary: 'Write was rejected' }], timeline: [...first.timeline!, { id: 'e3', kind: 'activity', activityId: 'edit', createdAt: 53 }] }
     view.rerender(<AgentTimeline execution={second} />)
     expect(document.querySelectorAll('.agent-inline-activity-group')).toHaveLength(1)
     expect(section).toHaveTextContent('3 operations')
-    expect(section).toHaveTextContent('1 failed')
+    expect(section.querySelector('.agent-inline-activity-summary')).not.toHaveTextContent('1 failed')
+    expect(section.querySelector('.agent-inline-operation-count')).toHaveTextContent('1 failed')
     expect(screen.queryByRole('alert')).toBeNull()
 
     fireEvent.click(section.querySelector(':scope > summary')!)
     await waitFor(() => expect(section.open).toBe(true))
     expect(section.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(3)
-    const failedOperation = screen.getByLabelText('Edit: src/a.ts (error)')
+    const failedOperation = screen.getByLabelText('Updated: src/a.ts (error)')
     expect(failedOperation).toBeVisible()
+    expect(failedOperation).toHaveTextContent('Failed')
     expect(screen.queryByText('Write was rejected')).toBeNull()
     fireEvent.click(failedOperation)
     expect(screen.getByText('Write was rejected')).toBeVisible()
@@ -251,6 +352,7 @@ describe('inline live agent activity', () => {
     expect(section.open).toBe(true)
     expect(section).toHaveTextContent('4 operations')
     expect(section.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(4)
+    expect(screen.getByLabelText('Listed: project structure (complete)')).toBeVisible()
   })
 
   it('shows only successful file mutations in the inline change summary', async () => {
@@ -262,11 +364,12 @@ describe('inline live agent activity', () => {
     expect(screen.getByText(/Final combined changes · 1 file/)).toBeVisible()
     expect(screen.getByText(/Final combined changes · 1 file/).closest('details')?.open).toBe(false)
     const section = document.querySelector('.agent-inline-activity-group') as HTMLDetailsElement
-    expect(section).toHaveTextContent('Created 1 file')
-    expect(section.querySelector(':scope > summary')).toHaveTextContent('+1')
-    expect(section.querySelector(':scope > summary')).toHaveTextContent('−0')
+    expect(section).toHaveTextContent('Created file')
+    expect(section.querySelector(':scope > summary')).not.toHaveTextContent('+1')
+    expect(section.querySelector(':scope > summary')).not.toHaveTextContent('−0')
     fireEvent.click(section.querySelector(':scope > summary')!)
-    await waitFor(() => expect(section.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(1))
+    await waitFor(() => expect(section.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(2))
+    expect(screen.getByLabelText('Created: src/Other.tsx (proposed)')).toHaveTextContent('Proposed')
     const operationSummary = section.querySelector('.agent-timeline-operation > summary')!
     expect(operationSummary.closest('details')?.open).toBe(false)
     fireEvent.click(operationSummary)
@@ -299,7 +402,7 @@ describe('inline live agent activity', () => {
     expect(screen.getByText('+1', { selector: '.agent-timeline-change-summary > summary .agent-change-add' })).toBeVisible()
   })
 
-  it('matches the latest activity file total to the execution-wide combined changes card', () => {
+  it('keeps group file counts local and the combined changes execution-wide', () => {
     const files = ['.tmp/dump.py', '.tmp/define.md', '.tmp/detail.md', 'events.yaml']
     const activities: AgentExecution['activities'] = files.map((path, index) => ({
       id: `edit-${index}`, tool: 'edit_file', label: `Edit · /workspace/docs/tickets/${path}`, startedAt: index + 1, status: 'complete',
@@ -315,18 +418,27 @@ describe('inline live agent activity', () => {
     render(<AgentTimeline execution={execution} workspaceRoot="/workspace" />)
     const groups = [...document.querySelectorAll('.agent-inline-activity-group')]
     expect(groups).toHaveLength(2)
-    expect(groups[0].querySelector('.agent-inline-activity-summary')).toHaveTextContent('Created 1 file')
-    expect(groups[1].querySelector('.agent-inline-activity-summary')).toHaveTextContent('Edited 4 files')
+    expect(groups[0].querySelector('.agent-inline-activity-summary')).toHaveTextContent('Created file')
+    expect(groups[1].querySelector('.agent-inline-activity-summary')).toHaveTextContent('Updated files')
     expect(screen.getByText('Final combined changes · 4 files')).toBeVisible()
   })
 
-  it('keeps saved command logs supplementary and preserves the running timer lifecycle', () => {
-    render(<AgentActivity execution={{ startedAt: 1, updatedAt: 4, status: 'complete', activities: [
-      { id: 'status', tool: 'git_status', label: 'git --no-pager status --short', startedAt: 1, status: 'complete', fullOutput: 'clean' },
-      { id: 'tests', tool: 'run_tests', label: 'npm run test', startedAt: 2, status: 'complete', fullOutput: 'PASS' },
-    ] }} />)
-    expect(screen.getByText('Saved Command Log · 2 commands')).toBeVisible()
-    expect(screen.queryByText('git --no-pager status --short')).not.toBeInTheDocument()
+  it('groups Git and computer actions in receipt order and retains command output', () => {
+    const execution: AgentExecution = { startedAt: 1, updatedAt: 5, status: 'complete', activities: [
+      { id: 'status', tool: 'codex.commandExecution', label: 'git --no-pager status --short', startedAt: 1, status: 'complete', fullOutput: 'clean' },
+      { id: 'reasoning', tool: 'codex.reasoning', label: 'reasoning', startedAt: 2, status: 'complete' },
+      { id: 'computer-1', tool: 'codex.cua_repl.js', label: 'Inspecting the screen', startedAt: 3, status: 'complete' },
+      { id: 'computer-2', tool: 'codex.cua_repl.js', label: 'Reading window controls', startedAt: 4, status: 'error' },
+    ] }
+    render(<><AgentTimeline execution={execution} /><AgentActivity execution={execution} /></>)
+    fireEvent.click(screen.getByText('Checked Git status · Captured a screenshot · Used desktop automation'))
+    expect(document.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(3)
+    expect(screen.getByText('Captured a screenshot')).toBeVisible()
+    expect(screen.queryByText(/Saved Command Log/)).toBeNull()
+    expect(screen.getByLabelText('Used desktop automation: Reading window controls (error)')).toHaveTextContent('Failed')
+    fireEvent.click(screen.getByLabelText('Checked Git status (complete)'))
+    fireEvent.click(screen.getByText(/Output ·/))
+    expect(screen.getByText('clean')).toBeVisible()
   })
 
   it('omits the redundant execution phase label above the running duration', () => {

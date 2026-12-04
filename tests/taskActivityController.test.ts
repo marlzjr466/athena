@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AthenaController } from '../electron/main/athenaController'
 import { defaultSettings } from '../shared/settings'
 import type { SettingsRepository } from '../electron/main/settingsRepository'
+import type { VroidClipReport } from '../shared/vroidActions'
 import { emptyChatSnapshot } from '../shared/chat'
 
 const motionHooks = vi.hoisted(() => ({ current: null as null | { taskActive(): boolean; pauseForTask(): boolean } }))
@@ -40,18 +41,18 @@ it('synchronizes imported identity, independent action preferences and resets th
   const id = 'imported-00000000-0000-4000-8000-000000000001'
   imported.models = [{ id, name: 'Luna', importStatus: 'ready', enabledActions: ['bow'], animationSettings: { random: true, idleMs: 3000 }, compatibleAnimations: [{ id: 'idle', duration: 4 }, { id: 'bow', duration: 2 }] } as import('../shared/avatarModels').ImportedAvatar]
   const original = controller.settings.vroidEnabledActions
-  controller.updateSettings({ avatarVariant: id })
+  controller.updateSettings({ avatarVariant: id, vroidAvatarsEnabled: true })
   expect(controller.snapshot().settings.avatarVariant).toBe(id)
   expect(controller.snapshot().importedAvatars?.[0].name).toBe('Luna')
   expect(controller.snapshot().vroidActions?.session?.action).toBe('idle')
   vi.advanceTimersByTime(3220)
   expect(controller.snapshot().vroidActions?.session?.action).toBe('bow')
   expect(controller.settings.vroidEnabledActions).toEqual(original)
-  controller.updateSettings({ avatarVariant: 'classic' })
+  controller.updateSettings({ avatarVariant: 'enhanced' })
   expect(controller.snapshot().vroidActions?.session).toBeNull()
   imported.models[0].importStatus = 'processing'
   expect(() => controller.updateSettings({ avatarVariant: id })).toThrow(/not ready/)
-  expect(controller.settings.avatarVariant).toBe('classic')
+  expect(controller.settings.avatarVariant).toBe('enhanced')
 })
 afterEach(() => { controller.dispose(); vi.useRealTimers() })
 function startTask() {
@@ -59,9 +60,14 @@ function startTask() {
   vi.advanceTimersByTime(500)
 }
 
+function selectImported(clips: VroidClipReport[], enabledActions: import('../shared/vroidActions').VroidActionId[] = []) {
+  const id = 'imported-00000000-0000-4000-8000-000000000001'
+  imported.models = [{ id, name: 'Luna', importStatus: 'ready', enabledActions, animationSettings: { random: true, idleMs: 3000 }, compatibleAnimations: clips } as import('../shared/avatarModels').ImportedAvatar]
+  controller.updateSettings({ avatarVariant: id, vroidAvatarsEnabled: true })
+}
+
 it('publishes one VRoid session to both windows and isolates robot action preferences', () => {
-  controller.updateSettings({ avatarVariant: 'vroid-athena' })
-  controller.vroidActions.register([{ id: 'idle', duration: 5 }, { id: 'bow', duration: 2 }, { id: 'thinking', duration: 3 }, { id: 'clapping', duration: 2 }])
+  selectImported([{ id: 'idle', duration: 5 }, { id: 'bow', duration: 2 }, { id: 'thinking', duration: 3 }, { id: 'clapping', duration: 2 }], ['bow'])
   const previous = controller.settings.enabledActions
   controller.updateSettings({ vroidEnabledActions: ['bow'] })
   expect(controller.settings.enabledActions).toEqual(previous)
@@ -75,7 +81,7 @@ it('publishes one VRoid session to both windows and isolates robot action prefer
   expect(controller.snapshot().vroidActions?.session?.action).toBe('clapping')
   vi.advanceTimersByTime(2000)
   expect(controller.snapshot().vroidActions?.session?.action).toBe('idle')
-  controller.updateSettings({ avatarVariant: 'classic' })
+  controller.updateSettings({ avatarVariant: 'enhanced' })
   expect(controller.snapshot().vroidActions?.session).toBeNull()
 })
 
@@ -126,8 +132,7 @@ it('honors disabling visuals during work and reenabling them without restarting 
 })
 
 it('keeps direct floating voice errors out of the chat hologram task lane', () => {
-  controller.updateSettings({ avatarVariant: 'vroid-athena' })
-  controller.vroidActions.register([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
+  selectImported([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
   const ownership = { origin: 'athena-local' as const, sessionId: '00000000-0000-4000-8000-000000000001', correlationId: '00000000-0000-4000-8000-000000000002' }
   controller.setHandsFreeState({ state: 'processing', ownership })
   controller.setVoiceState('thinking')
@@ -142,8 +147,7 @@ it('keeps direct floating voice errors out of the chat hologram task lane', () =
 })
 
 it('lets an active floating voice lease override chat visuals and restores chat afterward', () => {
-  controller.updateSettings({ avatarVariant: 'vroid-athena' })
-  controller.vroidActions.register([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
+  selectImported([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
   const ownership = { origin: 'athena-local' as const, sessionId: '00000000-0000-4000-8000-000000000003', correlationId: '00000000-0000-4000-8000-000000000004' }
   controller.setConversationState('thinking')
   controller.setHandsFreeState({ state: 'processing', ownership })
@@ -165,8 +169,7 @@ it('lets an active floating voice lease override chat visuals and restores chat 
 })
 
 it('does not infer floating voice mode from ordinary local chat speech playback', () => {
-  controller.updateSettings({ avatarVariant: 'vroid-athena' })
-  controller.vroidActions.register([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
+  selectImported([{ id: 'idle', duration: 5 }, { id: 'thinking', duration: 3 }])
   controller.setSpeechState('playing')
   vi.advanceTimersByTime(500)
   expect(controller.snapshot().vroidActions?.voiceSession).toBeNull()

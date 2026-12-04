@@ -47,8 +47,30 @@ describe('conversation message presentation', () => {
   })
   it('shows an early streaming indicator and no premature copy or retry', () => {
     render(<ChatMessage message={{ ...message, role: 'assistant', content: '', status: 'streaming' }} canRetry retryDisabled onRetry={() => {}} />)
-    expect(screen.getByLabelText('Preparing response')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Thinking')
+    expect(screen.getByText('Thinking')).toHaveClass('agent-status-shimmer')
     expect(screen.queryByRole('button')).toBeNull()
+  })
+  it('moves the shimmer to the latest activity after commentary and clears it on completion', () => {
+    const reply: Message = { ...message, role: 'assistant', content: 'Checking the result.', status: 'streaming' }
+    const execution: NonNullable<Message['execution']> = { startedAt: 1, updatedAt: 5, status: 'working', streamPhase: 'waiting-model', activities: [
+      { id: 'terminal', tool: 'codex.commandExecution', label: 'npm test', startedAt: 2, status: 'complete' },
+      { id: 'read', tool: 'codex.commandExecution', label: "sed -n '1,30p' src/app.ts && rg TODO src", commandParts: [{ kind: 'read', path: 'src/app.ts' }, { kind: 'search', query: 'TODO', path: 'src' }], startedAt: 4, status: 'complete' },
+    ], timeline: [
+      { id: 'first', kind: 'activity', activityId: 'terminal', createdAt: 2 },
+      { id: 'progress', kind: 'text', text: reply.content, createdAt: 3 },
+      { id: 'latest', kind: 'activity', activityId: 'read', createdAt: 4 },
+    ] }
+    const view = render(<ChatMessage message={{ ...reply, execution }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.queryByText('Thinking')).toBeNull()
+    expect(screen.getByText('Ran tests')).not.toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('Read file · Searched code')).toHaveClass('agent-status-shimmer')
+    view.rerender(<ChatMessage message={{ ...reply, execution: { ...execution, streamPhase: 'waiting-approval' } }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.queryByText('Waiting for approval')).toBeNull()
+    expect(screen.getByText('Read file · Searched code')).not.toHaveClass('agent-status-shimmer')
+    view.rerender(<ChatMessage message={{ ...reply, status: 'complete', execution: { ...execution, status: 'complete' } }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(view.container.querySelector('.agent-live-status')).toBeNull()
+    expect(view.container.querySelector('.agent-status-shimmer')).toBeNull()
   })
   it('places duration before the footer, omits source evidence and usage panels, and puts time beside AI actions', () => {
     const execution: NonNullable<Message['execution']> = {

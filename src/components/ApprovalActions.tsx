@@ -16,7 +16,7 @@ export function ApprovalActions({ approval, pending = false, decide, includeScop
     <div className="agent-actions">
       <button disabled={pending} onClick={() => decide(false)}>Deny</button>
       <button disabled={pending} onClick={() => decide(true)}>Allow once</button>
-      {approval.rememberScope && <button disabled={pending} onClick={() => decide(true, true)}>Always allow</button>}
+      {(approval.rememberScope || approval.nativeRememberLabel) && <button disabled={pending} onClick={() => decide(true, true)}>{approval.nativeRememberLabel ?? 'Always allow'}</button>}
     </div>
   </>
 }

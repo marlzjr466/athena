@@ -87,6 +87,9 @@ export function parseChoiceInteraction(
   const yesNoOptions = options.length === 2 && /^(?:yes|yeah|yep)\b/i.test(options[0]) && /^(?:no|nope)\b/i.test(options[1])
   const hasClearQuestion = questionLineIndex >= 0 && (choiceQuestionLine.test(lines[questionLineIndex].trim()) || yesNoOptions)
   if (!explicitlyDirected && !hasClearQuestion) return null
+  // A later explanatory paragraph introduces its own list.
+  const lastPromptLine = Math.max(instructionIndex, questionLineIndex)
+  if (lines.slice(lastPromptLine + 1, firstOptionIndex).some(line => line.trim())) return null
 
   const question = questionLineIndex >= 0
     ? (lines[questionLineIndex].trim().replace(/^[-*+]\s+/, '').match(/^.*?\?/)?.[0] ?? lines[questionLineIndex].trim().replace(/^[-*+]\s+/, ''))
@@ -96,7 +99,7 @@ export function parseChoiceInteraction(
   const directive = prefix.slice(Math.max(0, instructionOffset)).join(' ')
   const mode = /\b(?:choose|select|pick|check)\s+(?:all|multiple|any|more than one)\b|\bmultiple (?:choices|options|answers)\b/i.test(directive)
     ? 'multiple' : 'single'
-  const freeTextOptions = options.filter((option) => /^(?:other|something else)\b/i.test(option) && /\b(?:say what|specify|explain|describe|tell me|point to|provide|type|write)\b/i.test(option))
+  const freeTextOptions = options.filter((option) => /^(?:other|something else)\b/i.test(option) && (/^(?:other|something else)\s*$/i.test(option) || /\b(?:say what|specify|explain|describe|tell me|point to|provide|type|write)\b/i.test(option)))
   const allowOther = !options.some((option) => /^(?:other|something else)\b/i.test(option)) && /\bother\s*\(?\s*(?:say what|specify|explain|describe|tell me)\b/i.test(directive)
   const removeFrom = questionLineIndex >= 0 ? questionLineIndex : instructionIndex >= 0 ? instructionIndex : firstOptionIndex
   const bodyContent = lines.slice(0, removeFrom).join('\n').trimEnd()
