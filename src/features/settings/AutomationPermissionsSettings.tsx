@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ApplicationAutomationSettings } from './ApplicationAutomationSettings'
 import { desktop } from '../../services/desktop'
-import { APPLICATIONS } from '../../../shared/desktopActions'
+import { AuthorizedApplicationsSettings } from './AuthorizedApplicationsSettings'
 import type { ComputerUseStatus } from '../../../shared/automation'
 import { CustomSelect } from '../../components/ui/CustomSelect'
 import { Section, SettingRow, SettingsDisclosure, Slider, Toggle } from '../../components/ui/Controls'
@@ -32,7 +32,6 @@ export function AutomationPermissionsSettings() {
   const [privacy,setPrivacy]=useState('')
   const [error,setError]=useState('')
   const [busy,setBusy]=useState(false)
-  const [application,setApplication]=useState('')
   const settings=snapshot?.settings, computer=settings?.computerUse
   if (!permissions || !settings || !computer) return null
   const change=(patch:Partial<typeof computer>)=>void update({computerUse:{...computer,...patch}})
@@ -55,7 +54,7 @@ export function AutomationPermissionsSettings() {
     <SettingRow title="Enable computer use"><Toggle label="Enable computer use" checked={computer.enabled} onChange={enabled=>change({enabled})}/></SettingRow>
     <ApplicationAutomationSettings/>
     <SettingRow title="Voice-controlled automation"><Toggle label="Voice-controlled automation" checked={computer.voice} onChange={voice=>change({voice})}/></SettingRow>
-    <SettingRow title="Allow routine browser searches" description="When you ask in Codex chat or by voice, Athena can open the site or tab you name, share its controls with Codex, and submit your search words without a popup. Screenshots and sensitive actions require separate approval.">
+    <SettingRow title="Allow routine browser searches" description="Allow routine searches without a popup. With Hands-free desktop control, Realtime can also search one visible Chrome or Edge window in the background when you name the site and browser. Screenshots and sensitive actions keep separate permissions.">
       <Toggle label="Allow routine browser searches" checked={computer.handsFreeBrowserSearches} onChange={handsFreeBrowserSearches=>change({handsFreeBrowserSearches})}/>
     </SettingRow>
     {settings.applicationAutomation.engine!=='codex' && <SettingRow title="Native planning model" description="Athena Native uses this model for complex tasks. Sending voice instructions to an online planner requires External message submission.">
@@ -82,13 +81,7 @@ export function AutomationPermissionsSettings() {
     <SettingRow title="Vision-based automation" description="Allow a compatible model to inspect a window after you approve sharing its contents. Visual input requires a separate approval."><Toggle label="Vision-based automation" checked={computer.vision} onChange={vision=>change({vision})}/></SettingRow>
     <SettingRow title="Keyboard and mouse control"><Toggle label="Keyboard and mouse control" checked={computer.input} onChange={input=>change({input})}/></SettingRow>
     <SettingRow title="Clipboard shortcuts" description="Allow Copy and Paste in an authorized application after review."><Toggle label="Clipboard shortcuts" checked={computer.clipboard} onChange={clipboard=>change({clipboard})}/></SettingRow>
-    <SettingsDisclosure title="Authorized applications">{Object.entries(APPLICATIONS).map(([id,app])=><SettingRow key={id} title={app.name}><Toggle label={'Allow '+app.name} checked={!computer.blockedApps.includes(id)} onChange={on=>change({blockedApps:on?computer.blockedApps.filter(k=>k!==id):[...computer.blockedApps,id]})}/></SettingRow>)}
-      <button className="button secondary compact" disabled={busy} onClick={()=>void check('status')}>Find installed applications</button>
-      {!!status?.installed?.length && <SettingRow title="Additional application">
-        <CustomSelect ariaLabel="Additional application" value={application} options={[{label:'Choose application',value:''},...status.installed.map(app=>({label:app.name,value:app.key}))]} onChange={setApplication}/>
-        {application && <Toggle label="Authorize selected application" checked={computer.trustedInstalled.includes(application)} onChange={enabled=>change({trustedInstalled:enabled?[...computer.trustedInstalled,application]:computer.trustedInstalled.filter(key=>key!==application)})}/>}
-      </SettingRow>}
-    </SettingsDisclosure>
+    <AuthorizedApplicationsSettings computer={computer} change={change}/>
     <div className="slider-row"><Slider label="Automation timeout" value={settings.voiceInteraction.aiResponseTimeoutSeconds} min={30} max={600} step={15} unit=" sec" onChange={aiResponseTimeoutSeconds=>void update({voiceInteraction:{...settings.voiceInteraction,aiResponseTimeoutSeconds}})}/></div>
     <SettingRow title="Floating activity indicator"><Toggle label="Floating activity indicator" checked={settings.taskActivityEnabled} onChange={taskActivityEnabled=>void update({taskActivityEnabled})}/></SettingRow>
     <SettingRow title="Automation status" description={status?[status.browser,status.locked?'Desktop locked':'',privacy].filter(Boolean).join(' · '):'Check browser and operating-system permissions on this computer.'}>

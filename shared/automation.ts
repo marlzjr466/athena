@@ -21,6 +21,26 @@ export type AutomationPermissions = z.infer<typeof automationPermissionsSchema>
 export const automationPermissionDefaults = automationPermissionsSchema.parse({})
 export type AutomationPermission = keyof AutomationPermissions
 
+export const installedApplicationKey = z.string().regex(/^[a-f0-9]{64}$/)
+export const authorizedApplicationSchema = z.object({
+  key: installedApplicationKey,
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean(),
+}).strict()
+export type AuthorizedApplication = z.infer<typeof authorizedApplicationSchema>
+export const authorizedApplicationsCommand = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('list') }).strict(),
+  z.object({ action: z.literal('add'), key: installedApplicationKey }).strict(),
+  z.object({ action: z.literal('enable'), key: installedApplicationKey, enabled: z.boolean() }).strict(),
+  z.object({ action: z.literal('remove'), key: installedApplicationKey }).strict(),
+])
+export type AuthorizedApplicationsCommand = z.infer<typeof authorizedApplicationsCommand>
+export interface AuthorizedApplicationsView {
+  saved: Array<AuthorizedApplication & { available: boolean | null; icon?: string }>
+  installed: Array<{key: string; name: string}>
+  discoveryIssue?: string
+}
+
 export interface ComputerUseStatus {
   automation?: import('./applicationAutomation').AutomationEngineStatus
   installed?: Array<{key:string;name:string}>
