@@ -1,21 +1,36 @@
+import { sensitiveComputerControl } from '../../shared/desktopIntent'
+import { calculatorRequest } from '../../shared/calculatorRequest'
+import { hostname } from 'node:os'
+import { ChatAutomationPreviews } from './ai/chatAutomationPreview'
+import { isProjectPreviewAddress, requestsChatComputer, type ChatPreviewCommand } from '../../shared/chatAutomation'
+import type { Conversation } from './ai/conversationRepository'
+import type { VoiceComputerBinding, VoiceComputerTarget } from './desktop/voiceComputerAuthorization'
+import { AutomationPreview } from './desktop/automationPreview'
+import { CoveredWindowActions } from './desktop/coveredWindow'
+import { realtimeTools, functionParameters } from '../../shared/realtimeVoice'
+import { deferredSecureStorage } from './permissions/deferredSecureStorage'
+import { createRealtimeDesktop } from './voice/realtimeDesktop'
+import { realtimeCost } from '../../shared/realtimeVoice'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { authorizeCua, CodexCua, CuaUnavailable, type CuaBinding } from './ai/codexCua'
-import { CodexCuaControls, cuaOperation, UnsupportedCuaControl } from './desktop/codexCuaControls'
+import { authorizeCua, CodexCua, CuaPolicyDenied, CuaSessionStopped, CuaUnavailable, type CuaBinding } from './ai/codexCua'
+import { CodexCuaControls, cuaOperation, StaleCuaTarget, UnsupportedCuaControl, type CuaControlContext } from './desktop/codexCuaControls'
 import { CodexVoiceAutomation } from './ai/codexVoiceAutomation'
-import type { AutomationEngineStatus } from '../../shared/applicationAutomation'
-import { CodexComputerTools } from './desktop/codexComputerTools'
+import type { AutomationEngineStatus, BrowserSearchRequest } from '../../shared/applicationAutomation'
+import { CodexComputerTools, containsSpokenSearchText } from './desktop/codexComputerTools'
 import type { AppIdentifier } from '../../shared/desktopActions'
 import { AudioDeviceService } from './voice/audioDeviceService'
 import { NativeAudioEndpoints, enrichAudioEndpoints } from './voice/nativeAudioEndpoints'
 import { CopilotService } from './ai/copilotService'
 import { CopilotProvider } from './ai/CopilotProvider'
 import { AntigravityProvider } from './ai/AntigravityProvider'
-import { AntigravityACPService, AntigravityGeneralWorkspace } from './ai/antigravityACP'
+import { ACP_FRAME_BYTES, AntigravityACPService, AntigravityGeneralWorkspace } from './ai/antigravityACP'
+import { credentialEntry } from './ai/secureCredentialEntry'
+import { voiceHistoryCipher } from './voice/voiceHistoryCipher'
 import { MeetingService } from './meetings/meetingService'
 import { OllamaProvider as MeetingOllamaProvider } from './ai/OllamaProvider'
 import { knownReasoningEfforts, supportsImageInput } from '../../shared/modelCapabilities'
-import { app, dialog, Menu, nativeTheme, powerMonitor, safeStorage, screen, session, shell, type Tray } from 'electron'
+import { app, dialog, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, session, shell, type Tray } from 'electron'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { mkdir, realpath } from 'node:fs/promises'
@@ -52,6 +67,8 @@ import { VoiceController } from './voice/voiceController'
 import { OpenAITranscriptionService } from './voice/transcriptionService'
 import { allowsVoiceMedia, mainFrameMediaRequestContext } from './voice/mediaPolicy'
 import { ChatError } from './ai/AIProvider'
+import { VoiceComputerAuthorization, voiceComputerTargetKey, type VoiceComputerScope, type VoiceComputerConsent } from './desktop/voiceComputerAuthorization'
+import { showVoiceComputerConsent, showWindowConsent } from './desktop/voiceComputerConsentWindow'
 import { SpeechController } from './voice/speechController'
 import { ActionNarrator } from './voice/actionNarrator'
 import { ApplicationDetectionController } from './applicationDetection/applicationDetectionController'
@@ -60,7 +77,7 @@ import { MacOSDesktopPlatform } from './desktop/macOSDesktopPlatform'
 import { WindowsDesktopPlatform } from './desktop/windowsDesktopPlatform'
 import { ExistingBrowser } from './desktop/existingBrowser'
 import { contextualControl } from './ai/voiceActionPlan'
-import { APPLICATIONS, appIdentifierSchema } from '../../shared/desktopActions'
+import { APPLICATIONS, appIdentifierSchema, routineCalculatorKey } from '../../shared/desktopActions'
 import { DesktopContext, browserApps, knownApplication, chooseWindow, otherWindow, windowRequest, workspaceStateSchema, workspaceResultSchema, type BrowserApp } from './desktop/desktopContext'
 import { ForegroundWatch, type FocusStamp } from './desktop/foregroundWatch'
 import { internalBounds, internalTarget } from './desktop/internalInteraction'
@@ -75,7 +92,8 @@ import { ScreenCaptureTools } from './screenCapture/screenCaptureTools'
 import { LocalWhisperTranscription, RoutedTranscription } from './voice/localVoiceServices'
 import { ChatterboxSpeech } from './voice/chatterboxSpeech'
 import { SelectedLocalSpeech } from './voice/selectedLocalSpeech'
-import { InstalledApplications } from './desktop/installedApplications'
+import { InstalledApplications, type InstalledApplication } from './desktop/installedApplications'
+import { AuthorizedApplications, isInstalledAuthorized } from './desktop/authorizedApplications'
 import { HandsFreeController } from './voice/handsFreeController'
 import { OllamaService } from './ai/ollamaService'
 import { AcademyService } from './ai/academyService'
@@ -83,13 +101,15 @@ import { AcademyIntegrations } from './ai/academyIntegrations'
 import { AcademyStudio } from './ai/academyStudio'
 import { MLXInference } from './ai/mlxInference'
 import { AcademyTraining } from './ai/academyTraining'
+import { chatExecutionProvider } from '../../shared/unifiedAccounts'
 import { requireOnlineProvider, requireOnlineHistory, onlineContextSettings } from './ai/onlineIsolation'
 import { ChatGPTAuth } from './ai/chatGPTAuth'
 import { AutomationAuditLog, safeAutomationDiagnostic } from './ai/automationAudit'
 import { ApplicationAutomation } from './ai/applicationAutomation'
 import { AutomationJournal } from './ai/automationJournal'
 import { approvedWindowDriver } from './desktop/approvedWindowDriver'
-import { computerInstruction, isPageSearchRequest } from '../../shared/applicationAutomation'
+import { chatComputerInstruction, isPageSearchRequest, matchesSearchTopic } from '../../shared/applicationAutomation'
+import { realtimeBrowserIntent, requestsBackgroundOnly, submitRealtimeSearch, youtubeBrowserStep, youtubeVoiceCommand } from '../../shared/realtimeBrowserIntent'
 import { NativeActionRegistry } from './ai/nativeActionRegistry'
 import { voiceProjectActions } from './ai/voiceProjectActions'
 import { ClaudeAPIConfiguration, ClaudeAPIProvider, ClaudeCredentialStore } from './ai/claudeAPI'
@@ -112,6 +132,7 @@ import { MediaRegistry } from './media/registry'
 import { MediaService } from './media/mediaService'
 import { GeneratedArtifactManager } from './ai/artifactService'
 import { StartupSplash } from './startupSplash'
+import { startupIntro, startupIntroIdentity } from './startupIntro'
 
 if (process.argv.includes('--athena-browser-worker')) {
   void import('./ai/browserWorker').then(({ runBrowserWorker }) => runBrowserWorker())
@@ -145,6 +166,8 @@ let agentTools: AgentTools | undefined
 let tray: Tray | undefined
 let voice: VoiceController | undefined
 let handsFree: HandsFreeController | undefined
+let closeCursor: (() => Promise<void>) | undefined
+let closeAntigravity: (() => Promise<void>) | undefined
 let closeCodex: (()=>Promise<void>) | undefined
 let closeLiveVoice: (()=>Promise<void>) | undefined
 let audioDevices: AudioDeviceService | undefined
@@ -158,8 +181,11 @@ let startup: StartupSplash | undefined
 let localSearch: SearxngRuntime | undefined
 if (!lock) app.quit()
 else {
+  let quitting = false
+  let cleanupFinished = false
   app.on('second-instance', () => controller?.windows.showControl())
   void app.whenReady().then(async () => {
+    if (quitting) return
     installAthenaRendererHandler()
     session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     session.defaultSession.setPermissionCheckHandler(() => false)
@@ -168,7 +194,8 @@ else {
       dialog.showErrorBox('Athena could not start', message)
       app.quit()
     })
-    startup.create()
+    const intro = startupIntro(app.getPath('userData'), startupIntroIdentity(app.getVersion(), app.getAppPath(), app.isPackaged))
+    startup.create(intro.show, intro.markPresented)
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       { label: 'Athena', submenu: [{ role: 'about' }, { type: 'separator' }, { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => controller?.command('open-settings') }, { role: 'hide' }, { role: 'quit' }] },
       { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
@@ -207,6 +234,7 @@ else {
     closeCodex = () => codexCLI.shutdown()
     const claudeAPI = new ClaudeAPIConfiguration(new ClaudeCredentialStore(), undefined, () => { voice?.cancel('AI configuration changed. Please record again.'); chat?.stopAll('AI configuration changed. Send a new message or retry.') })
     const cursorACP = new CursorACPService(undefined, undefined, undefined, join(app.getPath('userData'), 'cursor-cli-status.json'))
+    closeCursor = () => cursorACP.shutdown()
     const cursorGeneralWorkspace = new CursorGeneralWorkspace(app.getPath('userData'), new WorkspaceGrants(join(app.getPath('userData'), 'cursor-general-workspace-grants')))
     const permissions = new PermissionService(new PermissionRepository(app.getPath('userData')), new MacOSPermissionAdapter(), () => {
       const mode = controller?.settings.aiMode
@@ -215,8 +243,9 @@ else {
     })
     const applications = new ApplicationDetectionController(new MacOSApplicationDetectionService(), () => permissions.isCapabilityAllowed('applicationDetection'))
     const copilot = new CopilotService(join(app.getPath('userData'), 'copilot'))
-    app.on('before-quit', () => { void copilot.shutdown() })
+    app.once('before-quit', () => { void copilot.shutdown() })
     const antigravityACP = new AntigravityACPService(app.getPath('userData'))
+    closeAntigravity = () => antigravityACP.shutdown()
     const antigravityGeneralWorkspace = new AntigravityGeneralWorkspace(app.getPath('userData'))
     const unifiedAccounts = new UnifiedAccounts({ ai, codex: codexCLI, chatGPT, cursor: cursorACP, copilot, claude: claudeAPI, antigravity: antigravityACP, thirdParty: thirdPartyInference }, () => controller?.settings.unifiedAccountEnabled ?? {})
     const filesAllowed = () => permissions.isCapabilityAllowed('personalFiles')
@@ -232,7 +261,7 @@ else {
     const academyTraining = new AcademyTraining(join(app.getPath('userData'), 'athena-local', 'academy', 'training'))
     const mlx = new MLXInference(join(app.getPath('userData'), 'athena-local', 'mlx-inference'))
     academyTraining.mlx = mlx; ollama.mlx = mlx
-    app.on('before-quit', () => mlx.cancel())
+    app.once('before-quit', () => mlx.cancel())
     let context: ChatContextService
     let companionContext: ChatContextService
     let athenaChatContext: ChatContextService
@@ -242,8 +271,18 @@ else {
     let narrator: ActionNarrator | undefined
     const voiceSubmissions = new Map<string,string>()
     let floatingMediaRequest: string | undefined
+    const chatProvider = (conversation: import('./ai/conversationRepository').Conversation) =>
+      chatExecutionProvider(conversation.config.accountRoute, conversation.nativeCodex ? 'subscription' : controller!.settings.aiMode)
+    const currentChatProvider = () => chat?.activeExecution()?.execution?.routing?.provider ?? chatProvider(chat!.current())
     chat = new ChatController({
-      resolveComputerCommand:(session,text,id,signal)=>computerInstruction(text)?context.resolveNativeVoiceCommand(session,text,id,signal,false):Promise.resolve({handled:false}),
+      executionProvider: chatProvider,
+      requiresChatComputer: (session, text) => wantsChatTools(session, text),
+      defaultAccountRoute: provider => provider === 'third-party' && controller!.settings.thirdPartyConnectionId
+        ? { provider, accountId: controller!.settings.thirdPartyConnectionId } : undefined,
+      prepareACPComputer: (session, user, signal) => wantsChatTools(session, user.content)
+        ? makeChatComputerTurn(session, user.content, user.id, signal) : undefined,
+      resolveComputerCommand:(session,text,id,signal)=>chatComputerInstruction(text) && /\b(?:Athena|conversation|chat)\b/i.test(text) && !/\b(?:browser|Chrome|screen|window|desktop|YouTube)\b/i.test(text)
+        ? context.resolveNativeVoiceCommand(session,text,id,signal,false) : Promise.resolve({handled:false}),
       mediaChanged: job => {
         if(job.requestId!==floatingMediaRequest) return
         controller?.setVoiceMedia(job)
@@ -256,7 +295,9 @@ else {
       isViewed: sessionId => chat?.snapshot().sessionId === sessionId && Boolean(controller?.windows.control.isVisible() && controller.windows.control.isFocused()),
       unreadChanged: count => taskNotifications?.badge(count),
       executionEnded: event => taskNotifications?.completed(event),
+      visualTurn: reply => controller?.coreActivity.chat(reply),
       taskEnded: (sessionId,reply) => {
+        controller?.coreActivity.chat(reply)
         const messages = chat?.getSession(sessionId)?.messages
         const index = messages?.findIndex(m=>m.id===reply.id) ?? -1
         const parent = index>0 ? messages?.[index-1] : undefined
@@ -271,37 +312,41 @@ else {
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       childModel: config => config.accountRoute && config.model ? unifiedAccounts.model(config.accountRoute, config.model) : undefined,
       accountIdentity: async () => {
+        const bound = chat?.activeExecution()?.execution?.routing
         const route = chat?.current().config.accountRoute
+        if (bound?.accountId) return `${bound.provider}:${bound.accountId}`
         if (route) return `${route.provider}:${route.accountId}`
-        if (controller?.settings.aiMode === 'copilot') return copilot.identity()
-        if (controller?.settings.aiMode !== 'subscription') return null
-        if (controller.settings.aiMode === 'subscription') {
+        const mode = currentChatProvider()
+        if (mode === 'copilot') return copilot.identity()
+        if (mode === 'subscription') {
           const identity = (await codexCLI.status()).identity
           return identity ? `codex:${createHash('sha256').update(identity.trim().toLowerCase()).digest('hex')}` : null
         }
-        return (await chatGPT.status()).activeAccountId
+        return null
       },
       usageProviderId: () => {
-        const mode = chat?.current().config.accountRoute?.provider ?? controller!.settings.aiMode
+        const mode = currentChatProvider()
         if (mode === 'cloud') return 'openai-api'
         if (mode === 'subscription') return 'codex-subscription'
         if (mode === 'claude-api') return 'claude-api'
         if (mode === 'cursor') return 'cursor-subscription'
         if (mode === 'copilot') return 'github-copilot-subscription'
         if (mode === 'antigravity') return 'google-antigravity-subscription'
-        if (mode === 'third-party') return `third-party:${chat?.current().config.accountRoute?.accountId ?? controller!.settings.thirdPartyConnectionId ?? 'unselected'}`
+        if (mode === 'third-party') return `third-party:${chat?.activeExecution()?.execution?.routing?.accountId ?? chat?.current().config.accountRoute?.accountId ?? controller!.settings.thirdPartyConnectionId ?? 'unselected'}`
         return 'unknown'
       },
       provider: async (config, child) => {
         const settings = controller!.settings
         const route = config.accountRoute
-        const mode = route?.provider ?? settings.aiMode
-        if (route && !unifiedAccounts.isEnabled(route)) throw new ChatError('This account is disabled. Re-enable it in Settings → AI or choose another enabled model. The conversation history is preserved.')
+        const mode = chatExecutionProvider(route, child?.executionProvider ?? settings.aiMode)
+        const singleton = { cursor: 'cursor', antigravity: 'antigravity', cloud: 'openai-api', 'claude-api': 'claude-api' } as const
+        const configuredAccount = mode in singleton ? singleton[mode as keyof typeof singleton] :
+          mode === 'subscription' ? 'codex-local' : mode === 'third-party' ? settings.thirdPartyConnectionId : undefined
+        if (mode === 'local' || mode === 'unconfigured') requireOnlineProvider({...settings, aiMode: mode})
+        if (route && !unifiedAccounts.isEnabled(route) || !route && configuredAccount && mode !== 'local' && mode !== 'unconfigured' && !unifiedAccounts.isEnabled({provider:mode,accountId:configuredAccount})) throw new ChatError('This account is disabled. Re-enable it in Settings → AI or choose another enabled model. The conversation history is preserved.')
         if (route) {
-          const singleton: Partial<Record<typeof route.provider, string>> = { cursor: 'cursor', antigravity: 'antigravity', cloud: 'openai-api', 'claude-api': 'claude-api' }
-          if (singleton[route.provider] && singleton[route.provider] !== route.accountId) throw new ChatError('The selected account reference is invalid. Choose its model again from the connected account catalog.')
+          if (route.provider in singleton && configuredAccount !== route.accountId) throw new ChatError('The selected account reference is invalid. Choose its model again from the connected account catalog.')
         }
-        if (!route) requireOnlineProvider(settings)
         requireOnlineHistory(settings, chat!.current().messages)
         if (child?.isolated && mode === 'cursor') throw new ChatError('Cursor’s native agent does not expose Athena’s scoped child-tool interface. Independent sub-agents are unavailable with this provider.')
         if (child?.isolated && mode === 'subscription' && child.purpose !== 'voice-planning') throw new ChatError('Codex owns native sub-agent execution. Athena cannot wrap it in a second agent loop.')
@@ -309,6 +354,7 @@ else {
         if (mode === 'copilot') {
           if (child?.isolated) throw new ChatError('Copilot sub-agent budget enforcement is not yet supported. No child was launched.')
           const { account, models } = await copilot.active()
+          if (!unifiedAccounts.isEnabled({provider:'copilot',accountId:account.id})) throw new ChatError('This GitHub Copilot account is disabled in Athena.')
           if (route && route.accountId !== account.id) throw new ChatError('The selected GitHub Copilot account changed. Reconnect it in Settings → AI.')
           if (route && !models.some(item => item.id === config.model)) throw new ChatError('This model is no longer available in the selected GitHub Copilot account. Refresh its model catalog.')
           const model = config.model ?? models[0]?.id
@@ -323,10 +369,11 @@ else {
           }
           const status = await codexCLI.status()
           if (!status.authenticated || !status.identity) throw new ChatError(`${status.message} No alternate execution path or API billing was used.`)
-          if (route && route.accountId !== 'codex-local') {
-            const account = (await chatGPT.status()).accounts.find(a => a.id === route.accountId)
-            if (!account?.email || account.email.toLowerCase() !== status.identity.toLowerCase()) throw new ChatError('Sign in to Codex with the selected ChatGPT account, or explicitly select the Codex account in the model menu. No account was substituted.')
+          if (route?.accountId !== 'codex-local') {
+            const account = (await chatGPT.status()).accounts.find(a => route ? a.id === route.accountId : a.active)
+            if ((route || account) && account?.email?.toLowerCase() !== status.identity.toLowerCase()) throw new ChatError('Sign in to Codex with the selected ChatGPT account, or explicitly select the Codex account in the model menu. No account was substituted.')
           }
+          if (status.modelCatalog !== 'verified') throw new ChatError(status.message)
           const model = config.model ?? status.defaultModel
           if (!model || !status.models.some(entry => entry.id === model)) throw new ChatError('Select a model from the Codex catalog. The previous model was not silently replaced.')
           return new CodexAppServerProvider(codexCLI, model, status.identity)
@@ -354,28 +401,27 @@ else {
           if (workspace) {
             root = await workspaces.authorizedRoot(workspace.id)
             assertWorkspace = async () => {
-              const current = chat!.current()
-              if (current.id !== sessionId || current.workspaces[0]?.id !== workspace.id || !workspaces.authorized(workspace.id) || await workspaces.authorizedRoot(workspace.id) !== root) throw new ChatError('The active project authorization changed. Cursor stopped before accessing another folder.')
+              const current = chat!.getSession(sessionId)
+              if (!current || current.workspaces[0]?.id !== workspace.id || !workspaces.authorized(workspace.id) || await workspaces.authorizedRoot(workspace.id) !== root) throw new ChatError('The active project authorization changed. Cursor stopped before accessing another folder.')
             }
           } else {
-            const managed = await cursorGeneralWorkspace.authorize()
+            const managed = await cursorGeneralWorkspace.authorize(sessionId)
             root = managed.root
             assertWorkspace = async () => {
-              const current = chat!.current()
-              if (current.id !== sessionId || current.workspaces.length) throw new ChatError('The active conversation workspace changed. Cursor stopped this request before entering another folder.')
+              const current = chat!.getSession(sessionId)
+              if (!current || current.workspaces.length) throw new ChatError('The active conversation workspace changed. Cursor stopped this request before entering another folder.')
               await managed.assertAccess()
             }
           }
-          const model = resolveCursorModel(cursorStatus, cursorStatus.modelCatalogAvailable ? config.model : config.cursorModel)
+          const requested = config.model ?? config.cursorModel
+          if (requested && !cursorModelAvailable(cursorStatus, requested)) throw new ChatError('The selected model is unavailable from the active Cursor account. Refresh the catalog and choose an available model.')
+          const model = requested ?? resolveCursorModel(cursorStatus, null)
           if (cursorStatus.modelCatalogAvailable && !model) throw new ChatError('Select an available Cursor model in this conversation before sending a request. Cursor did not provide a reliable default.')
-          // Cursor's generate_image extension treats filePath as a suggestion.
-          // Prepare one project-scoped handoff directory up front so the
-          // provider can write there without ever targeting Athena's private
-          // artifact store or an arbitrary user path.
-          const generatedOutputDir = await artifacts.prepareProviderOutput(root, 'images')
-          return new CursorACPProvider(cursorACP, root, config.agentMode === 'read-only', cursorStatus.identity, model, assertWorkspace, undefined, generatedOutputDir)
+          return new CursorACPProvider(cursorACP, root, config.agentMode === 'read-only', cursorStatus.identity, model,
+            assertWorkspace, undefined, undefined, () => artifacts.prepareProviderOutput(root, 'images'))
         }
         if (mode === 'antigravity') {
+          if (child?.purpose === 'voice-planning') throw new ChatError('Antigravity personal sign-in is available in interactive chat. Choose a supported voice planner in Settings.')
           if (child?.isolated) throw new ChatError('Antigravity ACP does not expose Athena’s bounded sub-agent interface. No child task was started.')
           if (route) {
             const status = await antigravityACP.status()
@@ -393,14 +439,14 @@ else {
               if (current?.workspaces[0]?.id !== workspace.id || !workspaces.authorized(workspace.id) || await workspaces.authorizedRoot(workspace.id) !== root) throw new ChatError('The project authorization changed. Antigravity stopped before accessing another folder.')
             }
           } else {
-            const managed = await antigravityGeneralWorkspace.authorize()
+            const managed = await antigravityGeneralWorkspace.authorize(sessionId)
             root = managed.root
             assertWorkspace = async () => {
               if (chat!.getSession(sessionId)?.workspaces.length !== 0) throw new ChatError('The conversation workspace changed. Antigravity stopped before accessing another folder.')
               await managed.assertAccess()
             }
           }
-          return new AntigravityProvider(antigravityACP, root, config.model, assertWorkspace, Boolean(workspace), config.effort)
+          return new AntigravityProvider(antigravityACP, root, config.model, assertWorkspace, config.effort)
         }
         if(mode==='third-party') {
           const disabledProfile = route ? (await thirdPartyInference.list()).find(profile => profile.id === route.accountId && !profile.enabled) : undefined
@@ -410,12 +456,12 @@ else {
           const model=config.model??profile.defaultModel
           if(!model||!profile.models.some(item=>item.id===model&&item.enabled)) throw new ChatError('Select an enabled model for this third-party inference profile in Settings → AI, then choose it in the conversation.')
           if(!inferenceCatalogSelectable(profile)) throw new ChatError('Test the selected third-party connection before sending a request.')
-          const modelCapabilities=thirdPartyInference.runtimeCapabilities(profile,model)
-          if(child?.isolated&&modelCapabilities.toolCalling!==true&&modelCapabilities.functionCalling!==true) throw new ChatError('Sub-agents require verified tool calling for this exact model and gateway. Use Test this model in Settings → AI first.')
+          if (child?.isolated && child.coding) await thirdPartyInference.verifyProjectTools(profile, model)
           return new ThirdPartyAIProvider(thirdPartyInference,profile,model)
         }
+        if (mode !== 'cloud') throw new ChatError('Select a connected provider for this conversation. No provider fallback was used.')
         const apiStatus = await ai.getStatus()
-        if (route && (!config.model || !apiStatus.status.active || !apiStatus.status.models.includes(config.model))) throw new ChatError('The selected OpenAI API model is unavailable. Refresh its model catalog or reconnect the API account.')
+        if (config.model && (!apiStatus.status.active || !apiStatus.status.models.includes(config.model))) throw new ChatError('The selected OpenAI API model is unavailable. Refresh its model catalog or reconnect the API account.')
         if (child?.isolated && (!config.model || !apiStatus.status.models.includes(config.model))) throw new ChatError('The requested OpenAI sub-agent model is unavailable in this account. No fallback model was used.')
         const selectedModel = config.model && apiStatus.status.models.includes(config.model) ? config.model : apiStatus.status.model
         const { apiKey, model } = await ai.getActiveConfiguration(selectedModel)
@@ -423,15 +469,16 @@ else {
       },
       // API-key checkpoints may contain encrypted provider state. Never reuse
       // one with a distinct ChatGPT OAuth account, even for the same model ID.
-      useCheckpoint: () => (chat?.current().config.accountRoute?.provider ?? controller?.settings.aiMode) === 'cloud',
+      useCheckpoint: () => currentChatProvider() === 'cloud',
       effectiveModel: () => chat?.current().config.accountRoute ? chat.current().config.model : controller?.settings.aiMode === 'cursor' ? chat?.current().config.model ?? 'cursor-managed' : controller?.settings.aiMode === 'antigravity' ? chat?.current().config.model ?? null : controller?.settings.aiMode === 'subscription' ? chat?.current().config.model ?? null : controller?.settings.aiMode==='third-party'?chat?.current().config.model??null:null,
       modelSupportsEffort: (model, effort, route) => {
+        if ((route?.provider ?? controller?.settings.aiMode) === 'antigravity') return antigravityACP.supportsEffortCached(model ?? '', effort)
         if (route?.provider === 'cloud' || !route && controller?.settings.aiMode === 'cloud') {
           if (effort === 'auto') return true
           const advertised = route ? unifiedAccounts.model(route, model ?? '')?.efforts : undefined
           return (advertised ?? knownReasoningEfforts('cloud', model))?.includes(effort) ?? false
         }
-        if (route && ['third-party', 'cursor', 'copilot', 'claude-api', 'antigravity'].includes(route.provider)) {
+        if (route && ['third-party', 'cursor', 'copilot', 'claude-api'].includes(route.provider)) {
           const advertised = unifiedAccounts.model(route, model ?? '')?.efforts
           // Auto means “let the provider decide” and sends no explicit effort
           // value, so it remains valid even when the model explicitly reports
@@ -439,7 +486,6 @@ else {
           if (effort === 'auto') return true
           return advertised !== undefined ? advertised.includes(effort) : Boolean(knownReasoningEfforts(route.provider, model)?.includes(effort))
         }
-        if ((route?.provider ?? controller?.settings.aiMode) === 'antigravity') return antigravityACP.supportsEffortCached(model ?? '', effort)
         if ((route?.provider ?? controller?.settings.aiMode) === 'subscription') return codexCLI.supportsEffortCached(model ?? '', effort)
         const provider = route?.provider ?? (controller?.settings.aiMode === 'subscription' ? 'subscription' : controller?.settings.aiMode)
         const trusted = knownReasoningEfforts(provider, model)
@@ -448,7 +494,6 @@ else {
       voiceApproval:(request,signal)=>confirmVoiceOperation(request,signal),
       voiceTimeoutMs: () => (controller?.settings.voiceInteraction.aiResponseTimeoutSeconds ?? 120) * 1000,
       adaptiveVoiceReasoning: () => controller?.settings.voiceInteraction.adaptiveVoiceReasoning ?? true,
-      nativeExecution: conversation => (conversation.config.accountRoute?.provider ?? controller!.settings.aiMode) === 'subscription',
       nativeHistory: async conversation => {
         const state=conversation.nativeCodex!
         const connection=await codexCLI.connection(),account=await codexCLI.account(connection)
@@ -459,6 +504,22 @@ else {
         for(const turn of history.data)rows.push({turn,items:await codexCLI.items(state.threadId,turn.id)})
         return rows
       },
+      releaseCursor: id => cursorACP.releaseSession(id),
+      releaseAntigravity: id => { void antigravityACP.releaseSession(id) },
+      prepareACPAttachments: async (conversation, user, signal) => {
+        const files = []
+        let remaining = ACP_FRAME_BYTES
+        for (const attachment of user.attachments ?? []) {
+          signal.throwIfAborted()
+          if (attachment.kind === 'video') throw new ChatError('Video input is unavailable for this ACP connection. Remove the video before sending.')
+          const size = attachment.kind === 'image' ? 4 * Math.ceil(attachment.size / 3) : attachment.characters
+          if (size > remaining) throw new ChatError('These attachments exceed Athena’s 32 MiB ACP limit. Split the request before sending.')
+          const file = await attachments.prepare(conversation.id, attachment)
+          remaining -= Buffer.byteLength(file.data)
+          files.push(file)
+        }
+        return files
+      },
       prepareNative: async (conversation, messages, signal) => {
         signal.throwIfAborted()
         const roots = await Promise.all(conversation.workspaces.map(w => workspaces.authorizedRoot(w.id)))
@@ -468,10 +529,14 @@ else {
           await mkdir(safe, {recursive:true, mode:0o700}); cwd = await realpath(safe)
           roots.push(cwd)
         }
-        const files = await Promise.all((messages.findLast(m=>m.role==='user')?.attachments ?? []).map(a=>attachments.prepare(conversation.id,a)))
+        const files = []
+        for (const attachment of messages.findLast(m=>m.role==='user')?.attachments ?? []) {
+          signal.throwIfAborted()
+          files.push(await attachments.prepareForCodex(conversation.id, attachment))
+        }
         const objective=messages.findLast(message=>message.role==='user')?.content ?? ''
-        const computer=(!conversation.nativeCodex || conversation.nativeCodex.computerToolsRegistered) && controller!.settings.computerUse.enabled && !controller!.settings.strictOffline
-          ? makeComputerTurn('chat:'+conversation.id,objective,randomUUID(),false,signal,conversation.workspaces.length>0) : undefined
+        const computer=(!conversation.nativeCodex || conversation.nativeCodex.computerToolsRegistered || wantsChatTools(conversation,objective)) && controller!.settings.computerUse.enabled && !controller!.settings.strictOffline
+          ? makeChatComputerTurn(conversation,objective,randomUUID(),signal) : undefined
         return {cwd, writableRoots:roots, computer, context:{attachments:files.map(a=>a.kind==='pdf'?{...a,kind:'text' as const}:a),repositoryText:'',sources:[]}}
       },
       prepare: (conversation, messages, signal, voiceOnly) => context.prepare(conversation, messages, signal, voiceOnly),
@@ -486,6 +551,7 @@ else {
       },
     }, new ConversationRepository(app.getPath('userData')))
     await workspaces.restore(chat.workspaceReferences())
+    if (quitting) return
     controller = new AthenaController(new SettingsRepository(app.getPath('userData')), startup)
     localSearch = new SearxngRuntime(join(app.getPath('userData'), 'search'), app.isPackaged ? join(process.resourcesPath, 'search-runtime') : join(app.getAppPath().endsWith('out-dev') ? dirname(app.getAppPath()) : app.getAppPath(), 'build', 'search-runtime', `${process.platform}-${process.arch}`))
     webSearch.configure(() => controller!.settings, localSearch)
@@ -514,17 +580,27 @@ else {
     }
     const automationAudit = new AutomationAuditLog(join(app.getPath('userData'), 'automation'))
     const toolDialogs = new AsyncLocalStorage<string[]>()
+    let approvalLane:Promise<unknown>=Promise.resolve()
+    const showApproval=<T>(signal:AbortSignal,open:()=>Promise<T>):Promise<T>=>{
+      const next=approvalLane.then(async()=>{
+        signal.throwIfAborted()
+        controller!.windows.dialogActive=true
+        try{return await open()}finally{controller!.windows.dialogActive=false}
+      })
+      approvalLane=next.catch(()=>{})
+      return next
+    }
+    const approvalParent=()=>controller!.windows.panel.isVisible() ? controller!.windows.panel : controller!.windows.control
     const confirmVoiceOperation = async (request: { title: string; description: string; allowLabel?:string }, signal: AbortSignal) => {
       signal.throwIfAborted()
       const kind=request.title==='Allow routine control of this browser tab?'?'tab access':
         request.title==='Share this context with Codex?'?'structured context':
         request.title==='Share this window with Codex?'?'window sharing':'action approval'
-      toolDialogs.getStore()?.push(kind)
-      controller!.windows.dialogActive = true
-      try {
-        const result = await dialog.showMessageBox(controller!.windows.panel.isVisible() ? controller!.windows.panel : controller!.windows.control, { type: 'question', title: request.title, message: request.title, detail: request.description, buttons: ['Deny', request.allowLabel ?? 'Allow once'], defaultId: 0, cancelId: 0, noLink: true, signal })
+      return showApproval(signal,async()=>{
+        toolDialogs.getStore()?.push(kind)
+        const result = await dialog.showMessageBox(approvalParent(), { type: 'question', title: request.title, message: request.title, detail: request.description, buttons: ['Deny', request.allowLabel ?? 'Allow once'], defaultId: 0, cancelId: 0, noLink: true, signal })
         return result.response === 1 && !signal.aborted
-      } finally { controller!.windows.dialogActive = false }
+      })
     }
     companion = new ChatController({
       voiceApproval: confirmVoiceOperation,
@@ -572,7 +648,8 @@ else {
       phase: (phase, owner, source) => { if (source !== 'floating-voice') localActivity.phase(phase, owner) },
       approvalChanged: event => taskNotifications?.approval({ ...event, source: 'companion' }),
       beforeAction: event => event.ownership?.origin === 'athena-local' ? narrator?.beforeAction(event) ?? Promise.resolve(undefined) : Promise.resolve(undefined),
-      taskEnded: (_sessionId, message) => localActivity.ended(message),
+      visualTurn: reply => controller?.coreActivity.chat(reply),
+      taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       changed: snapshot => {
         controller!.setVoiceAutomationProgress(snapshot.automationProgress)
@@ -592,12 +669,13 @@ else {
     }
     selectCompanionModel()
     await companionWorkspaces.restore(companion.workspaceReferences())
+    if (quitting) return
     const athenaChatDirectory = join(app.getPath('userData'), 'athena-local', 'chat')
     const athenaChatWorkspaces = new WorkspaceService(filesAllowed, new WorkspaceGrants(athenaChatDirectory), () => permissions.filesystemModeFor('local'))
     const athenaChatAttachments = new AttachmentService(athenaChatDirectory, filesAllowed, decodeAttachmentImage)
     const athenaChatCommands = new SlashCommandService(athenaChatWorkspaces, athenaChatDirectory, filesAllowed)
     athenaChat = new ChatController({
-      resolveComputerCommand:(session,text,id,signal)=>computerInstruction(text)?athenaChatContext.resolveNativeVoiceCommand(session,text,id,signal,false):Promise.resolve({handled:false}),
+      resolveComputerCommand:(session,text,id,signal)=>chatComputerInstruction(text)?athenaChatContext.resolveNativeVoiceCommand(session,text,id,signal,false):Promise.resolve({handled:false}),
       contextDefaults: () => controller!.settings.aiContext,
       rememberedPermissions: permissions.remembered,
       origin: 'athena-local',
@@ -613,7 +691,8 @@ else {
       workspaceOnly: () => athenaChatWorkspaces.filesystemMode() === 'project-only',
       approvalChanged: event => taskNotifications?.approval({ ...event, source: 'local' }),
       phase: (phase, owner) => localActivity.phase(phase, owner),
-      taskEnded: (_sessionId, message) => localActivity.ended(message),
+      visualTurn: reply => controller?.coreActivity.chat(reply),
+      taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       changed: snapshot => {
         localActivity.activity(snapshot)
@@ -622,6 +701,7 @@ else {
     }, new ConversationRepository(athenaChatDirectory))
     athenaChat.initializeModel(controller.settings.localAI.model)
     await athenaChatWorkspaces.restore(athenaChat.workspaceReferences())
+    if (quitting) return
     taskNotifications.reconcile([
       ...chat.pendingApprovals().map(entry => ({ ...entry, source: 'online' as const })),
       ...athenaChat.pendingApprovals().map(entry => ({ ...entry, source: 'local' as const })),
@@ -630,37 +710,153 @@ else {
     const nativeWindowAccess=()=>!voiceDesktopLocked && permissions.isCapabilityAllowed('accessibilityControl') && controller!.settings.automationPermissions.desktopUIInteraction
     const desktopPlatform=process.platform==='win32'?new WindowsDesktopPlatform():new MacOSDesktopPlatform(process.platform,undefined,undefined,nativeWindowAccess)
     const installedApps=new InstalledApplications()
+    const trustedInstalled = (target: InstalledApplication) => !voiceDesktopLocked && isInstalledAuthorized(controller!.settings.computerUse, target)
+    const verifyInstalled = async (target: InstalledApplication, signal: AbortSignal) => {
+      const allowed = (app: InstalledApplication) => trustedInstalled(app) && controller!.settings.computerUse.enabled &&
+        controller!.settings.automationPermissions.desktopApplicationControl && permissions.isCapabilityAllowed('applicationDetection') && permissions.isCapabilityAllowed('desktopAutomation')
+      if (!allowed(target)) throw new ChatError('Application authorization changed.')
+      const verified = await installedApps.verify(target, signal)
+      if (!allowed(verified)) throw new ChatError('Application authorization changed.')
+      return verified
+    }
+    const authorizedApplications = new AuthorizedApplications(installedApps, () => controller!.settings.computerUse,
+      computerUse => { controller!.updateSettings({ computerUse }) },
+      () => !voiceDesktopLocked && permissions.isCapabilityAllowed('applicationDetection'),
+      async path => (await app.getFileIcon(path, { size: 'small' })).resize({ width: 24, height: 24 }).toDataURL())
     const desktopContext=new DesktopContext((app,request,signal)=>desktopPlatform.workspace(app,request,signal),signal=>desktopActions!.runningApplications(signal))
-    interactionOverlay=new InteractionOverlay(()=>controller!.settings.computerUse)
+    let windowPreview:AutomationPreview|undefined
+    interactionOverlay=new InteractionOverlay(()=>controller!.settings.computerUse,target=>(chatPreviews.scope.getStore()?.preview ?? windowPreview)?.mark(target.bounds,target.label,!!target.click))
     controller.windows.clearAutomationFeedback=()=>interactionOverlay?.hide()
     desktopActions = new DesktopTools(desktopPlatform, () => permissions.isCapabilityAllowed('desktopAutomation'), () => controller!.settings.doNotDisturb,
-      (sessionId, index) => webSearch!.resultAt(sessionId, index),interactionOverlay)
+      (sessionId, index) => webSearch!.resultAt(sessionId, index),interactionOverlay,verifyInstalled)
     const foreground=async(signal:AbortSignal)=>{
       const active=(await desktopActions!.runningApplications(signal)).find(a=>a.active)
       if(!active || active.app===app.getName() || active.app==='com.athena.companion')return
       const id=knownApplication(active)
       if(id)return {key:id,name:APPLICATIONS[id].name,id}
-      const trusted=controller!.settings.computerUse.trustedInstalled
-      const installed=trusted.length && await installedApps.foreground(active,key=>trusted.includes(key),signal)
+      const installed=await installedApps.foreground(active,trustedInstalled,signal)
       return installed ? {key:installed.key,name:installed.name,installed} : undefined
     }
     const canObserveForeground=()=>controller!.settings.computerUse.applicationAwareness && nativeWindowAccess() && controller!.settings.automationPermissions.desktopApplicationControl && permissions.isCapabilityAllowed('applicationDetection') && permissions.isCapabilityAllowed('desktopAutomation')
     const capturePlatform=new MacOSScreenCapture(process.platform,interactionOverlay)
-    const automationJournal=new AutomationJournal(join(app.getPath('userData'),'automation'),safeStorage.isEncryptionAvailable()?{
-      seal:plain=>safeStorage.encryptString(plain).toString('base64'),
-      open:data=>safeStorage.decryptString(Buffer.from(data,'base64')),
-    }:undefined)
+    const canPreview=(target?:import('./desktop/automationPreview').PreviewTarget)=>!voiceDesktopLocked && (!target?.installed || !!controller && isInstalledAuthorized(controller.settings.computerUse,target.installed)) && (!target || !controller?.settings.computerUse.blockedApps.some(id=>(APPLICATIONS[id as AppIdentifier]?.name??id)===target.application)) && !!controller?.settings.computerUse.enabled && controller.settings.computerUse.vision &&
+      controller.settings.automationPermissions.screenObservation && permissions.isCapabilityAllowed('screenCapture')
+    const preview=windowPreview=new AutomationPreview(capturePlatform,()=>controller!.settings.computerUse,canPreview,frame=>{
+      const win=controller?.windows.control
+      if(!win || win.isDestroyed() || !controller!.windows.isTrustedURL(win.webContents,win.webContents.getURL()))return
+      win.webContents.send(IPC.previewFrame,frame)
+    },(id,on)=>controller?.setComputerUseActive('preview:'+id,on))
+    ipcMain.on(IPC.previewReady,event=>{
+      if(event.sender===controller?.windows.control.webContents && event.senderFrame===event.sender.mainFrame)preview.paint()
+    })
+    const chatPreviews = new ChatAutomationPreviews({
+      capture: capturePlatform, settings: () => controller!.settings.computerUse,
+      allowed: target => canPreview(target) && canObserveForeground() && !controller!.settings.strictOffline,
+      selected: () => chat?.selectedSessionId(),
+      publish: update => {
+        const win = controller?.windows.control
+        if (win && !win.isDestroyed() && controller!.windows.isTrustedURL(win.webContents, win.webContents.getURL()))
+          win.webContents.send(IPC.chatPreviewFrame, update)
+      },
+      browserSelection: async (pin, capture, signal) => {
+        const app = pin.app as BrowserApp
+        if (!canObserveForeground() || !browserApps.includes(app) || controller!.settings.computerUse.blockedApps.includes(app)) return
+        const observe = (tab?: string) => desktopPlatform.workspace(app, {operation:'observe', tabs:true, details:true,
+          pid:pin.pid, window:pin.window, tab}, signal).then(state => workspaceStateSchema.parse(state))
+        let state = await observe(pin.tab)
+        const window = () => state.pid === pin.pid && state.windows.find(w => w.id === pin.window && w.captureId === capture && !w.hidden && !w.minimized)
+        const win = window()
+        if (!win) return
+        const selected = win.tabs?.filter(t => t.selected)
+        if (selected?.length !== 1 || pin.tab && selected[0].id !== pin.tab) return
+        const tab = selected[0].id
+        if (win.address) return {tab, url:win.address}
+        state = await observe(tab)
+        const current = window()
+        if (current && current.tabs?.some(t => t.selected && t.id === tab)) return {tab, url:current.address}
+      },
+    })
+    ipcMain.on(IPC.chatPreviewCommand, (event, id:unknown, action:ChatPreviewCommand, taskId?:string) => {
+      const win = controller?.windows.control
+      if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame ||
+          !controller!.windows.isTrustedURL(event.sender, event.sender.getURL()) || typeof id !== 'string' ||
+          !['attach','detach','hide','show'].includes(action)) return
+      chatPreviews.command(id, action, taskId)
+    })
+    app.once('before-quit', () => chatPreviews.clear())
+    let deviceEpoch=0
+    const covered=desktopPlatform instanceof MacOSDesktopPlatform?new CoveredWindowActions({
+      workspace:async(target,input,signal)=>typeof target==='string'?desktopPlatform.workspace(target,input,signal):
+        desktopPlatform.workspaceInstalled(await verifyInstalled(target,signal),input,signal),
+      get preview() { return chatPreviews.scope.getStore()?.preview ?? preview },
+      resolveInstalled:async(name,signal)=>{
+        if(!canObserveForeground())throw new ChatError('Application Detection and desktop access are required.')
+        const installed=await installedApps.resolve(name,()=>true,signal)
+        if(controller!.settings.computerUse.blockedApps.some(id=>[installed.key,installed.bundleId,installed.name].includes(id)))throw new ChatError('This application is disabled in Computer use.')
+        if(!trustedInstalled(installed)){
+          const config=controller!.settings.computerUse
+          if(config.authorizedApplications.some(item=>item.key===installed.key && !item.enabled))throw new ChatError(installed.name+' is disabled in Authorized applications.')
+          if(!await confirmVoiceOperation({title:'Authorize '+installed.name+'?',description:'Add '+installed.name+' to Athena’s Authorized applications so Athena can use its accessible windows for this and future requests?'},signal))
+            throw new ChatError('Application access was declined.')
+          if(!isInstalledAuthorized(controller!.settings.computerUse,installed))await authorizedApplications.run({action:'add',key:installed.key})
+        }
+        return verifyInstalled(installed,signal)
+      },
+      canCapture:()=>canPreview(),
+      routineNavigation:()=>controller!.settings.computerUse.approvalMode==='full-access',
+      snapshot:async(pin,signal)=>{if(!canPreview())throw new ChatError('Screen awareness permission is unavailable.');return capturePlatform.snapshotTarget(pin.capture,pin.pid,signal)},
+      allowed:(app,mutating)=>{const cfg=controller!.settings
+        return !voiceDesktopLocked && !cfg.strictOffline && cfg.computerUse.enabled && cfg.computerUse.backgroundControl &&
+          (typeof app==='string'?!cfg.computerUse.blockedApps.includes(app):trustedInstalled(app) && !cfg.computerUse.blockedApps.some(id=>[app.key,app.bundleId,app.name].includes(id))) && canObserveForeground() && cfg.automationPermissions.desktopUIInteraction &&
+          permissions.isCapabilityAllowed('accessibilityControl') && (!mutating || cfg.computerUse.input)
+      },
+      launch:(app,signal)=>desktopPlatform.openInBackground(app,signal),
+      call:(app,input,pin,signal)=>desktopPlatform.coveredWindow(app,input,pin,signal),
+      confirm:(description,signal)=>confirmVoiceOperation({title:'Allow window action?',description},signal),
+    }):undefined
+    app.once('before-quit',()=>{preview.dispose();capturePlatform.dispose()})
+    const automationJournal=new AutomationJournal(join(app.getPath('userData'),'automation'),deferredSecureStorage(safeStorage,process.platform))
     const computerTools=new CodexComputerTools()
     const nativeCua=new CodexCua()
+    const scopedConsent=new AsyncLocalStorage<(request:VoiceComputerConsent,signal:AbortSignal)=>Promise<ReadonlySet<VoiceComputerScope>|undefined>>()
+    const voiceAuthorization=new VoiceComputerAuthorization((appId,model)=>{
+      const {approvalMode,authorizationMinutes,trustedRoutineApps,realtimeAutoShare,codexAutoShare}=controller!.settings.computerUse
+      return {mode:approvalMode,timeoutMinutes:authorizationMinutes,trusted:appId!==undefined && trustedRoutineApps.some(id=>id===appId),
+        autoShare:model==='gpt-realtime-2.1'?realtimeAutoShare:model===controller!.settings.applicationAutomation.model?codexAutoShare:[]}
+    },(request,signal)=>scopedConsent.getStore()?.(request,signal)??Promise.resolve(undefined),event=>{
+      void automationAudit.record({actionId:'athena.voice.authorization',permission:'computerUse',status:event.status,durationMs:event.waitMs,
+        diagnostics:{grantId:event.id,scopes:event.scopes.join(', ')}}).catch(()=>log('automation.audit_write_failed'))
+    })
+    // Chat reuses the scoped authority with a distinct grant store. Realtime's
+    // standing data-sharing preferences apply only to the voice recipient.
+    const chatAuthorities = new Map<string,VoiceComputerAuthorization>()
+    const createChatAuthority = (codex:boolean) => new VoiceComputerAuthorization(appId => {
+      const cfg = controller!.settings.computerUse
+      const installed = appId?.startsWith('installed:') && cfg.authorizedApplications.some(item => item.key === appId.slice(10) && item.enabled)
+      return {mode:cfg.approvalMode, timeoutMinutes:cfg.authorizationMinutes, trusted:!!installed || cfg.trustedRoutineApps.some(id => id === appId),autoShare:codex?cfg.codexAutoShare:[]}
+    }, (request, signal) => scopedConsent.getStore()?.(request, signal) ?? Promise.resolve(undefined))
+    const activeChatComputers = new Set<() => void>()
+    const chatComputerIdentities = new Map<string,string>()
+    const chatAuthority = (owner:string,codex:boolean) => {
+      let authority = chatAuthorities.get(owner)
+      if (!authority) { authority = createChatAuthority(codex); chatAuthorities.set(owner,authority) }
+      return authority
+    }
+    const resetChatAuthorization = () => {
+      for (const stop of activeChatComputers) stop()
+      for (const authority of chatAuthorities.values()) authority.revoke()
+      chatAuthorities.clear()
+      chatPreviews.clear()
+    }
     // A loopback grant belongs to one approved project turn and is visible only
     // inside that turn's executor calls. Other browser callers keep public-only access.
     type BrowserTabIdentity = {app:BrowserApp;pid:number;window:string;tab:string}
-    type BrowserTurnScope = { owner:string; objective:string; voice:boolean; selection?:BrowserTabIdentity; previewOrigin?:string; focusGrant?:{app:string;pid:number;window:string;tab:string}; clearGrant?():void }
+    type BrowserTurnScope = { owner:string; objective:string; voice:boolean; requireExactPage?:boolean; requireBackground?:boolean; resolvedSearch?:BrowserSearchRequest; authorizedControl?:(target:import('./desktop/codexComputerTools').CodexBrowserTarget)=>boolean; selection?:BrowserTabIdentity; previewOrigin?:string; approvedProjectPage?:(target:import('./desktop/codexComputerTools').CodexBrowserTarget)=>boolean; focusGrant?:{app:string;pid:number;window:string;tab:string}; clearGrant?():void }
     const browserScope=new AsyncLocalStorage<BrowserTurnScope>()
-    const openWindow=(target:AppIdentifier,objective:string,gate:()=>Promise<void>,signal:AbortSignal,observed?:Record<string,unknown>,recipient?:'codex',codexWindowGrants?:Set<string>)=>{
+    const openWindow=(target:AppIdentifier,objective:string,gate:()=>Promise<void>,signal:AbortSignal,observed?:Record<string,unknown>,recipient?:'codex',codexWindowGrants?:Set<string>,scoped?:import('./desktop/approvedWindowDriver').WindowDriverServices['scoped'])=>{
       let observation:import('./desktop/interactionOverlay').InteractionHandle|undefined
       return approvedWindowDriver({
-        recipient,codexWindowGrants,
+        recipient,codexWindowGrants,scoped,
         desktop:desktopActions!,platform:capturePlatform,workspace:(app,query,s)=>desktopPlatform.workspace(app,query,s),athenaPid:process.pid,sameTarget:sameTargetImage,
         observing:async(target,s)=>{observation=await interactionOverlay?.begin({label:'Observing '+APPLICATIONS[target].name},s)},
         stopObserving:()=>observation?.finish(false),
@@ -680,9 +876,20 @@ else {
       confirm:(title,description,signal)=>confirmVoiceOperation({title,description},signal),
       visual:openWindow,
     },automationJournal)
-    app.on('before-quit',()=>applicationAutomation.stop())
+    app.once('before-quit',()=>applicationAutomation.stop())
     powerMonitor.on('lock-screen',()=>applicationAutomation.stop())
+    const currentControlPage=async():Promise<string|undefined>=>{
+      const w=controller!.windows.control
+      if(w.isDestroyed() || !controller!.windows.isTrustedURL(w.webContents,w.webContents.getURL()))return
+      return w.webContents.executeJavaScript('document.querySelector("main[data-active-page]")?.dataset.activePage')
+    }
     const nativeActions:NativeActionRegistry = new NativeActionRegistry({
+      meeting:async(intent,request,signal,owner)=>{if(!meetings)throw new Error('Meeting Awareness is starting.');return meetings.address(intent,request,signal,owner)},
+      focusedOnlineComposer:async id=>{
+        const w=controller!.windows.control
+        return !w.isDestroyed() && w.isFocused() && await currentControlPage()==='conversation' &&
+          !w.isDestroyed() && w.isFocused() && chat?.selectedSessionId()===id
+      },
       complexAutomation:async(options,signal)=>{
         const {localChat,voiceOnly,userText,requestId}=options, preferences=controller!.settings
         const localOnly=preferences.strictOffline || localChat===athenaChat || voiceOnly && (!preferences.automationPermissions.externalMessageSubmission || preferences.computerUse.planner==='local')
@@ -726,6 +933,8 @@ else {
         },signal)
       },
       contextualPlan:async(text,signal)=>{
+        const meeting=meetings?.voiceIntent(text,'floating:'+companion!.current().id)
+        if(meeting)return {kind:'meeting-'+meeting.operation,steps:[{name:'athena_meeting_awareness',input:meeting}]}
         if(!contextualControl(text) || !canObserveForeground())return
         const target=await foreground(signal)
         if(!target || ['chrome','safari','edge','firefox'].includes(target.key))return
@@ -733,8 +942,8 @@ else {
       },
       authorizedNames:async signal=>{
         const cfg=controller!.settings
-        if(voiceDesktopLocked || !cfg.computerUse.enabled || !cfg.automationPermissions.desktopApplicationControl || !permissions.isCapabilityAllowed('applicationDetection') || !cfg.computerUse.trustedInstalled.length)return []
-        return (await installedApps.list(signal)).filter(a=>cfg.computerUse.trustedInstalled.includes(a.key)).map(a=>a.name)
+        if(voiceDesktopLocked || !cfg.computerUse.enabled || !cfg.automationPermissions.desktopApplicationControl || !permissions.isCapabilityAllowed('applicationDetection'))return []
+        return (await installedApps.list(signal)).filter(trustedInstalled).map(a=>a.name)
       },
       beginInteraction:async(action,input,signal,onConflict)=>{
         const settings=controller!.settings.computerUse
@@ -742,8 +951,18 @@ else {
         const controlInput=/^athena\.desktop\.(clickAccessibleElement|scroll|setAccessibleText|pressShortcut)$/.test(action)
         const native=controlInput && typeof input.label==='string'
         const coordinates=()=>native ? desktopActions!.interactionBounds(input.app,String(input.label),signal) :
-          selector && controller!.windows.isTrustedURL(win.webContents,win.webContents.getURL()) ? internalBounds(win,selector) : Promise.resolve(undefined)
+          selector && controller!.windows.isTrustedURL(win.webContents,win.webContents.getURL()) ? internalBounds(win,selector,!!preview.owner) : Promise.resolve(undefined)
         const bounds=await coordinates()
+        if(preview.owner && !win.isDestroyed() && win.isVisible() && !win.isMinimized() &&
+          /^athena\.(?:navigate|navigation\.|chat\.|localChat\.|project\.)/.test(action)){
+          const activity=action.split('.').at(-1)!.replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase()
+          preview.target({pid:process.pid,captureId:win.getMediaSourceId(),application:'Athena',title:win.getTitle(),
+            bounds:win.getBounds(),background:!win.isFocused()},activity,onConflict)
+          if(!win.isFocused()){
+            const finish=preview.mark(bounds,activity,false)
+            return {status:'Selected Athena window',finish:(verified:boolean)=>finish?.(verified),recheck:async()=>{signal.throwIfAborted()}}
+          }
+        }
         let displayBounds:import('../../shared/desktopActions').DesktopRect|undefined
         if(!bounds && canObserveForeground()){
           const target=appIdentifierSchema.safeParse(input.app)
@@ -838,6 +1057,17 @@ else {
     })
     narrator = new ActionNarrator(() => controller!.settings, (request) => speech!.announce(request))
     controller.onSettingsChange = (previous, next) => {
+      if (previous.strictOffline !== next.strictOffline || previous.computerUse.approvalMode !== next.computerUse.approvalMode ||
+          JSON.stringify([previous.computerUse.codexAutoShare, previous.computerUse.blockedApps, previous.computerUse.authorizedApplications, previous.automationPermissions]) !==
+          JSON.stringify([next.computerUse.codexAutoShare, next.computerUse.blockedApps, next.computerUse.authorizedApplications, next.automationPermissions]) ||
+          previous.computerUse.enabled !== next.computerUse.enabled || previous.computerUse.vision !== next.computerUse.vision ||
+          previous.computerUse.input !== next.computerUse.input || previous.computerUse.backgroundControl !== next.computerUse.backgroundControl) resetChatAuthorization()
+      const previewPreferences=['enabled','vision','livePreview','previewQuality','visibleCursor','highlightTargets','previewAlwaysOnTop'] as const
+      if(previewPreferences.some(key=>previous.computerUse[key]!==next.computerUse[key]) || previous.automationPermissions.screenObservation!==next.automationPermissions.screenObservation || previous.computerUse.blockedApps.join()!==next.computerUse.blockedApps.join())preview.reconcile()
+      if(!next.computerUse.enabled || !next.computerUse.backgroundControl || previous.computerUse.blockedApps.join()!==next.computerUse.blockedApps.join())covered?.forget()
+      for (const entry of previous.computerUse.authorizedApplications) {
+        if (entry.enabled && !next.computerUse.authorizedApplications.some(app => app.key === entry.key && app.enabled)) desktopActions?.revokeInstalledApplication(entry.key)
+      }
       if (previous.voiceInteraction.handsFreeEnabled !== next.voiceInteraction.handsFreeEnabled) controller!.windows.floating.webContents.setBackgroundThrottling(!next.voiceInteraction.handsFreeEnabled)
       if (previous.computerUse !== next.computerUse || previous.automationPermissions !== next.automationPermissions) {
         if (JSON.stringify([previous.computerUse,previous.automationPermissions]) !== JSON.stringify([next.computerUse,next.automationPermissions])) companion?.cancelHandsFreeReply()
@@ -847,7 +1077,7 @@ else {
       if (previous.strictOffline !== next.strictOffline || JSON.stringify(previous.webAccess) !== JSON.stringify(next.webAccess)) webSearch.reconcile()
       if (JSON.stringify(previous.unifiedAccountEnabled) !== JSON.stringify(next.unifiedAccountEnabled)) unifiedAccounts.invalidate()
       if (previous.aiMode !== next.aiMode) {
-        voice?.cancel('AI configuration changed. Please record again.'); chat?.stopAll('AI configuration changed. Send a new message or retry.')
+        voice?.cancel('AI configuration changed. Please record again.')
       }
       if (previous.strictOffline !== next.strictOffline || JSON.stringify(previous.localAI) !== JSON.stringify(next.localAI)) {
         speech?.stop(); companion?.stop('Local model configuration changed. Retry with the updated settings.'); companion?.clearHandsFreeContext(); companionModel = undefined
@@ -882,11 +1112,11 @@ else {
       openFile: async (path) => { const error = await shell.openPath(path); if (error) throw new ChatError(error) },
     }, filesAllowed, agentTools = new AgentTools(workspaces, app.getPath('userData'), () => false, undefined, () => permissions.isCapabilityAllowed('browserAutomation')), applications, desktopActions, screenCapture,
     undefined, webSearch, () => onlineContextSettings(controller!.settings), resolveOpenAIWebSearch, undefined, artifacts, async (model, session) => {
-      const profile=await thirdPartyInference.active(session.config.accountRoute?.accountId ?? controller!.settings.thirdPartyConnectionId)
-      const selected=profile?.models.find(item=>item.id===model)
+      const running = chat!.activeExecution()?.execution?.routing
+      const account = session.config.accountRoute?.accountId ?? (running?.conversationId === session.id && running.provider === 'third-party' ? running.accountId : undefined)
+      const profile=await thirdPartyInference.active(account ?? controller!.settings.thirdPartyConnectionId)
       if(!profile)return undefined
-      if(!selected)return {contextWindow:undefined,imageInput:false,toolCalling:false}
-      const caps=thirdPartyInference.runtimeCapabilities(profile,model)
+      const caps=thirdPartyInference.runtimeCapabilities(profile,model ?? profile.defaultModel)
       return {contextWindow:caps.contextWindow,imageInput:caps.imageInput===true,toolCalling:caps.toolCalling===true||caps.functionCalling===true}
     })
     companionCapture = new ScreenCaptureTools(new MacOSScreenCapture(process.platform,interactionOverlay), () => permissions.getPermissionStatus('screenCapture').enabled, () => permissions.isCapabilityAllowed('screenCapture'), () => `local Ollama model ${controller!.settings.localAI.model ?? ''}`)
@@ -944,20 +1174,30 @@ else {
       if(!authorized())throw new ChatError('File transfer permission changed.')
       return path
     },new ExistingBrowser({
+      chromeTab:desktopPlatform instanceof MacOSDesktopPlatform?(req,signal)=>desktopPlatform.backgroundYouTubeTab(req,signal):undefined,
       athenaPid:process.pid,
+      requireBackground:()=>browserScope.getStore()?.requireBackground===true,
       expectedSelection:()=>browserScope.getStore()?.selection,
+      canSelectFile:()=>permissions.isCapabilityAllowed('personalFiles') && controller!.settings.automationPermissions.fileReading && controller!.settings.automationPermissions.externalMessageSubmission,
+      routineControl:target=>controller!.settings.computerUse.approvalMode==='full-access' && browserScope.getStore()?.authorizedControl?.(target)===true,
+      nativeScopedVideo:()=>browserScope.getStore()?.requireExactPage===true,
+      allowSelectedPage:target=>browserScope.getStore()?.requireExactPage ? browserScope.getStore()!.authorizedControl?.(target)===true : true,
       backgroundOwner:()=>{
         const turn=browserScope.getStore()
-        return turn && (turn.voice || controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(turn.objective)) ? turn.owner : undefined
+        return turn && (turn.voice || turn.authorizedControl || controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(turn.objective)) ? turn.owner : undefined
       },
       handsFreeSearch:()=>{
         const turn=browserScope.getStore()
-        return !!turn && controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(turn.objective)
+        return !!turn && (turn.requireExactPage ? !!(turn.resolvedSearch??realtimeBrowserIntent(turn.objective).search) : controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(turn.objective))
       },
-      allowBackground:target=>computerTools.allowsVoiceBrowser(browserScope.getStore()?.owner,target),
+      allowBackground:target=>{
+        const turn=browserScope.getStore()
+        return turn?.authorizedControl ? turn.authorizedControl(target) : computerTools.allowsVoiceBrowser(turn?.owner,target)
+      },
       allowSearch:(target,text)=>{
         const turn=browserScope.getStore()
-        return !!turn && (turn.voice || controller!.settings.computerUse.handsFreeBrowserSearches) && computerTools.allowsVoiceBrowser(turn.owner,target) && dictatedBrowserText(turn.objective,text,true)
+        return !!turn && (turn.voice || turn.authorizedControl || controller!.settings.computerUse.handsFreeBrowserSearches) &&
+          (turn.authorizedControl ? turn.authorizedControl(target) : computerTools.allowsVoiceBrowser(turn.owner,target)) && (turn.requireExactPage ? matchesSearchTopic((turn.resolvedSearch??realtimeBrowserIntent(turn.objective).search)?.query??'',text,turn.objective) : dictatedBrowserText(turn.objective,text,true))
       },
       context:desktopContext,mark:(target,signal)=>interactionOverlay!.begin(target,signal),canDiscover:()=>nativeWindowAccess() && controller!.settings.automationPermissions.desktopApplicationControl && permissions.isCapabilityAllowed('applicationDetection') && permissions.isCapabilityAllowed('desktopAutomation'),feedback:()=>controller!.settings.computerUse,settings:()=>controller!.settings.computerUse,
       requireExisting:()=>!!browserScope.getStore(),
@@ -966,8 +1206,9 @@ else {
         scope?.clearGrant?.()
         return !!grant && grant.app===target.app && grant.pid===target.pid && grant.window===target.window && grant.tab===target.tab
       },
-      publicURL:async value=>{
-        const grant=browserScope.getStore()?.previewOrigin
+      publicURL:async (value,selected)=>{
+        const scope=browserScope.getStore(),grant=scope?.previewOrigin
+        if(selected && value===selected.url && scope?.approvedProjectPage?.(selected))return true
         if(grant){const url=new URL(value);if(url.origin===grant && !url.username && !url.password)return true}
         return isPublicBrowserURL(value)
       },confirm:confirmBrowser,
@@ -1016,11 +1257,14 @@ else {
           name?knownApplication({app:name.toLowerCase()==='vs code'?'vscode':name,name}):knownApplication(active)
         const cfg=()=>controller!.settings.computerUse
         if(id && cfg().blockedApps.includes(id))throw new ChatError('The application is disabled in Computer use settings.')
-        const trusted=(key:string)=>cfg().trustedInstalled.includes(key)
-        const installed=id?undefined:name?await installedApps.resolve(name,trusted,signal):active && await installedApps.foreground(active,trusted,signal)
+        const installed=id?undefined:name?await installedApps.resolve(name,trustedInstalled,signal):active && await installedApps.foreground(active,trustedInstalled,signal)
+        const scope = installed ? desktopActions!.installedSignal(installed.key, signal) : signal
         const invoke=async(request:import('./desktop/desktopContext').WorkspaceRequest)=>{
-          if(!nativeWindowAccess() || !cfg().enabled || (id?cfg().blockedApps.includes(id):!installed || !cfg().trustedInstalled.includes(installed.key)))throw new ChatError('Application authorization changed.')
-          return id?desktopPlatform.workspace(id,request,signal):desktopPlatform.workspaceInstalled(installed!,request,signal)
+          if(!nativeWindowAccess() || !cfg().enabled || (id?cfg().blockedApps.includes(id):!installed || !trustedInstalled(installed)))throw new ChatError('Application authorization changed.')
+          if (id) return desktopPlatform.workspace(id,request,scope)
+          const verified = await verifyInstalled(installed!, scope)
+          scope.throwIfAborted()
+          return desktopPlatform.workspaceInstalled(verified,request,scope)
         }
         const state=workspaceStateSchema.parse(await invoke({operation:'observe',details:true}))
         const original=chooseWindow(state)
@@ -1034,13 +1278,12 @@ else {
         return workspaceResultSchema.parse(await invoke({operation:'activate',...windowRequest(state,dest),details:true}))
       },
       catalog:installedApps,
-      trusted:key=>!voiceDesktopLocked && controller!.settings.computerUse.trustedInstalled.includes(key),
+      trusted:trustedInstalled,
       confirm:(description,signal)=>confirmVoiceOperation({title:'Allow application action?',description},signal),
     }))
     nativeActions.register(voiceProjectActions({ chat, context, catalog: () => unifiedAccounts.list(), provider: () => controller!.settings.aiMode,
-      location:async()=>{const w=controller!.windows.control;if(w.isDestroyed() || !controller!.windows.isTrustedURL(w.webContents,w.webContents.getURL()))return
-        return w.webContents.executeJavaScript('document.querySelector("main[data-active-page]")?.dataset.activePage')},
-      showConversation: () => controller!.windows.showControl('conversation'),
+      location:currentControlPage,
+      showConversation: background => controller!.windows.showControl('conversation',background),
       pickFolder: createName => companionDialog(async () => (await dialog.showOpenDialog(controller!.windows.panel.isVisible() ? controller!.windows.panel : controller!.windows.control, {
         title: createName ? 'Choose parent folder for the new project' : 'Authorize a project folder',
         message: createName ? `Create “${createName}” inside the folder you select. Only the new folder receives project access.` : 'Authorize this folder as a project. Changes follow its conversation permission mode.',
@@ -1048,44 +1291,133 @@ else {
       })).filePaths[0]),
       reveal: async folder => { const error = await shell.openPath(folder); if (error) throw new ChatError('The file manager could not open this project folder.') },
     }))
-    function makeComputerTurn(owner:string,objective:string,requestId:string,voiceOnly:boolean,turnSignal:AbortSignal,project=false,voiceCheck?:(s:AbortSignal)=>Promise<void>,voiceModel?:string) {
+    function chatOwner(session: Conversation) {
+      const provider = chatProvider(session), route = session.config.accountRoute
+      return 'chat:'+JSON.stringify([session.id,provider,route?.accountId ?? (provider==='third-party'?controller!.settings.thirdPartyConnectionId:null),session.config.model])
+    }
+    function wantsChatTools(session: Conversation, text: string) {
+      const owner = chatOwner(session)
+      const customApp = controller!.settings.computerUse.authorizedApplications.some(app => app.enabled && text.toLocaleLowerCase().includes(app.name.toLocaleLowerCase()))
+      if (customApp && /\b(?:use|open|launch|inspect|click|scroll|press|type|test)\b/i.test(text)) return true
+      return /\bcalculator\b/i.test(text) && !!calculatorRequest(text) || requestsChatComputer(text, session.workspaces.length > 0, !!voiceBrowser?.hasYouTube(owner) || !!computerTools.previousBrowser(owner))
+    }
+    function makeChatComputerTurn(session: Conversation, objective: string, requestId: string, signal: AbortSignal) {
+      if (!controller!.settings.computerUse.enabled || controller!.settings.strictOffline) return
+      const provider = chatProvider(session), owner = chatOwner(session)
+      const execution = chat!.activeExecution()?.execution
+      const live = () => chat!.getSession(session.id)
+      const identity = (): VoiceComputerBinding | undefined => {
+        const current = live()
+        if (!current || chatOwner(current) !== owner) return
+        const native = provider==='subscription'?current.nativeCodex:provider==='cursor'?current.nativeCursor:provider==='antigravity'?current.nativeAntigravity:undefined
+        if (['subscription','cursor','antigravity'].includes(provider) && !native) return
+        const thread = native ? ('threadId' in native ? native.threadId : native.id) : session.id
+        const account = native ? ('account' in native ? native.account : native.accountScope) :
+          execution?.accountId ?? session.config.accountRoute?.accountId ?? requestId
+        const model = execution?.routing?.effectiveModel ?? execution?.modelId ?? session.config.model ?? (native && 'model' in native ? native.model : undefined) ?? requestId
+        return {owner, thread, account:provider+':'+account, model}
+      }
+      const previousIdentity = chatComputerIdentities.get(owner)
+      const current = identity()
+      if (previousIdentity && (!current || previousIdentity!==JSON.stringify([current.thread,current.account,current.model]))) {
+        chatAuthorities.get(owner)?.revoke()
+        computerTools.forget(owner)
+        nativeCua.forget(owner)
+        voiceBrowser?.forgetBackground(owner)
+        voiceBrowser?.forgetYouTube(owner)
+        chatComputerIdentities.delete(owner)
+      }
+      return makeComputerTurn(owner,objective,requestId,false,signal,session.workspaces.length>0,undefined,undefined,undefined,undefined,
+        {id:session.id,provider,identity})
+    }
+    function makeComputerTurn(owner:string,objective:string,requestId:string,voiceOnly:boolean,turnSignal:AbortSignal,project=false,voiceCheck?:(s:AbortSignal)=>Promise<void>,voiceModel?:string,voiceAccount?:string,mark?:(stage:string)=>void,chatRoute?:{id:string;provider:string;identity:()=>VoiceComputerBinding|undefined}) {
       const localChat=voiceOnly?companion!:chat!
+      const chatPreview = chatRoute && chatPreviews.create(chatRoute.id, requestId)
+      const taskPreview = chatPreview?.preview ?? preview
+      const authority = chatRoute ? chatAuthority(owner,chatRoute.provider==='subscription') : voiceAuthorization
+      const revokeChat = () => { taskAbort.abort(); chatPreview?.close() }
+      let chatCallId = requestId
+      let initialIdentity: string | undefined
       const accessOwner=owner
+      const originalEpoch=deviceEpoch,taskAbort=new AbortController()
       const turnScope:BrowserTurnScope={voice:voiceOnly,owner:accessOwner,objective}
+      const approvalMode=controller!.settings.computerUse.approvalMode
+      let stoppedCua:CuaSessionStopped|undefined
       const check=async(signal:AbortSignal)=>{
         turnSignal.throwIfAborted()
         signal.throwIfAborted()
+        taskAbort.signal.throwIfAborted()
+        if(originalEpoch!==deviceEpoch)throw new ChatError('This desktop task ended when the device session changed.')
+        if (chatRoute) {
+          const current = chatRoute.identity()
+          if (!current) throw new ChatError('The conversation, account or provider session changed.')
+          const identity = JSON.stringify([current.thread,current.account,current.model])
+          if (initialIdentity && initialIdentity!==identity) { revokeChat(); throw new ChatError('The active provider session changed during computer use.') }
+          initialIdentity = identity
+          const previous = chatComputerIdentities.get(owner)
+          if (previous && previous!==identity) { revokeChat(); throw new ChatError('The provider session that authorized this window has changed.') }
+          chatComputerIdentities.set(owner,identity)
+        }
+        if (chatRoute && controller!.settings.computerUse.approvalMode !== approvalMode) throw new ChatError('The computer-use authorization changed.')
+        if(stoppedCua)throw stoppedCua
         const cfg=controller!.settings
         if(voiceDesktopLocked || cfg.strictOffline || !cfg.computerUse.enabled || voiceOnly && (!cfg.computerUse.voice || cfg.applicationAutomation.engine!=='codex'))
           throw new ChatError('Computer use is unavailable. Check the current engine, desktop lock and automation permissions.')
+        if(voiceOnly && (approvalMode!==cfg.computerUse.approvalMode || voiceModel && voiceModel!==cfg.applicationAutomation.model))throw new ChatError('The computer-use model or approval mode changed.')
         if(voiceCheck)await voiceCheck(signal)
       }
       const listWindows=async(target:AppIdentifier,signal:AbortSignal,pinned?:import('./desktop/codexComputerTools').CodexBrowserTarget)=>{
         await check(signal)
         if(!canObserveForeground() || controller!.settings.computerUse.blockedApps.includes(target))throw new ChatError('Window inspection requires application detection and authorized desktop access.')
-        return workspaceStateSchema.parse(await desktopPlatform.workspace(target,{operation:'observe',tabs:true,details:true,...(pinned?.tab?{pid:pinned.pid,window:pinned.window,tab:pinned.tab}:{})},signal))
+        return workspaceStateSchema.parse(await desktopPlatform.workspace(target,{operation:'observe',tabs:true,details:true,...(pinned && (chatRoute || pinned.tab)?{pid:pinned.pid,window:pinned.window,tab:pinned.tab}:{})},signal))
+      }
+      const selectWindow=(state:import('./desktop/desktopContext').WorkspaceState,pin?:VoiceComputerTarget)=>{
+        if (!chatRoute || !pin) return chooseWindow(state)
+        if (state.pid!==pin.pid) return
+        return state.windows.find(w=>w.id===pin.window && !w.hidden && !w.minimized &&
+          (!pin.capture || w.captureId===pin.capture) && (!pin.tab || w.tabs?.some(t=>t.selected && t.id===pin.tab)))
       }
       let lastSelected=computerTools.previousBrowser(owner)
       const browserTarget=async(signal:AbortSignal,initialSearch?:Pick<import('../../shared/applicationAutomation').BrowserSearchRequest,'browser'|'destination'>)=>{
         await check(signal)
         if(!canObserveForeground() || !controller!.settings.automationPermissions.browserInteraction)throw new ChatError('Enable browser interaction and desktop application detection to inspect the browser.')
-        const background=(voiceOnly || controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(objective)) && await voiceBrowser?.backgroundTarget(signal)
-        if(background)return background
+        const background=(voiceOnly || chatRoute || controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(objective)) && await voiceBrowser?.backgroundTarget(signal)
+        if(background && (!chatRoute || !lastSelected || background.pid===lastSelected.pid && background.window===lastSelected.window && background.tab===lastSelected.tab))return background
         if(process.platform==='darwin' && initialSearch && controller!.settings.computerUse.handsFreeBrowserSearches && isPageSearchRequest(objective)){
           const current=await voiceBrowser?.initialSearchTarget(initialSearch.browser,initialSearch.destination,signal)
           if(current)return current
         }
-        const target=await desktopContext.browser(undefined,signal)??lastSelected?.app
+        const namedBrowser = chatRoute && browserApps.find(app => new RegExp('\\b'+app+'\\b','i').test(objective))
+        const target=chatRoute ? namedBrowser || lastSelected?.app || await desktopContext.foregroundBrowser(signal) || await desktopContext.uniqueBackgroundBrowser(undefined,signal)
+          : await desktopContext.browser(undefined,signal)??lastSelected?.app
         if(!target || !browserApps.includes(target as BrowserApp))return
         const pin=lastSelected?.app===target?lastSelected:undefined
-        const state=await listWindows(target,signal,pin),win=chooseWindow(state)
+        let state=await listWindows(target,signal,pin),win=selectWindow(state,pin)
+        // A background Chromium observation returns tab identity before it
+        // returns a committed document. Re-read only the unique selected tab.
+        // This identifies a potential consent target without activating Chrome
+        // or sending its page contents to the planner.
+        if((scopeForVoice || chatRoute) && !state.focused && win && !win.address && state.windows.filter(w=>!w.hidden && !w.minimized).length===1){
+          const tabs=win.tabs?.filter(tab=>tab.selected)
+          if(tabs?.length===1){
+            const selected={app:target,pid:state.pid,window:win.id,tab:tabs[0].id}
+            const verified=await listWindows(target,signal,selected)
+            const visible=verified.windows.filter(w=>!w.hidden && !w.minimized)
+            const current=visible[0]
+            if(verified.pid===selected.pid && visible.length===1 && current.id===selected.window &&
+              current.tabs?.filter(tab=>tab.selected).length===1 && current.tabs.some(tab=>tab.selected && tab.id===selected.tab)){
+              state=verified
+              win=current
+            }
+          }
+        }
         if(win){
           const observed={app:target,pid:state.pid,window:win.id,capture:win.captureId,tab:win.tabs?.find(t=>t.selected)?.id,url:win.address,focused:state.focused && win.focused}
           if(observed.tab && observed.url)lastSelected=observed
           return observed
         }
       }
-      const confirm=async(title:string,description:string,signal:AbortSignal)=>{
+      const confirm=async(title:string,description:string,signal:AbortSignal,present?:()=>Promise<boolean>)=>{
         const active=canObserveForeground()?await foreground(signal):undefined
         const before=active?.id?await listWindows(active.id,signal):undefined
         const original=before?.windows.find(w=>w.focused && !w.hidden && !w.minimized)
@@ -1103,8 +1435,15 @@ else {
         try{
           const allowLabel=voiceOnly && title==='Allow routine control of this browser tab?' ? 'Allow for this voice session' :
             voiceOnly && title==='Share this context with Codex?' ? 'Share for this voice session' : undefined
-          approved=await confirmVoiceOperation({title,description,allowLabel},signal)
-          if(approved && !changed && active?.id && before?.focused && original){
+          if (chatRoute) {
+            // Older local drivers describe the Codex recipient in their review.
+            // The same review in an ACP/sandbox turn names its actual recipient.
+            const recipient = chatRoute.provider === 'subscription' ? 'Codex' : chatRoute.provider
+            description = description.replace(/your ChatGPT subscription|this Codex thread|Codex/g, recipient)
+            title = title.replace(/Codex/g, recipient)
+          }
+          approved=await (present?.()??confirmVoiceOperation({title,description,allowLabel},signal))
+          if(approved && !changed && active?.id && before?.focused && original && (!chatRoute || !requestsBackgroundOnly(objective))){
             const after=await listWindows(active.id,signal)
             const same=after.windows.find(w=>w.id===original.id && !w.minimized && !w.hidden)
             const tab=original.tabs?.find(t=>t.selected)?.id
@@ -1120,11 +1459,106 @@ else {
         return approved
       }
       let binding:CuaBinding|undefined, cuaDenied=false
+      const scopedBinding=()=>{
+        if (chatRoute) {
+          const context = chatRoute.identity()
+          if (!context || binding && binding.threadId !== context.thread) return
+          return approvalMode==='always-ask'?{...context,thread:context.thread+':'+chatCallId}:context
+        }
+        return voiceOnly && voiceAccount && voiceModel && binding && approvalMode!=='always-ask'
+        ? {owner,thread:binding.threadId,account:voiceAccount,model:voiceModel} : undefined
+      }
+      const scopeForVoice=voiceOnly && !!voiceAccount && !!voiceModel && approvalMode!=='always-ask'
+      const voiceConsent=async(request:VoiceComputerConsent,signal:AbortSignal)=>{
+        let selected:ReadonlySet<VoiceComputerScope>|undefined
+        await confirm('Authorize computer use','',signal,()=>showApproval(signal,async()=>{
+          toolDialogs.getStore()?.push('scoped authorization')
+          selected=await showVoiceComputerConsent(approvalParent(),request,signal)
+          return !!selected?.size
+        }))
+        return selected
+      }
+      const targetBinding=(youtube:boolean)=>{
+        const context=scopedBinding()
+        return context && chatRoute && youtube ? {...context,owner:context.owner+':youtube'} : context
+      }
+      const hasScope=(target:VoiceComputerTarget,scope:VoiceComputerScope,youtube=false)=>{
+        const context=targetBinding(youtube), settings=controller!.settings
+        return !!context && settings.computerUse.enabled && (!!chatRoute || settings.computerUse.voice) && settings.computerUse.approvalMode===approvalMode &&
+          !settings.strictOffline && !voiceDesktopLocked && (!!chatRoute || settings.automationPermissions.externalMessageSubmission) &&
+          !settings.computerUse.blockedApps.includes(target.app) && authority.has(context,target,scope)
+      }
+      const requireScope=(scopeForVoice || chatRoute)?async(target:import('./desktop/voiceComputerAuthorization').VoiceComputerTarget,scopes:readonly VoiceComputerScope[],signal:AbortSignal,revalidate?:()=>Promise<boolean>,youtube=false)=>{
+        const context=targetBinding(youtube)
+        if(!context)throw new ChatError(chatRoute?'The chat automation session is unavailable.':'The voice automation thread is not ready.')
+        await check(signal)
+        if (chatRoute && !youtube && browserApps.includes(target.app as BrowserApp) && scopes.some(scope=>scope!=='control') &&
+            (!target.tab || !target.url)) throw new ChatError('Select an identifiable browser tab before sharing its contents with this conversation.')
+        if (chatRoute && binding && target.app in APPLICATIONS)
+          await authorizeCua(binding, APPLICATIONS[target.app as AppIdentifier].bundleId, target.url)
+        mark?.('authorizationStartedMs')
+        if (chatRoute && scopes.includes('structured') && !scopes.includes('control') && /\b(?:click|press|play|pause|type|enter|scroll|select|open|navigate|test|interact|calculate)\b/i.test(objective))
+          scopes = ['control', ...scopes]
+        const chatConsent = async (request:VoiceComputerConsent, consentSignal:AbortSignal) => {
+          const app = target.applicationName ?? APPLICATIONS[target.app as AppIdentifier]?.name
+          const place = target.url && URL.canParse(target.url) ? ' at '+new URL(target.url).origin : ''
+          const labels = {control:'Use routine controls in this window', structured:'Share its accessible text and controls', snapshot:'Share images of this window'}
+          const detail = request.requested.map(scope => '• '+labels[scope]).join('\n')+
+            '\n\nFor this conversation with '+(chatRoute!.provider==='subscription'?'Codex':chatRoute!.provider)+' ('+context.model+'). '+
+            (approvalMode==='always-ask'?'This operation only.':'Expires in '+request.timeoutMinutes+' minutes.')
+          const yes = await confirm('Authorize '+app+place+' for this chat?', detail, consentSignal, () => showApproval(consentSignal, async () => {
+            toolDialogs.getStore()?.push('chat authorization')
+            const title = 'Authorize '+app+place+' for this chat?'
+            const result = await dialog.showMessageBox(controller!.windows.control, {title, message:title, detail, type:'question', buttons:['Deny',approvalMode==='always-ask'?'Allow this operation':'Allow for this chat'], defaultId:0, cancelId:0, noLink:true, signal:consentSignal})
+            return result.response===1 && !consentSignal.aborted
+          }))
+          if (!yes) taskAbort.abort()
+          return yes ? new Set(request.requested) : undefined
+        }
+        await scopedConsent.run(chatRoute?chatConsent:voiceConsent,()=>authority.require(context,target,scopes,signal,async()=>{
+          await check(signal)
+          if(revalidate)return revalidate()
+          const id=appIdentifierSchema.safeParse(target.app)
+          if(!id.success)return false
+          const state=await listWindows(id.data,signal,{...target,app:id.data})
+          const window=state.windows.find(w=>w.id===target.window && !w.hidden && !w.minimized)
+          if(!window)return false
+          const current={app:id.data,pid:state.pid,window:window.id,tab:target.tab?window.tabs?.find(t=>t.selected)?.id:undefined,url:target.tab?window.address:undefined}
+          return (!target.tab || !!current.tab) && voiceComputerTargetKey(current)===voiceComputerTargetKey(target)
+        }))
+        if (chatPreview) {
+          await check(signal)
+          const valid = () => !taskAbort.signal.aborted && originalEpoch===deviceEpoch && scopes.every(scope=>hasScope(target,scope,youtube))
+          chatPreview.bind(target, valid, youtube)
+          if (!revalidate) {
+            const id = appIdentifierSchema.safeParse(target.app)
+            if (id.success) {
+              const state = await listWindows(id.data,signal,{...target,app:id.data})
+              const window = state.windows.find(w=>w.id===target.window && !w.hidden && !w.minimized)
+              if (state.pid===target.pid && window?.captureId && valid())
+                taskPreview.target({pid:target.pid, captureId:window.captureId, application:APPLICATIONS[id.data].name, bounds:window.bounds, background:!state.focused},'Using '+APPLICATIONS[id.data].name,stopPreviewTask)
+            }
+          }
+        }
+        mark?.('authorizationReadyMs')
+      }:undefined
+      if(requireScope)turnScope.authorizedControl=target=>hasScope(target,'control')
+      let unavailableCua: string | undefined
+      let localProjectTab: string | undefined
       let authorizedTab:import('./desktop/codexComputerTools').CodexBrowserTarget|undefined
+      if(chatRoute && project)turnScope.approvedProjectPage=target=>
+        !!authorizedTab && !!target.tab && !!target.url && URL.canParse(target.url) &&
+        isProjectPreviewAddress(new URL(target.url)) && voiceComputerTargetKey(target)===voiceComputerTargetKey(authorizedTab) &&
+        hasScope(target,'structured')
+      const isProjectPage=(target:import('./desktop/codexComputerTools').CodexBrowserTarget)=>
+        !!target.url && URL.canParse(target.url) && isProjectPreviewAddress(new URL(target.url)) &&
+        (new URL(target.url).origin===turnScope.previewOrigin || turnScope.approvedProjectPage?.(target)===true)
       const controls=new CodexCuaControls()
       let selectedMethod:string|undefined, fallbackReason:string|undefined
       const preferredComputer:NonNullable<import('./ai/nativeActionRegistry').NativeActionOptions['preferredComputer']>=async(name,args,signal,allowed,diagnostics)=>{
-        const operation=cuaOperation(name,args)
+        const projectBrowser=chatRoute && project && controller!.settings.applicationAutomation.localProjectBrowser &&
+          name==='athena_browser_action' && authorizedTab?.app==='chrome' && isProjectPage(authorizedTab)
+        const operation=cuaOperation(name,args) ?? (projectBrowser && ['click-observed','choose','upload','download'].includes(String(args.action)) ? String(args.action) : undefined)
         const local=(reason:string)=>{diagnostics.executionMethod=selectedMethod='Athena local driver';fallbackReason=reason;diagnostics.fallbackReason=reason;return undefined}
         if(cuaDenied)throw new ChatError('The Codex computer-use plugin is disabled for this thread.')
         if(!operation){
@@ -1132,7 +1566,7 @@ else {
           if(binding && id.success)await authorizeCua(binding,APPLICATIONS[id.data].bundleId,typeof args.url==='string'?args.url:authorizedTab?.url)
           return local('Window setup or this operation uses the registered local driver.')
         }
-        if(!binding || process.platform!=='darwin')return local('The scoped native CUA application interface is unavailable on this platform or turn.')
+        if(!binding || process.platform!=='darwin')return local(unavailableCua ?? 'The scoped native CUA application interface is unavailable on this platform or turn.')
         if(operation==='navigate' && authorizedTab && (!authorizedTab.url || /^(?:about:blank|chrome:\/\/newtab\/?|edge:\/\/newtab\/?|about:newtab)$/.test(authorizedTab.url))){
           const destination=String(args.url)
           await authorizeCua(binding,APPLICATIONS[authorizedTab.app].bundleId,destination)
@@ -1142,14 +1576,17 @@ else {
         const input=!['inspect','read','athena_desktop_inspect_accessible_ui'].includes(operation)
         const current=async()=>{
           await check(signal);await allowed()
+          if(requireScope && authorizedTab && !hasScope(authorizedTab,input?'control':'structured'))
+            throw new ChatError('Computer-use authorization ended before the operation.')
           const cfg=controller!.settings, p=cfg.automationPermissions
           if(!canObserveForeground() || !permissions.isCapabilityAllowed('accessibilityControl') || !p.desktopUIInteraction ||
              !p.screenObservation || input && !cfg.computerUse.input || browser && (!p.browserAccess || !p.browserInteraction || !cfg.webAccess.webSearchEnabled))
             throw new ChatError('Enable the required application, observation and input permissions for Codex computer use.')
           const app=browser?authorizedTab?.app:args.app
           if(!appIdentifierSchema.safeParse(app).success || app==='terminal' || cfg.computerUse.blockedApps.includes(app as AppIdentifier))throw new ChatError('The intended application is unavailable or outside the allowed scope.')
-          const id=app as AppIdentifier, state=await listWindows(id,signal,browser?authorizedTab:undefined), w=chooseWindow(state)
-          if(!w || w.minimized || w.hidden || !state.focused && state.windows.filter(x=>!x.hidden && !x.minimized).length!==1)return
+          const id=app as AppIdentifier, pin=browser || chatRoute && authorizedTab?.app===id ? authorizedTab : undefined
+          const state=await listWindows(id,signal,pin), w=selectWindow(state,pin)
+          if(!w || w.minimized || w.hidden || !(chatRoute && pin) && !state.focused && state.windows.filter(x=>!x.hidden && !x.minimized).length!==1)return
           if(!browser && (!authorizedTab || authorizedTab.app!==id || authorizedTab.pid!==state.pid || authorizedTab.window!==w.id))
             throw new ChatError('The authorized desktop window changed. Inspect the current window before acting.')
           const selected=w.tabs?.find(t=>t.selected),tab=selected?.id
@@ -1157,22 +1594,62 @@ else {
           if(browserApps.includes(id as BrowserApp)){
             if(!browser || !tab || !w.address)throw new ChatError('Use the scoped browser control for an identifiable, selected web tab.')
             if(!authorizedTab || authorizedTab.pid!==state.pid || authorizedTab.window!==w.id || authorizedTab.tab!==tab)throw new ChatError('The selected tab is no longer the authorized tab.')
-            if(!(turnScope.previewOrigin && new URL(w.address).origin===turnScope.previewOrigin) && !await isPublicBrowserURL(w.address))throw new ChatError('This tab is outside the authorized public or project preview scope.')
+            if(!isProjectPage({...authorizedTab,url:w.address}) && !await isPublicBrowserURL(w.address))throw new ChatError('This tab is outside the authorized public or project preview scope.')
           }
           return {app:id,pid:state.pid,window:w.id,tab:browser?tab:undefined,url:browser?w.address:undefined,uniqueTitle:browser?uniqueTitle:undefined,uniqueWindowTitle:browser?w.uniqueWindowTitle:undefined}
         }
         const target=await current()
         if(!target)throw new ChatError('Select the intended application window so Codex can verify it.')
+        mark?.('targetReadyMs')
         let call
+        const winState=await listWindows(target.app,signal,target)
+        const observedWindow=winState.windows.find(w=>w.id===target.window && w.captureId && !w.hidden && !w.minimized)
+        if(observedWindow?.captureId && winState.pid===target.pid)taskPreview.target({pid:target.pid,captureId:observedWindow.captureId,application:APPLICATIONS[target.app].name,
+          title:observedWindow.uniqueWindowTitle,bounds:observedWindow.bounds,background:!winState.focused},name.replaceAll('_',' '),stopPreviewTask)
         const bundle=APPLICATIONS[target.app].bundleId
         if(browser && target.url!==authorizedTab?.url)throw new ChatError('The page changed since authorization. Inspect the selected tab again.')
+        const projectTab = chatRoute && project && browser && target.tab && isProjectPage(target)
+          ? JSON.stringify([target.pid,target.window,target.tab,target.url]) : undefined
+        if(projectBrowser && projectTab && target.tab && target.url && authorizedTab){
+          const grant=authorizedTab
+          await authorizeCua(binding,bundle,target.url)
+          diagnostics.executionMethod=selectedMethod='Athena local driver'
+          diagnostics.observationMethod='Athena browser controls on the selected project tab'
+          const historyURL=operation==='back' || operation==='forward' ? computerTools.historyDestination(owner,target,operation) : undefined
+          const destination=operation==='navigate' && typeof args.url==='string' ? args.url : historyURL
+          if(destination){
+            if(!URL.canParse(destination) || new URL(destination).origin!==new URL(target.url).origin)
+              throw new ChatError('Choose a URL on the authorized project origin.')
+            await authorizeCua(binding,bundle,destination)
+          }
+          return voiceBrowser!.run(args,signal,objective,{app:'chrome',pid:target.pid,window:target.window,tab:target.tab,url:target.url,capture:observedWindow?.captureId,
+            historyURL,
+            allowed:()=>!taskAbort.signal.aborted && !turnSignal.aborted && controller!.settings.applicationAutomation.localProjectBrowser &&
+              hasScope(grant,input?'control':'structured')})
+        }
+        if (projectTab && controller!.settings.applicationAutomation.fallback) {
+          const duplicate = localProjectTab!==projectTab && (await desktopPlatform.runningApplications?.(signal))?.filter(app=>app.app===bundle).length
+          if (localProjectTab===projectTab || duplicate && duplicate>1) {
+            await authorizeCua(binding,bundle,target.url)
+            localProjectTab = projectTab
+            return local('Using the exact project window and tab through the window-bound driver.')
+          }
+        }
+        if(unavailableCua){
+          await authorizeCua(binding,bundle,target.url)
+          return local(unavailableCua)
+        }
         try{call=await nativeCua.application(owner,binding,bundle,signal,target.url,detail=>confirm('Codex computer-use approval',detail,signal))}
-        catch(error){if(error instanceof CuaUnavailable)return local(error.userMessage);throw error}
+        catch(error){
+          if(error instanceof CuaSessionStopped)stoppedCua=error
+          if(error instanceof CuaUnavailable && (!voiceOnly || controller!.settings.applicationAutomation.fallback))return local(error.userMessage)
+          throw error
+        }
         diagnostics.executionMethod=selectedMethod='Codex cua_repl.js'
         diagnostics.observationMethod='Codex native application accessibility'
         diagnostics.cursor='Codex native feedback; visibility not reported by the protocol'
         const parent=binding
-        try{return await controls.run({name,args},{target,current,call,signal,
+        const controlContext:CuaControlContext={target,current,call,signal,
           historyDestination:direction=>computerTools.historyDestination(owner,target,direction),
           resolveLink:async label=>{
             if(!target.tab || !target.url)return
@@ -1184,18 +1661,51 @@ else {
             if(observed.pid===target.pid && win && !win.minimized && !win.hidden)return win.linkDestination
           },
           allowDestination:async url=>{
-            if(!(turnScope.previewOrigin && new URL(url).origin===turnScope.previewOrigin) && !await isPublicBrowserURL(url))throw new ChatError('This destination is outside the authorized scope.')
+            if(!isProjectPage({...target,url}) && !await isPublicBrowserURL(url))throw new ChatError('This destination is outside the authorized scope.')
             await authorizeCua(parent,bundle,url)
+            if(requireScope && target.url && new URL(target.url).origin!==new URL(url).origin &&
+              !await confirm('Open a different site?', 'Open '+new URL(url).origin+' in the selected tab? The current grant covers the existing site.',signal))
+              throw new ChatError('The new site was declined.')
           },
-          confirm:detail=>confirm('Allow this computer action?',detail,signal)})}catch(error){
+          handsFreeControl:approvalMode==='full-access' && hasScope(target,'control'),
+          routineControl:requireScope && hasScope(target,'control'),
+          dispatchInput:()=>mark?.('firstInputDispatchMs'),
+          confirm:detail=>confirm('Allow this computer action?',detail,signal)}
+        try{return await controls.run({name,args},controlContext)}catch(error){
+          if(error instanceof CuaSessionStopped)stoppedCua=error
+          // The native app interface can resolve a different Chrome profile.
+          // Retry only an observation on the independently verified project tab.
+          if (projectTab && !input && controller!.settings.applicationAutomation.fallback && error instanceof ChatError &&
+              error.userMessage.includes('document seen by Codex differs from the authorized tab')) {
+            const verified = await current()
+            if (verified?.pid===target.pid && verified.window===target.window && verified.tab===target.tab && verified.url===target.url) {
+              await authorizeCua(binding,bundle,target.url)
+              localProjectTab = projectTab
+              return local('The native document differed. Using the verified project tab through the window-bound driver.')
+            }
+          }
+          if(error instanceof StaleCuaTarget && operation==='media' && controlContext.routineControl)
+            return controls.run({name,args},controlContext)
           if(error instanceof UnsupportedCuaControl)return local(error.userMessage)
           throw error
         }
       }
-      const registry=nativeActions.createTools({localChat,userText:objective,requestId:owner+':'+requestId,voiceOnly,preferredComputer,
+      const registry=nativeActions.createTools({localChat,userText:objective,requestId:owner+':'+requestId,voiceOnly,providerBound:!!chatRoute,preferredComputer,
+        authorizedRoutineComputerStep:(action,input)=>!!requireScope && !!authorizedTab && hasScope(authorizedTab,'control') && (
+          approvalMode==='full-access' && hasScope(authorizedTab,'structured') && !sensitiveComputerControl.test(String(input.label??'')) && (
+            action==='athena.browser.action' && ['click','type','scroll','choose','upload'].includes(String(input.action)) ||
+            action==='athena.desktop.clickAccessibleElement' && input.app===authorizedTab.app) ||
+          action==='athena.desktop.selectWindow' && input.selection==='current' && String(input.name).toLowerCase()===APPLICATIONS[authorizedTab.app].name.toLowerCase() ||
+          action==='athena.desktop.clickAccessibleElement' && input.app==='calculator' && authorizedTab.app===input.app && hasScope(authorizedTab,'structured') &&
+            routineCalculatorKey(objective,controls.observedCalculatorKey(authorizedTab,input.label)??String(input.label),true) ||
+          action==='athena.browser.action' && (input.action==='click' && /^(?:play|pause)(?:$|\s*(?:\(k\)|keyboard shortcut k)$)/i.test(String(input.label)) ||
+          input.action==='media' && ['play','pause'].includes(String(input.operation)) ||
+          ['type','submit-search'].includes(String(input.action)) && hasScope(authorizedTab,'structured') &&
+            controls.isObservedSearchField(authorizedTab,input.label) && containsSpokenSearchText(objective,input.text))),
         reviewComputerStep:(description,signal)=>confirm('Allow this Codex computer action?',description,signal)})
       const tools=computerTools.forTurn({
         owner:accessOwner,chatSession:voiceOnly?undefined:owner,hasUnverifiedInput:()=>controls.hasUnverifiedInput,objective,registry,check,browserTarget,listWindows,bindTarget:target=>{authorizedTab=target},
+        authorizeScope:requireScope,
         authorizeBrowserObservation:async(target,signal)=>{
           await check(signal)
           const cfg=controller!.settings
@@ -1206,7 +1716,7 @@ else {
           signal.throwIfAborted()
         },
         withTabSelection:(selection,run)=>browserScope.run({...turnScope,selection},run),
-        handsFreeSearch:()=>controller!.settings.computerUse.handsFreeBrowserSearches,
+        handsFreeSearch:()=>chatRoute ? approvalMode!=='always-ask' : !(voiceOnly && approvalMode==='always-ask') && controller!.settings.computerUse.handsFreeBrowserSearches,
         confirm,
         openWindow:async(target,text,gate,signal,grants)=>{
           const state=await listWindows(target,signal)
@@ -1215,25 +1725,73 @@ else {
           return openWindow(target,text,gate,signal,{
             application:APPLICATIONS[target].name, pid:state.pid, window:window.id,
             capture:window.captureId, tab:window.tabs?.find(item=>item.selected)?.id
-          },'codex',grants)
+          },'codex',grants,requireScope?{authorize:requireScope,check:hasScope}:undefined)
         },
-        openProjectPreview:project?async(url,signal)=>{
+        canReopenProjectPreview:(target,url)=>approvalMode==='full-access' && !!target.tab && !!target.url && URL.canParse(target.url) &&
+          new URL(target.url).origin===new URL(url).origin && hasScope(target,'control'),
+        openProjectPreview:project?async(url,signal,selected)=>{
           const preview=new URL(url)
-          if(preview.protocol!=='http:' || !['localhost','127.0.0.1','[::1]'].includes(preview.hostname) || Number(preview.port)<1024 || !preview.port || preview.username || preview.password)
+          if(!isProjectPreviewAddress(preview) || preview.search || preview.hash)
             throw new ChatError('Choose an unprivileged loopback port for this development server.')
           turnScope.previewOrigin=preview.origin
           try {
-            const result=await voiceBrowser!.run({action:'window',operation:'navigate',url},signal,'Use the existing browser')
+            let projectTab:import('./desktop/existingBrowser').ProjectBrowserTab|undefined
+            if (chatRoute && binding) {
+              const target = selected ?? await browserTarget(signal)
+              if (!target) throw new ChatError('Select the browser window for this project preview.')
+              await authorizeCua(binding,APPLICATIONS[target.app].bundleId,url)
+              if(process.platform==='darwin' && controller!.settings.applicationAutomation.localProjectBrowser &&
+                 target.app==='chrome' && target.tab && target.url && URL.canParse(target.url) && new URL(target.url).origin===preview.origin){
+                projectTab={app:'chrome',pid:target.pid,window:target.window,tab:target.tab,url:target.url,capture:target.capture,
+                  allowed:()=>!signal.aborted && !!scopedBinding() && originalEpoch===deviceEpoch && controller!.settings.applicationAutomation.localProjectBrowser}
+              }
+            }
+            const result=await voiceBrowser!.run({action:'window',operation:'navigate',url},signal,projectTab?objective:'Use the existing browser',projectTab)
             if(!result.ok)turnScope.previewOrigin=undefined
+            if (chatRoute && chatPreview && result.ok && result.verified===true) {
+              const pin = await browserTarget(signal)
+              if (pin?.url===url && pin.tab && pin.capture) {
+                chatPreview.bind(pin, () => !taskAbort.signal.aborted && !turnSignal.aborted && !!chatRoute.identity() && turnScope.previewOrigin===preview.origin)
+                taskPreview.target({pid:pin.pid,captureId:pin.capture,application:APPLICATIONS[pin.app].name,background:!pin.focused},'Project preview',stopPreviewTask)
+              }
+            }
             return result
           } catch(error){turnScope.previewOrigin=undefined;throw error}
         }:undefined,
       })
-      tools.bindComputerTurn=(turn,denied)=>{binding=turn;cuaDenied=denied}
+      tools.prepareComputerTurn=async(turn,signal)=>{
+        await check(signal)
+        try {
+          if(process.platform!=='darwin')throw new CuaUnavailable('The scoped cua_repl application adapter is currently available on macOS.')
+          await nativeCua.check(owner,turn,signal)
+          return 'The native cua_repl.js registration is verified for these scoped controls.'
+        } catch(error) {
+          signal.throwIfAborted()
+          if(!(error instanceof CuaUnavailable) || !controller!.settings.applicationAutomation.fallback)throw error
+          unavailableCua=error.userMessage
+          return 'Native cua_repl is unavailable. Use the same registered controls through Athena’s authorized local driver. '+unavailableCua
+        }
+      }
+      tools.canRunLocalPlayback=thread=>{
+        const target=computerTools.previousBrowser(owner)
+        return process.platform==='darwin' && !!requireScope && !!target && !!voiceAccount && !!voiceModel &&
+          voiceAuthorization.has({owner,thread,account:voiceAccount,model:voiceModel},target,'control')
+      }
+      // The voice planner deliberately hides the raw plugin. The verified,
+      // separate tool registration still enforces the effective Codex policy.
+      tools.bindComputerTurn=(turn,denied)=>{binding=turn;cuaDenied=denied && !voiceOnly}
       const dispose=tools.dispose
+      let disposed = false
       tools.dispose=()=>{
+        if (chatRoute && disposed) return
+        disposed = true
+        activeChatComputers.delete(revokeChat)
+        covered?.forget(requestId)
+        if (chatPreview) chatPreview.finish(!latestFailure && !taskAbort.signal.aborted && !turnSignal.aborted)
+        else preview.finishFor(requestId,!latestFailure && !taskAbort.signal.aborted)
+        taskAbort.abort()
         turnScope.clearGrant?.()
-        if(!voiceOnly)voiceBrowser?.forgetBackground(accessOwner)
+        if(!voiceOnly && !chatRoute)voiceBrowser?.forgetBackground(accessOwner)
         const result=dispose?.()
         return result
       }
@@ -1241,9 +1799,34 @@ else {
       // The stdio listener was created outside the background chat's async
       // context. Restore the originating conversation before any registry call.
       const runInOrigin=AsyncLocalStorage.snapshot()
+      let calculationReceipt:string|undefined
+      let lastYouTubeSearch:{key:string;receipt:Promise<string>}|undefined
+      const windowResults:string[]=[],windowActions:string[]=[]
+      const existingResults=tools.verifiedResults,existingActions=tools.verifiedActions,existingObservations=tools.hasObservation,existingSearch=tools.verifiedSearchSubmission
+      let windowSearch=false
+      tools.verifiedResults=()=>[...existingResults(),...windowResults]
+      tools.verifiedActions=()=>[...existingActions(),...windowActions]
+      tools.hasObservation=()=>!!windowResults.length || existingObservations()
+      tools.verifiedSearchSubmission=()=>windowSearch || existingSearch?.()===true
+      let coveredImage:{raw:string;url:string}|undefined
+      const formatOutput=tools.formatOutput
+      tools.formatOutput=raw=>{
+        if(!coveredImage || coveredImage.raw!==raw)return formatOutput?.(raw)
+        const url=coveredImage.url;coveredImage=undefined
+        return [{type:'input_text',text:raw},{type:'input_image',image_url:url,detail:'high'}]
+      }
+      if(covered && controller!.settings.computerUse.backgroundControl){
+        for(const name of ['target_window','youtube_window','calculate_in_window'] as const)tools.definitions.push({name,description:realtimeTools[name].description,parameters:functionParameters(realtimeTools[name].schema)})
+        tools.policy='For a YouTube request in Chrome, prefer youtube_window. For Calculator arithmetic use calculate_in_window. For other supported background apps use target_window. Follow up on the verified state and complete each requested step. '+(tools.policy??'')
+        if(requestsBackgroundOnly(objective))tools.policy='Keep the current foreground application and pointer undisturbed. Use target_window for native controls or youtube_window for the existing Chrome session. Use the verified window evidence when answering.'
+        const voiceCommand=voiceOnly && voiceBrowser && youtubeVoiceCommand(objective,voiceBrowser.hasYouTube(owner))
+        if(voiceCommand)tools.policy='Use youtube_window with '+JSON.stringify(voiceCommand)+' for the requested YouTube step. It locates the Chrome tab, observes its controls, and verifies the result. Preserve any requested background focus and complete any remaining steps using current observations.'
+      }
+      const stopPreviewTask=()=>{taskAbort.abort();if(voiceOnly)codexVoice.cancel();else if(chatRoute)chat?.stopSession(chatRoute.id,'Stopped from the computer-use preview.')}
       let latestFailure:string|undefined
       tools.lastFailure=()=>latestFailure
       tools.execute=(name,input,signal)=>runInOrigin(()=>browserScope.run(turnScope,async()=>{
+        signal=AbortSignal.any([signal,turnSignal,taskAbort.signal])
         const started=Date.now()
         selectedMethod=undefined;fallbackReason=undefined
         const painted=new Set<string>()
@@ -1252,7 +1835,100 @@ else {
         let reason:string|undefined
         let errorCode:string|undefined
         try {
-          const run=()=>toolDialogs.run(dialogs,()=>execute(name,input,signal))
+          const perform=()=>taskPreview.run(requestId,()=>toolDialogs.run(dialogs,async()=>{
+            if (chatRoute) {
+              await check(signal)
+              if (cuaDenied && name !== 'athena_stop_automation') throw new ChatError('Computer use is disabled for this thread.')
+              chatCallId = randomUUID()
+              const source = chat!.getSession(chatRoute.id)
+              if (name !== 'athena_stop_automation' && (!source || !wantsChatTools(source,objective)))
+                throw new ChatError('This request has no visual computer-use target. Name the application or browser task to begin.')
+              if (name==='athena_stop_automation') {
+                const receipt = await execute(name,input,signal)
+                chatPreview?.close()
+                taskAbort.abort()
+                return receipt
+              }
+            }
+            if(covered && (!chatRoute || !calculationReceipt) && controller!.settings.computerUse.backgroundControl && calculatorRequest(objective) &&
+              /^(?:athena_desktop_(?:open_application|inspect_accessible_ui|click_accessible_element|select_window)|target_window)$/.test(name)){
+              name='calculate_in_window';input={}
+            }
+            if (chatRoute && covered && controller!.settings.computerUse.backgroundControl && name==='athena_desktop_open_application' &&
+                (input as {app?:unknown} | null)?.app==='chrome' && /\b(?:search|play|open|visit|navigate to)\s+(?:on\s+)?youtube\b/i.test(objective) &&
+                !/\b(?:do not|don't|without|instead of|safari|firefox|edge)\b/i.test(objective)) {
+              name='youtube_window';input={action:'open'}
+            }
+            const youtubeCommand=!chatRoute && name==='athena_browser_action' && covered && controller!.settings.computerUse.backgroundControl && voiceBrowser
+              ?youtubeBrowserStep(objective,voiceBrowser.hasYouTube(owner),input):undefined
+            if(youtubeCommand){name='youtube_window';input=youtubeCommand}
+            if(requestsBackgroundOnly(objective) && !['target_window','youtube_window','calculate_in_window','athena_stop_automation','athena_list_windows','athena_desktop_running_apps'].includes(name) && tools.definitions.some(t=>t.name===name))
+              throw new ChatError('The user wants foreground focus preserved. Use target_window for supported native controls or the scoped background browser function.')
+            if(!['target_window','youtube_window','calculate_in_window'].includes(name) || !covered)return execute(name,input,signal)
+            await check(signal)
+            if(cuaDenied)throw new ChatError('Computer use is disabled for this thread.')
+            if(!controller!.settings.computerUse.backgroundControl)throw new ChatError('Background control is disabled.')
+            const app=name==='youtube_window'?'chrome':name==='calculate_in_window'?'calculator':await covered.resolve(realtimeTools.target_window.schema.parse(input).app,signal)
+            if(binding)await authorizeCua(binding,typeof app==='string'?APPLICATIONS[app].bundleId:app.bundleId!,name==='youtube_window'?'https://www.youtube.com/':undefined)
+            const authorize:import('./desktop/coveredWindow').CoveredAuthorize=async(target,scopes,revalidate)=>{
+              if(requireScope)return requireScope(target,scopes,signal,revalidate,name==='youtube_window')
+              const account=voiceAccount??chatGPT.selectedAccountId(),model=voiceModel??localChat.current().config.model
+              const thread=approvalMode==='always-ask' || !account || !model?requestId:binding?.threadId??requestId
+              const context={owner,thread,account:account??requestId,model:model??'Codex'}
+              const consent=(req:VoiceComputerConsent,scopeSignal:AbortSignal)=>showApproval(scopeSignal,()=>{
+                toolDialogs.getStore()?.push('scoped authorization')
+                return showVoiceComputerConsent(approvalParent(),req,scopeSignal)
+              })
+              await scopedConsent.run(consent,()=>voiceAuthorization.require(context,target,scopes,signal,revalidate))
+              await check(signal)
+              if(!await revalidate())throw new ChatError('The authorized window changed.')
+            }
+            if(name==='calculate_in_window'){
+              if(calculationReceipt)return calculationReceipt
+              // A malformed model argument has not dispatched a key. When the
+              // user's exact arithmetic is known, the shared keypad parser owns it.
+              const expression=chatRoute && !calculatorRequest(objective) ? realtimeTools.calculate_in_window.schema.parse(input).expression : undefined
+              calculationReceipt=JSON.stringify({ok:false,message:'A Calculator operation was already started. Inspect its result before repeating it.'})
+              const result=await covered.calculate(requestId,objective,signal,authorize,stopPreviewTask,chatRoute ? expression : realtimeTools.calculate_in_window.schema.parse(input).expression)
+              windowResults.push(result.message);windowActions.push(result.message)
+              selectedMethod='Window-targeted Calculator keypad';calculationReceipt=JSON.stringify(result);return calculationReceipt
+            }
+            if(name==='youtube_window'){
+              const command=realtimeTools.youtube_window.schema.parse(input)
+              const runYouTube=async(step=command,expectedQuery?:string)=>{
+                const result=await voiceBrowser!.operateYouTube(owner,step,objective,signal,authorize,taskPreview,stopPreviewTask)
+                selectedMethod='Window-targeted Chrome'
+                if(expectedQuery && (!result.verified || !('query' in result) || result.query!==expectedQuery))
+                  return JSON.stringify({ok:false,verified:false,message:'The selected tab does not show the previous search. Inspect it before continuing.'})
+                if(result.verified){windowResults.push(result.message);if(!['inspect','suggestions'].includes(step.action))windowActions.push(result.message)
+                  if(['search','play-topic','back'].includes(step.action))windowSearch=true}
+                return JSON.stringify(result)
+              }
+              if(command.action==='search'){
+                const key=JSON.stringify([command.topic,command.genre,command.newTab??false])
+                if(lastYouTubeSearch?.key===key){
+                  await lastYouTubeSearch.receipt
+                  return runYouTube({action:'inspect'},command.topic)
+                }
+                const receipt=runYouTube()
+                lastYouTubeSearch={key,receipt}
+                return receipt
+              }
+              if(command.action!=='inspect' && command.action!=='suggestions')lastYouTubeSearch=undefined
+              return runYouTube()
+            }
+            const result=await covered.run(requestId,input,objective,signal,authorize,stopPreviewTask)
+            selectedMethod='Window-targeted native Accessibility'
+            const {image,...receipt}=result,raw=JSON.stringify(receipt)
+            if(result.verified){
+              const display=result.controls?.filter(c=>c.role==='AXStaticText' && c.value).map(c=>c.value).join(' ').slice(-160)
+              const evidence=[result.message??'Observed the selected window.',display].filter(Boolean).join(' ')
+              windowResults.push(evidence);if(result.inputIssued)windowActions.push(evidence)
+            }
+            if(image)coveredImage={raw,url:image}
+            return raw
+          }))
+          const run = () => chatPreview ? chatPreviews.scope.run(chatPreview, perform) : perform()
           const result=interactionOverlay ? await interactionOverlay.reportTo(value=>painted.add(value),run,requestId) : await run()
           const receipt=JSON.parse(result)
           if(receipt.ok===true)status='completed'
@@ -1272,12 +1948,19 @@ else {
           // Only tool identifiers and renderer acknowledgments are recorded.
           // Page text, captured images, arguments and successful receipts stay out of the audit.
           void automationAudit.record({actionId:'athena.codex.computerTool',permission:'computerUse',status,durationMs:Date.now()-started,
-            diagnostics:{taskId:requestId,sessionId:owner,provider:'Codex App Server',model:voiceModel??localChat.current().config.model??'Codex',
+            diagnostics:{taskId:requestId,sessionId:owner,provider:chatRoute?.provider??'Codex App Server',model:voiceModel??localChat.current().config.model??'Codex',
               requestedAction:name,executionMethod:selectedMethod??'Local computer tool',...(fallbackReason?{fallbackReason:String(fallbackReason)}:{} as Record<string,string>),approvalDialogs:dialogs.length?dialogs.join(', '):'None',cursor:selectedMethod==='Codex cua_repl.js'?'Native Codex cursor; visibility unreported':[...painted].join(' · ') || 'No target feedback painted',
               verification:status==='completed'?'Local tool returned success':'Unverified',...(reason?{failureReason:reason}:{}),...(errorCode?{errorCode}:{})}
           }).catch(()=>log('automation.audit_write_failed'))
         }
       }))
+      if (chatRoute) {
+        activeChatComputers.add(revokeChat)
+        if(project && controller!.settings.applicationAutomation.localProjectBrowser)
+          tools.policy='For a local project in Chrome, use the registered browser control for inspection, clicks, form entry and verification. A successful background inspection can be followed by a browser action on the same tab. Athena displays the live preview automatically when enabled. '+(tools.policy ?? '')
+        tools.policy = 'For visual work use Athena’s registered computer tools. Prefer youtube_window for Chrome YouTube playback and search, calculate_in_window for Calculator and target_window for other supported background windows. Perform each requested step with the observed target and verify its receipt. When the user already has the project open, inspect the selected tab with cua_browser and preserve its current route and form state. Use athena_open_project_preview when the user wants to open a local project URL. '+(tools.policy ?? '')
+        turnSignal.addEventListener('abort', () => { void tools.dispose?.() }, {once:true})
+      }
       return tools
     }
     let voiceTask:AutomationEngineStatus['task']
@@ -1287,12 +1970,16 @@ else {
       selection:async()=>{
         if(!unifiedAccounts.isEnabled({provider:'subscription',accountId:'codex-local'}))throw new ChatError('Enable the Codex subscription account in AI settings.')
         const status=await codexCLI.status(),model=controller!.settings.applicationAutomation.model
-        if(!status.authenticated || !status.identity)throw new ChatError(status.message)
+        if(!status.authenticated || !status.identity || status.modelCatalog !== 'verified')throw new ChatError(status.message)
         if(!status.models.some(item=>item.id===model))throw new ChatError('The selected automation model is unavailable in your Codex account.')
         return {model,identity:status.identity}
       },
-      tools:ctx=>makeComputerTurn(ctx.owner,ctx.objective,ctx.requestId,true,ctx.signal,false,ctx.check,ctx.model),
-      forget:owner=>{nativeCua.forget(owner);computerTools.forget(owner);voiceBrowser?.forgetBackground(owner)},
+      tools:ctx=>makeComputerTurn(ctx.owner,ctx.objective,ctx.requestId,true,ctx.signal,false,ctx.check,ctx.model,ctx.identity,ctx.mark),
+      timing:(requestId,diagnostics)=>{
+        void automationAudit.record({actionId:'athena.voice.latency',permission:'computerUse',status:'completed',
+          diagnostics:{taskId:requestId,...diagnostics}}).catch(()=>log('automation.audit_write_failed'))
+      },
+      forget:owner=>{voiceAuthorization.revoke(owner);nativeCua.forget(owner);computerTools.forget(owner);voiceBrowser?.forgetBackground(owner)},
       onControl:(id,action)=>{
         if(voiceTask?.id!==id)return
         voiceTask.paused=action==='pause'
@@ -1301,6 +1988,7 @@ else {
       },
       announce:event=>{
         const running=event.phase==='running'
+        controller?.setComputerUseActive(event.id,running)
         const paused=voiceTask?.id===event.id && voiceTask.paused
         voiceTask=running?{id:event.id,action:event.message,engine:'Codex',model:event.model,started:event.started,paused:!!paused,steps:event.verifiedSteps}:undefined
         if(running && !paused)interactionOverlay?.setTaskStatus(event.id,'Working on your voice request')
@@ -1333,10 +2021,22 @@ else {
     })
     companionContext.setVoiceProjectSource(signal => context.voiceProjectTools(signal, companion!, () => controller!.settings.automationPermissions))
     companionContext.setNativeActions((_session, userText, requestId, voiceOnly) => nativeActions.createTools({ localChat: companion!, userText, requestId, voiceOnly }))
-    context.setNativeActions((_session,userText,requestId,voiceOnly)=>nativeActions.createTools({localChat:chat!,userText,requestId,voiceOnly}))
-    athenaChatContext.setNativeActions((_session, userText, requestId, voiceOnly) => nativeActions.createTools({ localChat: athenaChat!, userText, requestId, voiceOnly }))
+    context.setChatComputerTools({matches:wantsChatTools, create:makeChatComputerTurn})
+    context.setNativeActions((_session,userText,requestId,voiceOnly)=>nativeActions.createTools({localChat:chat!,userText,requestId,voiceOnly,providerBound:!voiceOnly}))
+    athenaChatContext.setNativeActions((_session, userText, requestId, voiceOnly) => nativeActions.createTools({ localChat: athenaChat!, userText, requestId, voiceOnly, providerBound:!voiceOnly }))
     const localTranscription = new LocalWhisperTranscription(() => controller!.settings)
     meetings = new MeetingService({ windows: controller.windows, root: join(app.getPath('userData'), 'meetings'), transcriber: localTranscription, artifacts,
+      floatingOwner:()=>'floating:'+companion!.current().id,
+      presentationAllowed:bundle=>permissions.isCapabilityAllowed('screenCapture') && controller!.settings.automationPermissions.screenObservation && !controller!.settings.computerUse.blockedApps.includes(bundle),
+      showPrivateReply:()=>{
+        if(!controller||controller.windows.panel.isDestroyed())return
+        controller.panelMode='meeting-reply'
+        controller.broadcast()
+        controller.windows.positionPanel()
+        controller.windows.panel.showInactive()
+      },
+      defaultLocalModel:()=>controller!.settings.localAI.model,microphoneAllowed:()=>permissions.isCapabilityAllowed('microphone'),
+      credential:()=>ai.mediaCredential(), historyCipher:process.platform==='darwin'?voiceHistoryCipher(credentialEntry('com.athena.companion.meeting-history',createHash('sha256').update(app.getPath('userData')).digest('hex')),{open:()=>{throw new Error('Invalid encrypted meeting record.')}}):undefined,
       offline: () => controller!.settings.strictOffline, filesAllowed: () => permissions.isCapabilityAllowed('personalFiles'),
       models: async () => {
         const list: Array<{ id: string; provider: 'local' | 'subscription' | 'cloud' | 'claude-api'; vision: boolean }> = []
@@ -1356,6 +2056,8 @@ else {
       },
     })
     await meetings.initialize()
+    if (quitting) return
+    controller.windows.control.webContents.on('render-process-gone',()=>{void meetings?.interrupt('Meeting Awareness paused because its control window closed.')})
 
     voice = new VoiceController(new RoutedTranscription(() => onlineContextSettings(controller!.settings),
       new OpenAITranscriptionService(async () => (await ai.getActiveConfiguration(chat!.current().config.model)).apiKey), localTranscription), {
@@ -1421,7 +2123,115 @@ else {
         securityOrigin: 'securityOrigin' in details ? details.securityOrigin : undefined })
       callback(mediaAllowed(contents, permission, context, 'mediaTypes' in details ? details.mediaTypes ?? [] : []))
     })
-    closeLiveVoice = registerIPC(controller, ai, chat, permissions, context, voice, speech, applications, ollama, localVoice, chatGPT, handsFree, desktopActions, claudeAPI, cursorACP, slashCommands, webSearch, codexCLI, { chat: companion, context: companionContext }, {
+    const realtimeDesktop=createRealtimeDesktop({
+      recordFunction:(request,call,durationMs,{status,receipt,error})=>{
+        if(call.name==='refresh_window')return
+        const diagnostics:Record<string,string>={sessionId:request,turnId:call.turn,callId:call.callId,tool:call.name,
+          model:'gpt-realtime-2.1',executionMethod:'Realtime native function',verification:receipt?.verification??'unverified'}
+        const operation=call.arguments.operation??call.arguments.action
+        if(typeof operation==='string' && ['inspect','observe','press','select','text','read','navigate','new-tab','submit-search','first-video','video-result','back','forward','play','pause','click','scroll-up','scroll-down','scroll'].includes(operation))
+          diagnostics.operation=operation
+        if(receipt?.desktopGoal)diagnostics.executor=receipt.desktopGoal
+        if(receipt?.goalAction)diagnostics.executedOperation=receipt.goalAction
+        if(receipt?.desktopGoal && receipt.verification==='failed'){
+          try{
+            const outcome=JSON.parse(receipt.output)
+            if(typeof outcome.message==='string')diagnostics.result=safeAutomationDiagnostic(outcome.message)
+          }catch{/* A non-JSON receipt carries no user-facing diagnostic. */}
+        }
+        if(error)diagnostics.result=error instanceof ChatError?safeAutomationDiagnostic(error.userMessage):error.name==='ZodError'?'Invalid tool arguments': 'Desktop tool failed'
+        for(const [key,time] of Object.entries(receipt?.timing??{}))diagnostics[key]=String(time)
+        if(receipt?.cursor)diagnostics.cursor=receipt.cursor
+        void automationAudit.record({actionId:'athena.voice.realtimeFunction',permission:'computerUse',status,durationMs,diagnostics}).catch(()=>log('automation.audit_write_failed'))
+      },
+      visualOperation:(id,status)=>{
+        controller?.setComputerUseActive(id,status==='running')
+        controller?.coreActivity.update(id,1,true,status==='running'?undefined:status==='verified'?'complete':status==='failed'?'failed':'cancelled')
+      },
+      recordUsage:(account,request,id,u)=>{
+        const now=Date.now(),cached=u.input_token_details.cached_tokens_details
+        usageLedger.forAccount('openai-api',account)({id:request+id,responseId:id,conversationId:request,executionId:request,
+          model:u.transcription?'gpt-4o-mini-transcribe':'gpt-realtime-2.1',timestamp:now,updatedAt:now,status:'completed',source:'openai-response',requestCount:1,
+          inputTokens:u.input_tokens??null,outputTokens:u.output_tokens??null,cachedInputTokens:cached?(cached.text_tokens??0)+(cached.audio_tokens??0)+(cached.image_tokens??0):0,
+          realtimeUsage:u,estimatedUSD:realtimeCost(u),
+          reasoningTokens:null,totalTokens:u.input_tokens!==undefined && u.output_tokens!==undefined?u.input_tokens+u.output_tokens:null})
+      },
+      preview:(target,activity)=>preview.target(target,activity,()=>{realtimeDesktop.cancel();controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped)}),
+      previewControl:action=>{if(action==='show')preview.show();return preview.status},
+      continuesCalculator:owner=>covered?.continuesCalculation(owner)===true,
+      continuesYouTube:owner=>voiceBrowser?.hasYouTube(owner)===true,
+      calculate:covered?(owner,speech,signal,authorize,expression)=>covered.calculate(owner,speech,signal,authorize,()=>{realtimeDesktop.cancel();controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped)},expression):undefined,
+      youtube:process.platform==='darwin'?(owner,args,speech,signal,authorize,checkpoint)=>voiceBrowser!.operateYouTube(owner,args,speech,signal,authorize,preview,()=>{realtimeDesktop.cancel();controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped)},checkpoint):undefined,
+      covered:covered?(owner,args,speech,signal,authorize)=>covered.run(owner,args,speech,signal,authorize,()=>{realtimeDesktop.cancel();controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped)}):undefined,
+      settings:()=>controller!.settings,registry:nativeActions,chat:companion!,desktop:desktopActions!,overlay:interactionOverlay!,
+      available:()=>!voiceDesktopLocked && !controller!.settings.strictOffline && controller!.settings.computerUse.voice &&
+        controller!.settings.computerUse.enabled,
+      canDetectApp:canObserveForeground,
+      canInspect:()=>canObserveForeground() && controller!.settings.automationPermissions.desktopUIInteraction && permissions.isCapabilityAllowed('accessibilityControl'),
+      canCapture:()=>controller!.settings.computerUse.vision && controller!.settings.automationPermissions.screenObservation && permissions.isCapabilityAllowed('screenCapture'),
+      foreground:async signal=>(await foreground(signal))?.id,workspace:(id,req,s)=>desktopPlatform.workspace(id,req,s),
+      inspectPage:(id,signal)=>desktopPlatform.browserPage(id,{action:'inspect'},signal),
+      capture:capturePlatform, authorization:voiceAuthorization,
+      browser:(owner,selection,objective,args,signal,authorizedControl,resolvedSearch)=>browserScope.run({owner,selection,objective,voice:true,requireExactPage:true,authorizedControl,resolvedSearch},
+        ()=>voiceBrowser!.run(args,signal,objective)),
+      backgroundSearch:async(owner,intent,account,signal,check)=>{
+        const binding={owner,thread:owner,account,model:'gpt-realtime-2.1'}
+        const active=()=>{
+          check()
+          const cfg=controller!.settings
+          if(process.platform!=='darwin' || !canObserveForeground() || !permissions.isCapabilityAllowed('accessibilityControl') ||
+            !cfg.automationPermissions.browserInteraction || !cfg.automationPermissions.browserAccess ||
+            !cfg.webAccess.webSearchEnabled || !cfg.computerUse.input || !cfg.computerUse.handsFreeBrowserSearches ||
+            cfg.computerUse.approvalMode!=='full-access')throw new ChatError('Background browser search permission is unavailable.')
+        }
+        const scope:BrowserTurnScope={owner,objective:intent.requestText,voice:true,requireExactPage:true,requireBackground:true}
+        return browserScope.run(scope,async()=>{
+          active()
+          try{
+            const pin=await voiceBrowser!.initialSearchTarget(intent.browser,intent.search.destination,signal)
+            if(!pin)throw new ChatError('Open one visible window for the requested browser and site, then try from another non-browser app.')
+            scope.selection=pin
+            scope.authorizedControl=fresh=>{
+              active()
+              return fresh.app===pin.app && fresh.pid===pin.pid && fresh.window===pin.window && fresh.tab===pin.tab && fresh.url===pin.url &&
+                voiceAuthorization.has(binding,pin,'control')
+            }
+            const same=async()=>{
+              active()
+              const verified=workspaceStateSchema.parse(await desktopPlatform.workspace(pin.app,{operation:'observe',pid:pin.pid,details:true,tabs:true},signal))
+              const win=verified.windows.find(w=>w.id===pin.window && w.captureId===pin.capture && !w.hidden && !w.minimized)
+              active()
+              return verified.running && !verified.focused && verified.pid===pin.pid && !!win &&
+                win.tabs?.filter(t=>t.selected).length===1 && win.tabs.some(t=>t.selected && t.id===pin.tab)
+            }
+            await voiceAuthorization.require(binding,pin,['control'],signal,same)
+            const recheck=async()=>{
+              if(!await same() || !await voiceBrowser!.backgroundTarget(signal) || !voiceAuthorization.has(binding,pin,'control'))
+                throw new ChatError('The background browser or its permission changed. No additional action was sent.')
+            }
+            return await submitRealtimeSearch(args=>voiceBrowser!.run(args,signal,intent.requestText),{action:'submit-search',text:intent.search.query},recheck)
+          }finally{
+            voiceBrowser!.forgetBackground(owner)
+            voiceAuthorization.revoke(owner)
+          }
+        })
+      },
+      consent:(run,choice)=>scopedConsent.run((req,s)=>choice && !s.aborted && req.model==='gpt-realtime-2.1' && voiceComputerTargetKey(req.target)===choice.key
+        ? Promise.resolve(choice.scopes) : showApproval(s,()=>showVoiceComputerConsent(approvalParent(),req,s)),run),
+      confirm:(description,s)=>confirmVoiceOperation({title:'Authorize this control',description},s),
+      selectWindow:(labels,requested,signal)=>showApproval(signal,()=>showWindowConsent(approvalParent(),{
+        model:'gpt-realtime-2.1',requested,timeoutMinutes:controller!.settings.computerUse.authorizationMinutes,
+      },signal,labels,true)),
+    })
+    const realtimeExecute=realtimeDesktop.execute
+    realtimeDesktop.execute=(request,account,call,signal,valid)=>preview.run(request,async()=>{
+      try{const result=await realtimeExecute(request,account,call,signal,valid)
+        preview.finishFor(request,result.verification!=='failed');return result
+      }catch(error){preview.finishFor(request,false);throw error}
+    })
+    const endRealtime=realtimeDesktop.end
+    realtimeDesktop.end=request=>{covered?.forget(request);voiceBrowser?.forgetYouTube(request);preview.finishFor(request,false);endRealtime(request)}
+    closeLiveVoice = registerIPC(controller, ai, chat, permissions, context, voice, speech, applications, ollama, localVoice, chatGPT, handsFree, desktopActions, claudeAPI, cursorACP, slashCommands, webSearch, codexCLI, { chat: companion, context: companionContext, hasMeetingIntent:text=>!!meetings?.voiceIntent(text,'floating:'+companion!.current().id) }, {
       chat: athenaChat, context: athenaChatContext, commands: athenaChatCommands,
       focus: (active, sessionId) => {
         if (sessionId !== athenaChat!.current().id) return false
@@ -1434,6 +2244,12 @@ else {
         return true
       },
     }, academy, academyIntegrations, academyStudio, localTranscription, academyTraining, copilot, antigravityACP, antigravityGeneralWorkspace, thirdPartyInference, unifiedAccounts, providerUsage, audioDevices, async action=>{
+      if(action==='show-preview')preview.show()
+      if(action==='revoke-authorization'||action==='revoke-device'||action==='restart-service'){
+        resetChatAuthorization()
+        deviceEpoch++;voiceBrowser?.forgetYouTube();realtimeDesktop.cancel();voiceAuthorization.revoke();computerTools.clearChatGrants();codexVoice.cancel();applicationAutomation.stop();covered?.forget();preview.dispose();interactionOverlay?.hide()
+        if(action==='revoke-device')controller!.updateSettings({computerUse:{...controller!.settings.computerUse,enabled:false}})
+      }
       if(typeof action==='object'){
         if(!codexVoice.control(action.taskId,action.action))applicationAutomation.control(action)
       }
@@ -1442,11 +2258,26 @@ else {
         const cfg=controller!.settings.applicationAutomation
         if(cfg.engine==='codex' && action==='status'){
           const subscription=await codexCLI.status(true)
-          codexConnection={connected:subscription.authenticated,model:cfg.model,available:subscription.models.some(m=>m.id===cfg.model),version:subscription.version}
+          const connected=subscription.authenticated, available=subscription.models.some(m=>m.id===cfg.model)
+          codexConnection={connected,model:cfg.model,available,version:subscription.version,cua:'unverified'}
+          if(connected && available){
+            const owner='settings-cua-check'
+            try {
+              if(process.platform!=='darwin')throw new CuaUnavailable('The native application adapter is available on macOS.')
+              const {rpc}=await codexCLI.connection()
+              await mkdir(codexVoiceCwd,{recursive:true,mode:0o700})
+              const cwd=await realpath(codexVoiceCwd)
+              await nativeCua.check(owner,{rpc,threadId:owner,turnId:'',cwd},AbortSignal.timeout(12_000))
+              codexConnection.cua='ready'
+            } catch(error) {
+              codexConnection.cua=error instanceof CuaPolicyDenied?'blocked':'unavailable'
+              codexConnection.detail=error instanceof CuaPolicyDenied || error instanceof CuaUnavailable ? error.userMessage : 'Could not verify cua_repl registration on the local Codex App Server.'
+            } finally { nativeCua.forget(owner) }
+          }
         }
-        return {...stored,task:voiceTask??stored.task,codex:cfg.engine==='codex' && codexConnection?.model===cfg.model?codexConnection:undefined}
+        return {...stored,device:{name:hostname(),connected:controller!.settings.computerUse.enabled,background:!!covered && controller!.settings.computerUse.backgroundControl,accessibility:permissions.getPermissionStatus('accessibilityControl').osStatus==='allowed',screen:permissions.getPermissionStatus('screenCapture').osStatus==='allowed',chromeAutomation:desktopPlatform instanceof MacOSDesktopPlatform?await desktopPlatform.chromeAutomationStatus():undefined,locked:voiceDesktopLocked,activity:preview.status.activity},task:voiceTask??stored.task,codex:cfg.engine==='codex' && codexConnection?.model===cfg.model?codexConnection:undefined,authorization:voiceAuthorization.status()}
       }
-      if(action==='activity' || typeof action==='object')return {browser:voiceBrowser?.status() ?? 'Browser unavailable',locked:voiceDesktopLocked,recent:[],automation:await automationStatus()}
+      if(action==='activity' || action==='revoke-authorization' || action==='revoke-device' || action==='restart-service' || action==='show-preview' || typeof action==='object')return {browser:voiceBrowser?.status() ?? 'Browser unavailable',locked:voiceDesktopLocked,recent:[],automation:await automationStatus()}
       let test
       const checks:NonNullable<import('../../shared/automation').ComputerUseStatus['checks']>=[]
       await voiceBrowser?.refresh(AbortSignal.timeout(8000)).catch(error=>checks.push({name:'Existing browser',status:'failed',message:error instanceof ChatError?error.userMessage:'Browser inspection failed.'}))
@@ -1474,7 +2305,17 @@ else {
       const installed=permissions.isCapabilityAllowed('applicationDetection') && !voiceDesktopLocked
         ? (await installedApps.list(AbortSignal.timeout(6500)).catch(()=>[])).map(({key,name})=>({key,name})) : []
       return {installed,browser:voiceBrowser?.status() ?? 'Browser unavailable',locked:voiceDesktopLocked,recent:await automationAudit.recent(),automation:await automationStatus(),test,checks}
-    },codexVoice)
+    },codexVoice, command => authorizedApplications.run(command),realtimeDesktop)
+    let publishedCodexState = ''
+    codexCLI.onStatus(status => {
+      if (status.phase !== 'checking') {
+        const signature = JSON.stringify([status.phase, status.version, status.identity, status.plan, status.models, status.failureCode])
+        if (signature !== publishedCodexState) { publishedCodexState = signature; unifiedAccounts.invalidate() }
+      }
+      const window = controller?.windows.control
+      if (window && !window.isDestroyed()) window.webContents.send(IPC.codexCLIStatusChanged, status)
+    })
+    if (!controller.settings.strictOffline && chatProvider(chat.current()) === 'subscription') void codexCLI.status()
     controller.windows.panel.on('hide', () => voice?.cancel('Voice input cancelled because the floating panel was hidden.'))
     controller.windows.panel.webContents.on('render-process-gone', () => { voice?.cancel(); speech?.stop() })
     controller.windows.control.webContents.on('render-process-gone', () => { voice?.cancel(); if (athenaChatVisible) { athenaChatVisible = false; reconcileLocalActivity() } })
@@ -1488,7 +2329,7 @@ else {
     powerMonitor.on('on-battery', () => controller?.broadcast())
     powerMonitor.on('on-ac', () => controller?.broadcast())
     voiceDesktopLocked=powerMonitor.getSystemIdleState(1)==='locked'
-    const pauseDesktop = () => { computerTools.clearChatGrants(); codexVoice.end(); interactionOverlay?.hide(); voiceDesktopLocked = true; controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped); companion?.cancelHandsFreeReply(); athenaChat?.cancelHandsFreeReply(); voiceBrowser?.reconcile() }
+    const pauseDesktop = () => { resetChatAuthorization();void meetings?.interrupt('Meeting Awareness paused when the Mac locked or slept.');deviceEpoch++;voiceBrowser?.forgetYouTube();covered?.forget();preview.dispose();realtimeDesktop.cancel();voiceAuthorization.revoke(); computerTools.clearChatGrants(); codexVoice.end(); interactionOverlay?.hide(); voiceDesktopLocked = true; controller?.windows.floating.webContents.send(IPC.voiceAutomationStopped); companion?.cancelHandsFreeReply(); athenaChat?.cancelHandsFreeReply(); voiceBrowser?.reconcile() }
     powerMonitor.on('lock-screen',pauseDesktop)
     powerMonitor.on('unlock-screen',()=>{voiceDesktopLocked=false})
     powerMonitor.on('suspend', () => { pauseDesktop(); speech?.stop(); voice?.cancel('Voice input cancelled while the computer sleeps.'); controller?.motion.stop() })
@@ -1496,22 +2337,37 @@ else {
     log('application.started', { version: app.getVersion(), platform: process.platform })
     startup.servicesReady()
   }).catch(() => {
+    if (quitting) return
     startup?.dispose()
     log('application.start_failed')
     dialog.showErrorBox('Athena could not start', 'Athena could not initialize its workspace. Please restart the app.')
     app.quit()
   })
   app.on('activate', () => controller?.windows.showControl())
-  app.on('window-all-closed', () => { /* The tray owns the application lifetime. */ })
-  let quittingAfterCleanup = false
+  app.on('window-all-closed', () => {
+    // macOS can finish closing startup windows outside the original quit request.
+    if (cleanupFinished) setImmediate(() => app.quit())
+  })
   app.on('before-quit', (event) => {
-    if (quittingAfterCleanup) return
+    if (cleanupFinished) return
     event.preventDefault()
-    quittingAfterCleanup = true
-    disposeProjectGit(); automationFocus.dispose(); interactionOverlay?.dispose(); voiceBrowser?.dispose()
-    startup?.dispose()
-    stopLlamaServer(); chat?.dispose(); companion?.dispose(); athenaChat?.dispose(); screenCapture?.dispose(); companionCapture?.dispose(); athenaChatCapture?.dispose(); desktopActions?.dispose(); speech?.dispose(); localVoice?.dispose(); handsFree?.dispose(); audioDevices?.dispose(); voice?.dispose(); controller?.dispose(); tray?.destroy()
-    void Promise.allSettled([closeCodex?.(), closeLiveVoice?.(), localSearch?.dispose(), meetings?.dispose(), agentTools?.dispose(), companionAgentTools?.dispose(), athenaChatAgentTools?.dispose()]).finally(() => app.quit())
+    if (quitting) return
+    quitting = true
+    if (controller) controller.windows.quitting = true
+    const cleanup = [
+      disposeProjectGit, () => automationFocus.dispose(), () => interactionOverlay?.dispose(), () => voiceBrowser?.dispose(),
+      () => startup?.dispose(), stopLlamaServer, () => chat?.dispose(), () => companion?.dispose(), () => athenaChat?.dispose(),
+      () => screenCapture?.dispose(), () => companionCapture?.dispose(), () => athenaChatCapture?.dispose(), () => desktopActions?.dispose(),
+      () => speech?.dispose(), () => localVoice?.dispose(), () => handsFree?.dispose(), () => audioDevices?.dispose(), () => voice?.dispose(),
+      () => controller?.dispose(), () => tray?.destroy(), closeCursor, closeAntigravity, closeCodex, closeLiveVoice,
+      () => localSearch?.dispose(), () => meetings?.dispose(), () => agentTools?.dispose(), () => companionAgentTools?.dispose(), () => athenaChatAgentTools?.dispose(),
+    ]
+    void Promise.allSettled(cleanup.map(async close => close?.())).then(results => {
+      const failures = results.filter(result => result.status === 'rejected').length
+      if (failures) log('application.cleanup_failed', { failures })
+      cleanupFinished = true
+      app.quit()
+    })
   })
 }
 }

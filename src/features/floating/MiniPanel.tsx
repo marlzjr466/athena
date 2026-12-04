@@ -1,7 +1,8 @@
 import { useEffect } from 'react'
-import { ArrowUpRight, EyeOff, Maximize2, MessageCircle, Monitor, Pin, Power, Settings2, Unplug, Volume2, VolumeX, X } from 'lucide-react'
+import { ArrowUpRight, EyeOff, Maximize2, MessageCircle, Monitor, NotebookPen, Pin, Power, Settings2, Unplug, Volume2, VolumeX, X } from 'lucide-react'
 import { Logo } from '../../components/shared/Logo'
 import { useAthena } from '../../store/athenaStore'
+import { FloatingMeetingReply } from '../meetings/FloatingMeetingReply'
 import { FloatingConversation } from './FloatingConversation'
 import { connectChat, useChat } from '../../store/chatStore'
 import { desktop } from '../../services/desktop'
@@ -33,8 +34,9 @@ export function MiniPanel() {
   const action = (cmd: DesktopCommand) => { void command(cmd); if (cmd !== 'open-panel' && cmd !== 'open-chat') void command('close-panel') }
   const lastReply = conversation.messages.at(-1)
   return <div className="mini-panel"><header><div><Logo small /><span>ATHENA</span><span className="status-dot" /></div><button className="icon-button" aria-label="Close panel" onClick={() => void command('close-panel')}><X size={16} /></button></header>
-    {snapshot.panelMode === 'chat' ? <><FloatingConversation /><button className="mini-open" onClick={() => action('open-chat')}>Local conversation <ArrowUpRight size={13} /></button></> : <nav className="context-menu" aria-label={`${name} controls`}>
+    {snapshot.panelMode === 'meeting-reply' ? <FloatingMeetingReply/> : snapshot.panelMode === 'chat' ? <><FloatingConversation /><button className="mini-open" onClick={() => action('open-chat')}>Local conversation <ArrowUpRight size={13} /></button></> : <nav className="context-menu" aria-label={`${name} controls`}>
       <button onClick={() => action('open-panel')}><MessageCircle size={15} /> Ask Athena <span>↵</span></button><button onClick={() => action('open-chat')}><Maximize2 size={15} /> Local conversation</button>
+      <button onClick={() => action('open-meetings')}><NotebookPen size={15} /> My Notes</button>
       <button disabled={lastReply?.role !== 'assistant' || !conversation.sessionId} onClick={() => { if (conversation.sessionId && lastReply?.role === 'assistant') void desktop.stopSpeech({ sessionId: conversation.sessionId, messageId: lastReply.id }) }}><VolumeX size={15} /> Stop speaking</button>
       <button disabled={conversation.phase === 'idle'} onClick={() => void desktop.stopChat()}><X size={15} /> Stop task</button>
       <button onClick={() => void update({ voiceMuted: !snapshot.settings.voiceMuted })}>{snapshot.settings.voiceMuted ? <Volume2 size={15} /> : <VolumeX size={15} />}{snapshot.settings.voiceMuted ? 'Unmute Athena' : 'Mute Athena'}</button><hr />

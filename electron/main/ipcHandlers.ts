@@ -1,6 +1,11 @@
+import { deferredSecureStorage } from './permissions/deferredSecureStorage'
+import { avatarMeterSchema } from '../../shared/speech'
 import { automationControlSchema } from '../../shared/applicationAutomation'
+import { authorizedApplicationsCommand, type AuthorizedApplicationsCommand, type AuthorizedApplicationsView } from '../../shared/automation'
 import { combineTools } from './ai/applicationTools'
-import { randomUUID as voiceRequestId } from 'node:crypto'
+import { credentialEntry } from './ai/secureCredentialEntry'
+import { voiceHistoryCipher } from './voice/voiceHistoryCipher'
+import { createHash, randomUUID as voiceRequestId } from 'node:crypto'
 import { VoiceMemory } from './voice/voiceMemory'
 import { LiveVoiceService } from './voice/liveVoice'
 import type { CodexVoiceAutomation } from './ai/codexVoiceAutomation'
@@ -21,7 +26,8 @@ import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { VROID_ACTION_IDS } from '../../shared/vroidActions'
 import { avatarIdSchema, importedAvatarId, modelNameSchema, clipReportSchema, IMPORT_STAGES } from '../../shared/avatarModels'
-import { contextCommandSchema, sessionCommandSchema } from '../../shared/conversations'
+import { defaultSettings } from '../../shared/settings'
+import { contextCommandSchema, invalidSessionCommandMessage, sessionCommandSchema } from '../../shared/conversations'
 import type { ChatContextService } from './ai/chatContextService'
 import { IPC, commandSchema } from '../../shared/contracts'
 import type { AthenaController } from './athenaController'
@@ -71,6 +77,7 @@ import type { AcademyStudio } from './ai/academyStudio'
 import type { AcademyTraining } from './ai/academyTraining'
 import type { ThirdPartyInferenceService } from './ai/thirdPartyInference'
 import { inferenceCommandSchema } from '../../shared/thirdPartyInference'
+import { accountPreferenceKey, chatExecutionProvider } from '../../shared/unifiedAccounts'
 import type { UnifiedAccounts } from './ai/unifiedAccounts'
 import { trainingCommandSchema } from '../../shared/academyTraining'
 import type { LocalWhisperTranscription } from './voice/localVoiceServices'
@@ -83,7 +90,7 @@ type CachedLocalVoice = SpeechService & {
   generateCached?: (text: string, voice: Parameters<SpeechService['generate']>[1], speed: number, signal: AbortSignal, cacheKey: string, contextKey?: string) => Promise<{ bytes: Uint8Array; cached: boolean }>
 }
 
-export function registerIPC(controller: AthenaController, ai: AIConfiguration, chat: ChatController, permissions: PermissionService, context?: ChatContextService, voice?: VoiceController, speech?: SpeechController, applications?: ApplicationDetectionController, ollama?: OllamaService, localVoice?: CachedLocalVoice & { dispose?(): void }, chatGPT?: ChatGPTAuth, handsFree?: HandsFreeController, desktopActions?: DesktopTools, claudeAPI?: ClaudeAPIConfiguration, cursorACP?: CursorACPService, slashCommands?: SlashCommandService, webSearch?: WebSearchService, codexCLI?: CodexCLIService, companion?: CompanionConversation, athenaChat?: AthenaChatRuntime, academy?: AcademyService, academyIntegrations?: AcademyIntegrations, academyStudio?: AcademyStudio, localTranscription?: LocalWhisperTranscription, academyTraining?: AcademyTraining, copilot?: CopilotService, antigravityACP?: AntigravityACPService, antigravityGeneralWorkspace?: AntigravityGeneralWorkspace, thirdParty?: ThirdPartyInferenceService, unifiedAccounts?: UnifiedAccounts, providerUsage?: ProviderUsageService, audioDevices?: AudioDeviceService, computerUseCheck?: (action:import('../../shared/applicationAutomation').AutomationControl)=>Promise<import('../../shared/automation').ComputerUseStatus>, codexVoice?: CodexVoiceAutomation): () => Promise<void> {
+export function registerIPC(controller: AthenaController, ai: AIConfiguration, chat: ChatController, permissions: PermissionService, context?: ChatContextService, voice?: VoiceController, speech?: SpeechController, applications?: ApplicationDetectionController, ollama?: OllamaService, localVoice?: CachedLocalVoice & { dispose?(): void }, chatGPT?: ChatGPTAuth, handsFree?: HandsFreeController, desktopActions?: DesktopTools, claudeAPI?: ClaudeAPIConfiguration, cursorACP?: CursorACPService, slashCommands?: SlashCommandService, webSearch?: WebSearchService, codexCLI?: CodexCLIService, companion?: CompanionConversation, athenaChat?: AthenaChatRuntime, academy?: AcademyService, academyIntegrations?: AcademyIntegrations, academyStudio?: AcademyStudio, localTranscription?: LocalWhisperTranscription, academyTraining?: AcademyTraining, copilot?: CopilotService, antigravityACP?: AntigravityACPService, antigravityGeneralWorkspace?: AntigravityGeneralWorkspace, thirdParty?: ThirdPartyInferenceService, unifiedAccounts?: UnifiedAccounts, providerUsage?: ProviderUsageService, audioDevices?: AudioDeviceService, computerUseCheck?: (action:import('../../shared/applicationAutomation').AutomationControl)=>Promise<import('../../shared/automation').ComputerUseStatus>, codexVoice?: CodexVoiceAutomation, authorizedApplications?: (command: AuthorizedApplicationsCommand) => Promise<AuthorizedApplicationsView>, realtimeActions?:import('./voice/realtimeSession').RealtimeActions & {cancel():void}): () => Promise<void> {
   const accountChanged = async <T,>(operation: Promise<T> | T): Promise<T> => { const result = await operation; unifiedAccounts?.invalidate(); return result }
   controller.windows.control.webContents.on('render-process-gone', () => controller.avatarModels.interrupt())
   controller.windows.control.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) controller.avatarModels.interrupt() })
@@ -92,6 +99,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   let handsFreeSpeechRequest: string | undefined
   let emittedVoiceTraceId = ''
   let emittedVoiceTraceEvents = 0
+  let spokenProject:{conversation:string;id:string;name:string}|undefined
   const voiceOwnership = new LocalVoiceOwnership(() => companion?.chat.current().id, () => JSON.stringify(controller.settings.localAI))
   const ownsVoice = (owner: unknown) => Boolean(handsFree?.canCapture(controller.windows.floating.webContents.id) && voiceOwnership.accepts(owner))
   const stopPreview = (exceptSenderId?: number) => {
@@ -115,17 +123,19 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       }
     })
   }
+  const historyStorage=deferredSecureStorage(safeStorage,process.platform,true)
+  const historyCipher=process.platform==='darwin' && historyStorage
+    ?voiceHistoryCipher(credentialEntry('com.athena.companion.voice-history',createHash('sha256').update(app.getPath('userData')).digest('hex')),historyStorage)
+    :historyStorage
   const liveVoice = new LiveVoiceService(join(app.getPath('userData'), 'live-voice-usage.json'),
     () => controller.settings.liveVoice, () => ai.mediaCredential(), () => ai.usageAccountId(),
     (owner, mode) => {
       const settings = controller.settings
       if (settings.strictOffline || !settings.voiceEnabled || settings.voiceMuted || settings.doNotDisturb || audioDevices?.snapshot().outputHeld) return false
-      if (mode === 'floating') return settings.liveVoice.engine === 'live' && settings.liveVoice.cloudAllowed && !!handsFree?.canCapture(owner) && owner === controller.windows.floating.webContents.id && controller.windows.floating.isVisible() && settings.voiceInteraction.autoVoiceResponse && permissions.isCapabilityAllowed('microphone')
+      if (mode === 'floating') return settings.liveVoice.engine !== 'local' && settings.liveVoice.cloudAllowed && !!handsFree?.canCapture(owner) && owner === controller.windows.floating.webContents.id && controller.windows.floating.isVisible() && settings.voiceInteraction.autoVoiceResponse && permissions.isCapabilityAllowed('microphone')
       return owner === controller.windows.control.webContents.id && (mode === 'preview' || (!!audioDevices?.canTest(owner) && permissions.isCapabilityAllowed('microphone') && !settings.voiceInteraction.handsFreeEnabled))
     }, liveVoice => {controller.updateSettings({liveVoice})}, (url, options) => net.fetch(String(url), options), conversation=>codexVoice?.disconnect(conversation),
-    new VoiceMemory(app.getPath('userData'),safeStorage.isEncryptionAvailable() && (process.platform!=='linux' || safeStorage.getSelectedStorageBackend()!=='basic_text')?{
-      seal:text=>safeStorage.encryptString(text).toString('base64'),open:data=>safeStorage.decryptString(Buffer.from(data,'base64')),
-    }:undefined))
+    new VoiceMemory(app.getPath('userData'),historyCipher),realtimeActions)
   for (const surface of [controller.windows.control, controller.windows.floating]) {
     const owner = surface.webContents.id
     surface.webContents.on('render-process-gone', () => {void liveVoice.close(owner)})
@@ -144,8 +154,12 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       if(!control)throw new ChatError('Manage saved voice context in Voice Settings.')
       return liveVoice.manage(command)
     }
+    if (command.action==='function')return liveVoice.functionCall(owner,command.request,command.call)
+    if (command.action==='cancel-functions')return liveVoice.cancelFunctions(owner,command.request)
+    if (command.action==='pause-functions')return liveVoice.pauseFunctions(owner,command.request,command.paused)
+    if (command.action==='tokens')return liveVoice.tokens(owner,command.request,command.response,command.usage)
     if (command.action === 'usage') return liveVoice.usage(owner, command.request, command.seconds)
-    if (command.action === 'stop') return liveVoice.close(owner, command.request, command.finalSeconds)
+    if (command.action === 'stop') return liveVoice.close(owner, command.request, command.finalSeconds, command.metrics)
     if (command.action === 'start') {
       if (control === (command.mode === 'floating')) throw new ChatError('This voice session has the wrong owner.')
       return liveVoice.start(owner, command)
@@ -248,10 +262,18 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   })
   handle(IPC.vroidPlay, (_event, input) => controller.vroidActions.trigger(z.enum(VROID_ACTION_IDS).parse(input)))
   handle(IPC.settings, async (event, input) => {
+    if (input && typeof input === 'object' && 'appearance' in input && Object.keys(input).length === 1) {
+      return controller.updateAppearance(input)
+    }
     if (input && typeof input === 'object' && ['aiMode', 'strictOffline', 'localAI', 'localVoice', 'athenaChatAvatarLinked', 'chatGPTCodingBackend', 'unifiedAccountEnabled', 'audioDevices', 'liveVoice', 'mediaGeneration', 'applicationAutomation', 'computerUse', 'automationPermissions'].some((key) => key in input) && event.sender.id !== controller.windows.control.webContents.id) throw new ChatError('AI configuration is only available in Settings.')
     const previousVoice = JSON.stringify(controller.settings.localVoice), previousLocal = JSON.stringify(controller.settings.localAI)
     const oldHistoryDays=controller.settings.liveVoice.historyDays
-    const snapshot = controller.updateSettings(input)
+    let patch = input
+    if (input && typeof input === 'object' && 'computerUse' in input && input.computerUse && typeof input.computerUse === 'object' && !Array.isArray(input.computerUse)) {
+      const { authorizedApplications, trustedInstalled } = controller.settings.computerUse
+      patch = { ...input, computerUse: { ...input.computerUse, authorizedApplications, trustedInstalled } }
+    }
+    const snapshot = controller.updateSettings(patch)
     if (previousVoice !== JSON.stringify(controller.settings.localVoice) || previousLocal !== JSON.stringify(controller.settings.localAI) || !controller.settings.voiceEnabled || controller.settings.voiceMuted || controller.settings.doNotDisturb) {
       speech?.stop(); stopPreview()
       if (previousVoice !== JSON.stringify(controller.settings.localVoice) || previousLocal !== JSON.stringify(controller.settings.localAI)) localVoice?.dispose?.()
@@ -303,6 +325,10 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
         z.object({ action: z.literal('preferences'), id: importedAvatarId, enabledActions: z.array(z.enum(VROID_ACTION_IDS)).max(VROID_ACTION_IDS.length), random: z.boolean() }).strict(),
       ]).parse(input)
       const models = controller.avatarModels
+      // Imports already in flight can finish preparing while the picker is hidden.
+      if (!controller.settings.vroidAvatarsEnabled && (value.action === 'pick' || value.action === 'import' || value.action === 'retry'
+        || value.action === 'rename' || value.action === 'delete' || value.action === 'preferences'))
+        return { ok: false, error: 'Enable VRoid Avatars in Settings → Appearance to manage custom models.' }
       if (value.action === 'pick') {
         const picked = await dialog.showOpenDialog(controller.windows.control, { title: 'Import VRM model', filters: [{ name: 'VRM avatars', extensions: ['vrm'] }], properties: ['openFile'] })
         return { ok: true, ...(picked.canceled || !picked.filePaths[0] ? {} : { pick: models.pick(picked.filePaths[0]) }) }
@@ -312,7 +338,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       if (value.action === 'delete') {
         if (models.get(value.id).importStatus === 'processing') throw new Error('Wait for this import to finish before deleting it.')
         const wasActive = controller.settings.avatarVariant === value.id
-        if (wasActive) controller.updateSettings({ avatarVariant: 'vroid-athena' })
+        if (wasActive) controller.updateSettings({ avatarVariant: defaultSettings.avatarVariant })
         try { models.delete(value.id) }
         catch (error) {
           if (wasActive && models.get(value.id).importStatus === 'ready') controller.updateSettings({ avatarVariant: value.id })
@@ -388,6 +414,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     const parsed = sessionCommandSchema.safeParse(input)
     if (!parsed.success) return { ok: false, message: 'Invalid Athena Chat operation.' }
     const command = parsed.data
+    if (command.action === 'turn-input') return athenaChat.chat.turnInput(command)
     if (['configure', 'configure-effort', 'project-permissions'].includes(command.action)) return { ok: false, message: 'This configuration is not available in Athena Chat.' }
     if (command.action === 'configure-model') {
       if (!ollama) return { ok: false, message: 'Ollama is unavailable.' }
@@ -432,35 +459,38 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     return command.action === 'status' || command.action === 'usage' ? antigravityACP.commandAction(command) : accountChanged(antigravityACP.commandAction(command))
   })
   conversationHandle(IPC.aiStatus, async () => {
-    if (controller.settings.aiMode === 'local' || controller.settings.aiMode === 'unconfigured') return { ok: false, status: emptyAIStatus(), message: ONLINE_SELECTION_REQUIRED }
-    if (controller.settings.aiMode === 'copilot') return copilot!.aiStatus()
-    if (controller.settings.aiMode === 'third-party') return thirdParty ? thirdParty.status(controller.settings.thirdPartyConnectionId) : {ok:false,status:emptyAIStatus(),message:'Third-party inference is unavailable.'}
-    if (controller.settings.aiMode === 'antigravity') {
+    const conversation = chat.current?.()
+    const route = conversation?.config?.accountRoute
+    const mode = chatExecutionProvider(route, conversation?.nativeCodex ? 'subscription' : controller.settings.aiMode)
+    if (mode === 'local' || mode === 'unconfigured') return { ok: false, status: emptyAIStatus(), message: ONLINE_SELECTION_REQUIRED }
+    if (mode === 'copilot') return copilot!.aiStatus()
+    if (mode === 'third-party') return thirdParty ? thirdParty.status(route?.accountId ?? controller.settings.thirdPartyConnectionId) : {ok:false,status:emptyAIStatus(),message:'Third-party inference is unavailable.'}
+    if (mode === 'antigravity') {
       if (!antigravityACP || !antigravityGeneralWorkspace) throw new ChatError('Antigravity ACP integration is unavailable.')
       const workspace = await antigravityGeneralWorkspace.authorize()
       return antigravityACP.aiStatus(workspace.root)
     }
-    if (controller.settings.aiMode === 'claude-api') {
+    if (mode === 'claude-api') {
       if (!claudeAPI) throw new ChatError('Claude API settings are unavailable.')
       return claudeAPI.getStatus()
     }
-    if (controller.settings.aiMode === 'cursor') {
+    if (mode === 'cursor') {
       if (!cursorACP) throw new ChatError('Cursor CLI integration is unavailable.')
       const status = cursorACP.cachedStatus()
       const active = status.authenticated
       const models = cursorSelectableModels(status.models, status.modelCatalogAvailable)
       return { ok: true, message: status.message, status: { provider: 'Cursor Subscription' as const, active, hasKey: false, model: defaultCursorModel(status), models: models.map((model) => model.id), modelLabels: Object.fromEntries(models.map((model) => [model.id, model.label])), modelFamilies: Object.fromEntries(models.map((model) => [model.id, cursorModelFamily(model)])), modelCapabilities: Object.fromEntries(models.map((model) => [model.id, [...verifiedModelCapabilities(model.id, 'cursor-acp').capabilities]])), cursorModelConfigurations: status.modelConfigurations, modelCatalogAvailable: status.modelCatalogAvailable, lastVerifiedAt: null, connection: active ? 'successful' as const : 'not-tested' as const } }
     }
-    if (controller.settings.aiMode !== 'subscription') return ai.getStatus()
+    if (mode !== 'subscription') return ai.getStatus()
     if (!chatGPT) throw new ChatError('ChatGPT sign-in is unavailable.')
-    if (controller.settings.aiMode === 'subscription') {
+    if (mode === 'subscription') {
       if (!codexCLI) throw new ChatError('Codex CLI integration is unavailable.')
       const status = await codexCLI.status()
       const selected = chat.current().config.model
       const model = selected ?? status.defaultModel
       const models = status.models
-      const active = status.authenticated && models.length > 0
-      return { ok: active, message: status.message, status: { provider: 'Codex CLI' as const, active, hasKey: false, model, models: models.map((entry) => entry.id), modelLabels: Object.fromEntries(models.map((entry) => [entry.id, entry.displayName])), modelEfforts: Object.fromEntries(models.map((entry) => [entry.id, entry.efforts])), lastVerifiedAt: status.checkedAt, connection: active ? 'successful' as const : 'failed' as const } }
+      const active = status.authenticated && status.modelCatalog === 'verified' && models.length > 0
+      return { ok: active, message: status.message, status: { provider: 'Codex CLI' as const, active, hasKey: false, model, models: models.map((entry) => entry.id), modelLabels: Object.fromEntries(models.map((entry) => [entry.id, entry.displayName])), modelEfforts: Object.fromEntries(models.map((entry) => [entry.id, entry.efforts])), modelCatalogAvailable: status.modelCatalog === 'verified', lastVerifiedAt: active ? status.checkedAt : null, connection: active ? 'successful' as const : 'failed' as const } }
     }
     const status = await chatGPT.status()
     return { ok: true, message: status.message, status: { provider: 'ChatGPT Subscription' as const, active: status.connected && status.planEnabled, hasKey: false, model: status.model, models: status.models.map((model) => model.slug), modelLabels: Object.fromEntries(status.models.map((model) => [model.slug, model.displayName])), lastVerifiedAt: null, connection: status.connected && status.planEnabled ? 'successful' as const : 'not-tested' as const } }
@@ -471,7 +501,8 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if(command.action === 'steer'){if(!command.sessionId||!command.text)throw new ChatError('Provide a conversation and follow-up message.');return chat.steerNative(command.sessionId,command.text)}
     if (command.action === 'login') {
       if(event.sender.id !== controller.windows.control.webContents.id)throw new ChatError('Open Settings to sign in to Codex.')
-      const {url}=await codexCLI.login();await shell.openExternal(url);return {ok:true,message:'Complete the Codex sign-in in your browser, then refresh status.'}
+      if(chat.hasActiveExecutions()) throw new ChatError('Finish or stop active conversations before changing Codex sign-in.')
+      const {url}=await codexCLI.login();await shell.openExternal(url);return {ok:true,message:'Complete Codex sign-in in your browser. Athena will verify the account when Codex reports completion.'}
     }
     if(command.action === 'threads') {
       const result=await codexCLI.listThreads(command.cursor)
@@ -505,10 +536,15 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   conversationHandle(IPC.speechPlaying, (input, event) => speech?.playing(input, event.sender.id) ?? { ok: false }, true)
   conversationHandle(IPC.speechStop, (input, event) => speech?.stopRequest(input, event.sender.id) ?? { ok: true }, true)
   handle(IPC.speechLevel, (event, input) => {
-    if (event.sender.id !== controller.windows.panel.webContents.id) return { ok: false }
-    const { level } = z.object({ level: z.number().min(0).max(1) }).strict().parse(input)
-    const floating = controller.windows.floating
-    if (!floating.isDestroyed()) floating.webContents.send(IPC.speechLevelChanged, { level })
+    const { floating, panel, control } = controller.windows
+    if (![floating,panel,control].some(win=>win && !win.isDestroyed() && win.webContents.id===event.sender.id)) return {ok:false}
+    const meter=avatarMeterSchema.parse(input)
+    if(meter.cue && event.sender.id!==floating.webContents.id)return {ok:false}
+    if(event.sender.id===control.webContents.id && meter.source!=='microphone')return {ok:false}
+    for(const win of [floating,control]) {
+      if(!win || win.isDestroyed() || win.webContents.id===event.sender.id || !win.isVisible())continue
+      win.webContents.send(IPC.speechLevelChanged,meter)
+    }
     return { ok: true }
   })
   // Obsolete community/MLX voice-management endpoints stay disabled.
@@ -613,7 +649,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     const id = z.object({ id: z.string().uuid() }).strict().parse(input).id
     handsFree?.cancel(event.sender.id, id); return { ok: true }
   }, true)
-  conversationHandle(IPC.handsFreeReply, (input, event) => {
+  conversationHandle(IPC.handsFreeReply, async (input, event) => {
     if (event.sender.id !== controller.windows.floating.webContents.id) throw new Error('Voice-only replies are restricted to the floating companion.')
     if (!controller.settings.voiceInteraction.handsFreeEnabled) return { ok: false, message: 'Hands-free voice is disabled in Settings → Voice.' }
     const request = handsFreeReplySchema.parse(input)
@@ -625,14 +661,31 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if(request.liveRequest && request.liveRequest!==lease)return {ok:false,message:'This GPT-Live session ended. Activate Floating Athena again.'}
     if(lease && controller.settings.applicationAutomation.engine==='codex'){
       if(request.liveRequest!==lease)return {ok:false,message:'The command does not belong to this GPT-Live session.'}
-      const plan=resolveVoiceActionPlan(request.text,chat.snapshot())
+      const conversation=liveVoice.conversation(event.sender.id)??lease
+      const snapshot=chat.snapshot()
+      const openReference=/^(?:(?:hey )?athena[, ]+|please |(?:can|could|would) you )*open (?:it|that project|the project)(?: for me)?[.!? ]*$/i.test(request.text)
+      if(openReference && spokenProject?.conversation===conversation && snapshot.sessions?.some(s=>s.project?.id===spokenProject!.id && s.project.name===spokenProject!.name)){
+        return companion.chat.answerHandsFree({...request,text:'Open my '+spokenProject.name+' project'})
+      }
+      const plan=resolveVoiceActionPlan(request.text,snapshot)
+      const projectStep=plan?.steps.length===1 ? plan.steps[0] : undefined
+      if(projectStep?.name==='athena_project_list' && typeof projectStep.input==='object' && typeof projectStep.input.query==='string'){
+        const name=projectStep.input.query.toLocaleLowerCase()
+        const matches=new Map(snapshot.sessions?.filter(s=>s.project?.name.toLocaleLowerCase()===name).map(s=>[s.project!.id,s.project!]))
+        spokenProject=undefined
+        const result=await companion.chat.answerHandsFree(request)
+        const found=matches.size===1 ? [...matches.values()][0] : undefined
+        if(result.ok && found && ownsVoice(request.ownership))spokenProject={conversation,id:found.id,name:found.name}
+        return result
+      }
+      if(!/^(?:hi|hey|hello|thanks|thank you|okay)[.!? ]*$/i.test(request.text.trim()))spokenProject=undefined
       // Keep deterministic internal actions on Athena's existing validated APIs.
       // Bare stop/cancel targets the voice task and cannot stop a selected chat.
       if(/^(?:please )?(?:stop|cancel)(?: (?:the |my )?(?:current )?(?:task|automation))?[.!?]*$/i.test(request.text.trim())){
         const stopped=codexVoice?.cancel()
         return {ok:true,text:stopped?'Stopped pending voice automation. A submitted action may already have taken effect.':'There is no active Codex voice task to stop.'}
       }
-      if(plan?.steps.every(step=>/^athena_(?:chat_|local_chat_|project_|navigate$|navigation_|git_|last_action$)/.test(step.name)))
+      if(companion.hasMeetingIntent?.(request.text) || plan?.steps.every(step=>/^athena_(?:meeting_awareness$|chat_|local_chat_|project_|navigate$|navigation_|git_|last_action$)/.test(step.name)))
         return companion.chat.answerHandsFree(request)
       if(/^(?:hi|hey|hello|thanks|thank you|good (?:morning|afternoon|evening)|how are you|tell me a joke)[.!? ]*$/i.test(request.text))
         return {ok:true,text:'Respond conversationally to the user.'}
@@ -642,7 +695,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       if(!authorized())return {ok:false,message:'Enable voice computer use and external task submission for Codex in Automation Permissions.'}
       if(!codexVoice)return {ok:false,message:'The Codex voice planner is unavailable. Check the Codex subscription connection.'}
       const taskId=request.id
-      return codexVoice.run(liveVoice.conversation(event.sender.id)??lease,taskId,request.text,authorized).then(async result=>{
+      return codexVoice.run(liveVoice.conversation(event.sender.id)??lease,taskId,request.text,authorized,request.delegationTranscriptMs).then(async result=>{
         if(result.memoryOutcome && authorized()){
           const generic=result.memoryOutcome==='observed'?'The executor inspected the requested target.':'The executor verified the requested action.'
           const playback=result.text?.match(/\b(?:verified (?:that )?playback|playback is) (?:is )?(playing|paused)\b/i)
@@ -698,10 +751,16 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if(active)chat.setVoicePaused(data.paused)
     return !!active
   },true)
+  handle(IPC.authorizedApplications, (event, input) => {
+    if (event.sender.id !== controller.windows.control.webContents.id || !authorizedApplications) throw new ChatError('Manage Authorized applications in Settings.')
+    return authorizedApplications(authorizedApplicationsCommand.parse(input))
+  })
   handle(IPC.computerUseCheck, async (event,input) => {
     if(!computerUseCheck)throw new ChatError('Computer use is unavailable.')
     const command=automationControlSchema.parse(input)
     if(event.sender.id===controller.windows.control.webContents.id)return computerUseCheck(command)
+    if(command==='revoke-authorization' && [controller.windows.floating.webContents.id,controller.windows.panel.webContents.id].includes(event.sender.id))
+      return computerUseCheck(command)
     const voice=companion?.chat.snapshot().automationProgress
     if(![controller.windows.floating.webContents.id,controller.windows.panel.webContents.id].includes(event.sender.id) ||
       typeof command==='string' || voice?.phase!=='running' || voice.cancelTarget!=='voice' || command.taskId!==voice.id)
@@ -714,7 +773,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     controller.windows.clearAutomationFeedback?.()
     if (input === true) controller.windows.floating.webContents.send(IPC.voiceAutomationStopped)
     codexVoice?.cancel()
-    companion?.chat.cancelHandsFreeReply(); return { ok: true }
+    realtimeActions?.cancel();companion?.chat.cancelHandsFreeReply(); return { ok: true }
   }, true)
   conversationHandle(IPC.handsFreeClearContext, (_input, event) => {
     if (event.sender.id !== controller.windows.floating.webContents.id) throw new Error('Voice context is restricted to the floating companion.')
@@ -749,10 +808,11 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if (!ownsVoice(request.ownership)) return { ok: false, message: 'Local voice session changed.' }
     return { ok: false, message: 'Legacy audio streaming has been removed. Start a new natural voice response.' }
   }, true)
-  conversationHandle(IPC.handsFreeStopSpeech, (_input, event) => {
+  conversationHandle(IPC.handsFreeStopSpeech, (input, event) => {
     if (event.sender.id !== controller.windows.floating.webContents.id) throw new Error('Voice-only playback is restricted to the floating companion.')
     handsFreeSpeechAbort?.abort(); handsFreeSpeechAbort = undefined; handsFreeSpeechRequest = undefined
-    companion?.chat.cancelHandsFreeReply(); speech?.stop(); controller.setSpeechState('idle')
+    if(!z.object({playbackOnly:z.literal(true)}).strict().safeParse(input).success)companion?.chat.cancelHandsFreeReply()
+    speech?.stop(); controller.setSpeechState('idle')
     return { ok: true }
   }, true)
   conversationHandle(IPC.handsFreePlayback, (input, event) => {
@@ -1304,32 +1364,35 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   })
   conversationHandle(IPC.chatGet, async () => {
     await chat.refreshNativeHistory?.().catch(()=>{})
-    const migrateLegacySelections = async () => {
-      if (!unifiedAccounts || ['local', 'unconfigured'].includes(controller.settings.aiMode)) return
-      const catalog = await unifiedAccounts.list()
-      for (const session of chat.snapshot().sessions ?? []) {
-        if (session.config.accountRoute || !session.config.model) continue
-        const matches = catalog.accounts.filter(account => account.route.provider === controller.settings.aiMode && account.state === 'connected' && account.models.some(model => model.id === session.config.model && model.available))
-        const account = controller.settings.aiMode === 'third-party'
-          ? matches.find(item => item.route.accountId === controller.settings.thirdPartyConnectionId)
-          : matches.length === 1 ? matches[0] : undefined
-        if (account) chat.command({ action: 'select-account-model', id: session.id, route: account.route, model: session.config.model })
-      }
+    const session = chat.current?.()
+    if (session?.config?.accountRoute) return chat.snapshot()
+    const sessionId = session?.id
+    const mode = session?.nativeCodex ? 'subscription' : controller.settings.aiMode
+    const thirdPartyId = controller.settings.thirdPartyConnectionId
+    const migrateLegacySelection = async () => {
+      if (!unifiedAccounts || mode === 'local' || mode === 'unconfigured') return
+      const current = chat.current()
+      if (current.id !== sessionId || current.config.accountRoute || !current.config.model) return
+      const selected = current.config.model
+      const catalog = await (unifiedAccounts.listForProvider?.(mode) ?? unifiedAccounts.list())
+      if (chat.current().id !== current.id || current.config.accountRoute || current.config.model !== selected ||
+          !current.nativeCodex && (mode !== controller.settings.aiMode || thirdPartyId !== controller.settings.thirdPartyConnectionId)) return
+      const matches = catalog.accounts.filter(account => account.route.provider === mode && !account.legacyCodexRoute && account.state === 'connected' && account.models.some(model => model.id === selected && model.available))
+      const account = mode === 'third-party' ? matches.find(item => item.route.accountId === thirdPartyId)
+        : matches.length === 1 ? matches[0] : undefined
+      if (account) chat.command({ action: 'select-account-model', id: current.id, route: account.route, model: selected })
     }
-    if (chat.current?.()?.config?.accountRoute) { await migrateLegacySelections(); return chat.snapshot() }
-    const mode = controller.settings.aiMode
     if (mode === 'local' || mode === 'unconfigured') return chat.snapshot()
     let model: string | null = null, models: string[] = [], modelCatalogAvailable = true
     let cursorCatalog: CursorStatus | undefined
     let codexDefault: string | null = null
-    if (mode === 'subscription' && controller.settings.aiMode === 'subscription') {
+    if (mode === 'subscription') {
       const status = await codexCLI?.status()
       model = status?.defaultModel ?? null
       models = status?.models.map((entry) => entry.id) ?? []
       codexDefault = status?.defaultModel ?? null
       modelCatalogAvailable = Boolean(status?.authenticated && models.length)
     }
-    else if (mode === 'subscription') { const status = await chatGPT!.status(); model = status.model; models = status.models.map((entry) => entry.slug) }
     else if (mode === 'copilot') { const status = (await copilot!.aiStatus()).status; model = status.model; models = status.models }
     else if (mode === 'claude-api') { const status = (await claudeAPI!.getStatus()).status; model = status.model; models = status.models }
     else if (mode === 'cursor') { const status = await cursorACP!.status(); cursorCatalog = status; model = defaultCursorModel(status); models = cursorSelectableModels(status.models, status.modelCatalogAvailable).map((entry) => entry.id); modelCatalogAvailable = status.modelCatalogAvailable }
@@ -1355,6 +1418,8 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       models = result?.status.models ?? []
     }
     else if (mode === 'cloud') { const status = (await ai.getStatus()).status; model = status.model; models = status.models }
+    if (sessionId !== chat.current().id || chat.current().config.accountRoute ||
+        !session?.nativeCodex && (mode !== controller.settings.aiMode || thirdPartyId !== controller.settings.thirdPartyConnectionId)) return chat.snapshot()
     const selected = chat.current().config.model
     if (mode === 'cursor' && chat.snapshot().phase !== 'idle') return chat.snapshot()
     if (mode === 'cursor') {
@@ -1371,10 +1436,9 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     // An ACP catalog refresh can be incomplete. Keep an explicit Antigravity
     // selection; the provider validates it against the live session before send.
     } else if (mode === 'antigravity') chat.initializeModel(model)
-    else if (mode !== 'subscription' && model && selected && models.length && !models.includes(selected)) await chat.command({ action: 'configure-model', id: chat.current().id, model })
     else if (mode === 'subscription' && controller.settings.aiMode === 'subscription' && !selected && codexDefault) await chat.command({ action: 'configure-model', id: chat.current().id, model: codexDefault })
     else chat.initializeModel(model)
-    await migrateLegacySelections()
+    await migrateLegacySelection()
     return chat.snapshot()
   }, true)
   aiHandle(IPC.chatSearch, (input) => chat.search(z.object({ query: z.string().max(200) }).strict().parse(input).query))
@@ -1418,11 +1482,12 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   }, true)
   conversationHandle(IPC.chatSession, async (input, event) => {
     const parsed = sessionCommandSchema.safeParse(input)
-    if (!parsed.success) return { ok: false, message: 'Invalid conversation operation.' }
+    if (!parsed.success) return { ok: false, message: invalidSessionCommandMessage(input) }
     const command = parsed.data
     if ((event.sender.id === controller.windows.panel.webContents.id || event.sender.id === controller.windows.floating.webContents.id) && !['draft', 'agent-approval'].includes(command.action)) return { ok: false, message: 'Open the full conversation for session management.' }
+    if (command.action === 'turn-input') return chat.turnInput(command)
     if (command.action === 'select-account-model') {
-      const catalog = await unifiedAccounts?.list()
+      const catalog = await (unifiedAccounts?.listForProvider?.(command.route.provider) ?? unifiedAccounts?.list())
       const account = catalog?.accounts.find(item => item.route.provider === command.route.provider && item.route.accountId === command.route.accountId)
       if (!account) return { ok: false, message: 'This account is disconnected. Reconnect it in Settings → AI.' }
       if (!account.enabled) return { ok: false, message: 'This account is disabled. Re-enable it in Settings → AI or choose another enabled model.' }
@@ -1431,8 +1496,19 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       return chat.command(command)
     }
     if (command.action === 'configure' || command.action === 'configure-model') {
-      requireOnlineProvider(controller.settings)
-      const mode = controller.settings.aiMode
+      const conversation = chat.getSession(command.id)
+      if (!conversation) return { ok: false, message: 'This conversation is unavailable.' }
+      const route = conversation.config.accountRoute
+      const mode = chatExecutionProvider(route, conversation.nativeCodex ? 'subscription' : controller.settings.aiMode)
+      const model = command.action === 'configure' ? command.config.model : command.model
+      if (route) {
+        if (command.action === 'configure' && (!command.config.accountRoute || accountPreferenceKey(command.config.accountRoute) !== accountPreferenceKey(route))) return { ok: false, message: 'Select a model from its account to change providers.' }
+        const catalog = await (unifiedAccounts?.listForProvider?.(route.provider) ?? unifiedAccounts?.list())
+        const account = catalog?.accounts.find(item => accountPreferenceKey(item.route) === accountPreferenceKey(route))
+        if (!model || !account?.enabled || !account.models.some(entry => entry.available && (entry.id === model || Object.values(entry.effortModelIds ?? {}).includes(model) || Object.values(entry.fastModelIds ?? {}).some(pair => pair.enabled === model || pair.disabled === model)))) return { ok: false, message: 'Choose a model available to the selected account.' }
+        return chat.command(command)
+      }
+      requireOnlineProvider({ ...controller.settings, aiMode: mode })
       let status: { status: { active: boolean; models: string[] } }
       let cursorCatalog: CursorStatus | undefined
       if (mode === 'subscription') { const value = await codexCLI?.status(); status = { status: { active: value?.authenticated ?? false, models: value?.models.map(entry => entry.id) ?? [] } } }
@@ -1445,7 +1521,6 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     else if (mode === 'claude-api') { const value = await claudeAPI!.getStatus(); status = { status: { active: value.status.active, models: value.status.models } } }
       else if (mode === 'cursor') { const value = await cursorACP!.status(); cursorCatalog = value; status = { status: { active: value.authenticated, models: cursorSelectableModels(value.models, value.modelCatalogAvailable).map((entry) => entry.id) } } }
       else { const value = await ai.getStatus(); status = { status: { active: value.status.active, models: value.status.models } } }
-      const model = command.action === 'configure' ? command.config.model : command.model
       if (!status.status.active || !model || !(cursorCatalog ? cursorModelAvailable(cursorCatalog, model) : status.status.models.includes(model))) return { ok: false, message: mode === 'cursor' ? 'Choose a model from the authenticated Cursor CLI catalog, then retry.' : mode === 'antigravity' ? 'Choose a model advertised by the authenticated Antigravity ACP runtime, then retry.' : 'Select a model from your configured AI provider.' }
     }
     if (command.action === 'delete' && !command.confirmed) {
@@ -1465,7 +1540,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
         resolvedCommand = { id: selected.id, name: selected.name, source: selected.source, arguments: invocation.arguments }
       }
     }
-    if (command.action === 'configure-model' && controller.settings.aiMode === 'cursor') {
+    if (command.action === 'configure-model' && command.id === chat.current().id && controller.settings.aiMode === 'cursor') {
       if (chat.snapshot().phase !== 'idle') chat.queueCursorModel(command.model)
       else chat.selectCursorModel(command.model)
       return { ok: true }
@@ -1473,7 +1548,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if (command.action === 'create' && controller.settings.aiMode === 'cursor') {
       const previous = chat.current().config.cursorModel
       const result = chat.command(command, resolvedCommand)
-      if (result.ok) {
+      if (result.ok && !chat.current().config.accountRoute) {
         const status = await cursorACP!.status()
         const preferred = !status.modelCatalogAvailable && previous ? previous : defaultCursorModel(status)
         chat.selectCursorModel(preferred)
@@ -1482,8 +1557,9 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     }
     if (command.action === 'switch' && controller.settings.aiMode === 'cursor') {
       const result = chat.command(command, resolvedCommand)
-      if (result.ok) {
+      if (result.ok && !chat.current().config.accountRoute) {
         const status = await cursorACP!.status()
+        if (chat.current().id !== command.id || chat.current().config.accountRoute) return result
         const config = chat.current().config
         const saved = config.cursorModel ?? config.model
         if (status.modelCatalogAvailable && (!saved || !cursorModelAvailable(status, saved))) {
@@ -1502,6 +1578,8 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     const parsed = chatInputSchema.safeParse(input)
     if (!parsed.success) return chat.send(input)
     const request = parsed.data
+    // Native ACP handles its own slash commands and tools for direct chat input.
+    if (chat.interactiveAntigravity?.()) return chat.send(input, undefined, 'composer')
     if (request.commandId && (!slashCommands || request.sessionId !== chat.current().id)) return { ok: false, message: 'Conversation changed. Choose the command again in the current chat.' }
     let commandMeta: SlashCommandMeta | undefined
     const invocation = commandAtStart(request.text)

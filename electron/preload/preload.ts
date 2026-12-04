@@ -1,4 +1,4 @@
-import { MEETING_COMMAND, MEETING_EVENT, type MeetingAPI, type MeetingSnapshot } from '../../shared/meetings'
+import { MEETING_COMMAND, MEETING_EVENT, MEETING_ACTIVITY, MEETING_NOTES_CHANGED, type MeetingActivity, type MeetingAPI, type MeetingSnapshot } from '../../shared/meetings'
 import { contextBridge, ipcRenderer } from 'electron'
 import { STARTUP_IPC } from '../../shared/startup'
 import type { AthenaAPI, Snapshot } from '../../shared/contracts'
@@ -15,6 +15,24 @@ import type { HandsFreeAudio, HandsFreeReplyProgress, HandsFreeState } from '../
 contextBridge.exposeInMainWorld('athenaStartup', { ready: () => ipcRenderer.send(STARTUP_IPC.ready) })
 
 const api: AthenaAPI = {
+  onChatPreview: (id, callback) => {
+    const listener = (_event: Electron.IpcRendererEvent, update: import('../../shared/chatAutomation').ChatPreviewUpdate) => {
+      if (update.conversationId === id) callback(update)
+    }
+    ipcRenderer.on(IPC.chatPreviewFrame, listener)
+    ipcRenderer.send(IPC.chatPreviewCommand, id, 'attach')
+    return () => {
+      ipcRenderer.removeListener(IPC.chatPreviewFrame, listener)
+      ipcRenderer.send(IPC.chatPreviewCommand, id, 'detach')
+    }
+  },
+  setChatPreview: (id, taskId, action) => ipcRenderer.send(IPC.chatPreviewCommand, id, action, taskId),
+  onAutomationPreview: callback=>{
+    const listener=(_event: Electron.IpcRendererEvent,frame:import('../../shared/automationPreview').PreviewFrame|null)=>callback(frame)
+    ipcRenderer.on(IPC.previewFrame,listener)
+    ipcRenderer.send(IPC.previewReady)
+    return ()=>ipcRenderer.removeListener(IPC.previewFrame,listener)
+  },
   mediaGeneration: input => ipcRenderer.invoke(IPC.mediaGeneration,input),
   liveVoice: input => ipcRenderer.invoke(IPC.liveVoice, input),
   audioDevices: input => ipcRenderer.invoke(IPC.audioDevices, input),
@@ -34,7 +52,7 @@ const api: AthenaAPI = {
   },
   reportSpeechLevel: (input) => ipcRenderer.invoke(IPC.speechLevel, input),
   onSpeechLevel: (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, input: { level: number }) => callback(input)
+    const listener = (_event: Electron.IpcRendererEvent, input: import('../../shared/speech').AvatarMeter) => callback(input)
     ipcRenderer.on(IPC.speechLevelChanged, listener)
     return () => ipcRenderer.removeListener(IPC.speechLevelChanged, listener)
   },
@@ -74,11 +92,12 @@ const api: AthenaAPI = {
     return ()=>{ipcRenderer.removeListener(IPC.voiceAutomationStopped,listener)}
   },
   computerUseCheck: action=>ipcRenderer.invoke(IPC.computerUseCheck,action),
+  authorizedApplications: command => ipcRenderer.invoke(IPC.authorizedApplications, command),
   cancelHandsFreeReply: emergency => ipcRenderer.invoke(IPC.handsFreeCancelReply,emergency),
   clearHandsFreeContext: () => ipcRenderer.invoke(IPC.handsFreeClearContext),
   speakHandsFree: (input) => ipcRenderer.invoke(IPC.handsFreeSpeak, input),
   nextHandsFreeSpeech: (input) => ipcRenderer.invoke(IPC.handsFreeSpeechNext, input),
-  stopHandsFreeSpeech: () => ipcRenderer.invoke(IPC.handsFreeStopSpeech),
+  stopHandsFreeSpeech: options => ipcRenderer.invoke(IPC.handsFreeStopSpeech,options),
   handsFreePlayback: (input) => ipcRenderer.invoke(IPC.handsFreePlayback, input),
   setHandsFreeState: (input: HandsFreeState) => ipcRenderer.invoke(IPC.handsFreeState, input),
   openApplicationByVoice: (input) => ipcRenderer.invoke(IPC.handsFreeOpenApp, { action: 'open-app', ...input }),
@@ -160,6 +179,11 @@ const api: AthenaAPI = {
   getChatGPTStatus: () => ipcRenderer.invoke(IPC.chatGPTStatus),
   codexCommand: input => ipcRenderer.invoke(IPC.codexCommand, input),
   getCodexCLIStatus: (input) => ipcRenderer.invoke(IPC.codexCLIStatus, input),
+  onCodexStatus: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, status: import('../../shared/codex').CodexCLIStatus) => callback(status)
+    ipcRenderer.on(IPC.codexCLIStatusChanged, listener)
+    return () => ipcRenderer.removeListener(IPC.codexCLIStatusChanged, listener)
+  },
   addChatGPTAccount: () => ipcRenderer.invoke(IPC.chatGPTAccountAdd),
   retryAddChatGPTAccount: () => ipcRenderer.invoke(IPC.chatGPTAccountRetry),
   confirmChatGPTAccount: (input) => ipcRenderer.invoke(IPC.chatGPTAccountConfirm, input),
@@ -216,4 +240,4 @@ const api: AthenaAPI = {
 }
 contextBridge.exposeInMainWorld('athena', api)
 
-const meetings: MeetingAPI = { command: input => ipcRenderer.invoke(MEETING_COMMAND, input), subscribe: callback => { const listener = (_event: Electron.IpcRendererEvent, value: MeetingSnapshot) => callback(value); ipcRenderer.on(MEETING_EVENT,listener); return () => ipcRenderer.removeListener(MEETING_EVENT,listener) } }; contextBridge.exposeInMainWorld('meetings', meetings)
+const meetings: MeetingAPI = { onNotesChanged: callback=>{const listener=()=>callback();ipcRenderer.on(MEETING_NOTES_CHANGED,listener);return ()=>ipcRenderer.removeListener(MEETING_NOTES_CHANGED,listener)}, onActivity: callback=>{const listener=(_e:Electron.IpcRendererEvent,value:MeetingActivity)=>callback(value);ipcRenderer.on(MEETING_ACTIVITY,listener);return ()=>ipcRenderer.removeListener(MEETING_ACTIVITY,listener)}, command: input => ipcRenderer.invoke(MEETING_COMMAND, input), subscribe: callback => { const listener = (_event: Electron.IpcRendererEvent, value: MeetingSnapshot) => callback(value); ipcRenderer.on(MEETING_EVENT,listener); return () => ipcRenderer.removeListener(MEETING_EVENT,listener) } }; contextBridge.exposeInMainWorld('meetings', meetings)

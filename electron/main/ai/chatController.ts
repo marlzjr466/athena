@@ -1,8 +1,14 @@
+import type { QuestionAnswers, QuestionRecord, NativeCodexQuestion } from '../../../shared/codex'
+import type { TimelineEvent } from '../../../shared/agent'
+import { antigravityModes, antigravityModeUnavailable } from '../../../shared/antigravity'
+import { redactOutput } from './agentCommands'
+import { accountPreferenceKey, executionEngine, type ExecutionProvider } from '../../../shared/unifiedAccounts'
 import type { RememberedPermissions } from '../permissions/rememberedPermissions'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { chatInputSchema, emptyChatSnapshot, MAX_RESPONSE_LENGTH, stripTrailingSourcesSection, type ChatMessage, type ChatPhase, type ChatResult, type ChatSnapshot } from '../../../shared/chat'
-import { modelCapabilities, sessionCommandSchema, type Attachment, type ConversationConfig, type WorkspaceReference } from '../../../shared/conversations'
+import { chatComputerInstruction } from '../../../shared/applicationAutomation'
+import { chatInputSchema, emptyChatSnapshot, MAX_RESPONSE_LENGTH, type AIChunk, stripTrailingSourcesSection, type ChatMessage, type ChatPhase, type ChatResult, type ChatSnapshot } from '../../../shared/chat'
+import { MAX_ATTACHMENTS, invalidSessionCommandMessage, modelCapabilities, sessionCommandSchema, type Attachment, type ConversationConfig, type WorkspaceReference } from '../../../shared/conversations'
 import { newConversation, type Conversation, type ConversationLibrary, type ConversationStorage } from './conversationRepository'
 import { fitConversationHistory, recentContext } from './contextBudget'
 import type { DeterministicActionResult, PreparedContext } from './AIProvider'
@@ -24,6 +30,7 @@ import { choiceInteractionSchema, parseChoiceInteraction } from '../../../shared
 import { ContinuationController } from './continuationController'
 import { classifyOperation } from './operationRisk'
 import { StreamFault } from './streamRecovery'
+import { restoreCodexTimeline } from './codexHistoryTimeline'
 import type { StreamFailureKind } from '../../../shared/streamDiagnostics'
 
 function thirdPartyEffortKey(config: ConversationConfig): string | null {
@@ -49,14 +56,21 @@ interface ChatHooks {
   contextDefaults?(): ContextSettings
   rememberedPermissions?: RememberedPermissions
   origin?: ConversationOrigin
-  provider(config: ConversationConfig, options?: { isolated: boolean; coding: boolean; purpose?: 'voice-planning' }): Promise<AIProvider>
+  provider(config: ConversationConfig, options?: { isolated: boolean; coding: boolean; purpose?: 'voice-planning'; executionProvider?: ExecutionProvider }): Promise<AIProvider>
   usageProviderId?(provider: AIProvider): string
   childModel?(config: ConversationConfig): import('../../../shared/unifiedAccounts').AccountModel | undefined
   accountIdentity?(): Promise<string | null>
   useCheckpoint?(): boolean
   effectiveModel?(): string | null
   modelSupportsEffort?(model: string | null, effort: ConversationConfig['effort'], route?: ConversationConfig['accountRoute']): boolean | undefined
+  executionProvider?(session: Conversation): ExecutionProvider
+  defaultAccountRoute?(provider: ExecutionProvider): ConversationConfig['accountRoute']
   nativeExecution?(session:Conversation):boolean
+  prepareACPComputer?(session: Conversation, user: ChatMessage, signal: AbortSignal): ProjectTools | undefined
+  requiresChatComputer?(session: Conversation, instruction: string): boolean
+  prepareACPAttachments?(session: Conversation, user: ChatMessage, signal: AbortSignal): Promise<PreparedContext['attachments']>
+  releaseCursor?(id: string): void
+  releaseAntigravity?(id: string): void
   nativeHistory?(session:Conversation):Promise<Array<{turn:import('./codexProtocol/v2/Turn').Turn;items:import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]}>>
   prepareNative?(session: Conversation, messages: ChatMessage[], signal: AbortSignal): Promise<{cwd:string;writableRoots:string[];computer?:ProjectTools;context:PreparedContext}>
   prepare?(session: Conversation, messages: ChatMessage[], signal: AbortSignal, voiceOnly?: boolean): Promise<PreparedContext>
@@ -70,6 +84,7 @@ interface ChatHooks {
   changed(snapshot: ChatSnapshot): void
   phase(phase: ChatPhase, ownership?: AIOwnership, source?: 'floating-voice'): void
   beforeAction?(event: ActionSpeechEvent): Promise<string | undefined>
+  visualTurn?(reply:ChatMessage):void
   taskEnded?(sessionId: string, message: ChatMessage): void
   voiceTimeoutMs?(): number
   adaptiveVoiceReasoning?(): boolean
@@ -83,7 +98,7 @@ interface ChatHooks {
   unreadChanged?(count: number): void
   storeArtifact?(input: { name: string; mimeType: string; bytes: Uint8Array; provider?: string }): Promise<import('../../../shared/chat').GeneratedArtifact>
 }
-interface Generation { nativeConfig?: ConversationConfig; id: string; abort: AbortController; timeout?: ReturnType<typeof setTimeout>; queued: boolean; controllerReserved?: boolean; releaseResource?: () => void; startedAt: number; activityTimeout?: boolean; resumeTimeout?: () => void }
+interface Generation { queueContext: string; config: ConversationConfig; executionProvider?: ExecutionProvider; id: string; abort: AbortController; timeout?: ReturnType<typeof setTimeout>; queued: boolean; controllerReserved?: boolean; releaseResource?: () => void; startedAt: number; activityTimeout?: boolean; resumeTimeout?: () => void }
 export class ChatController {
   private contextPolicy(session = this.current()): ContextSettings { return { ...contextDefaults(), ...this.hooks.contextDefaults?.(), ...session.config.contextSettings } }
   private readonly executionScope = new AsyncLocalStorage<string>()
@@ -152,11 +167,40 @@ export class ChatController {
   private storageFailed = false
   private childCancellations = new Map<string, { sessionId: string; cancel(): void }>()
   private permissionVersions = new Map<string, number>()
+  private executionProvider(session = this.current()): ExecutionProvider | undefined {
+    return session.config.accountRoute?.provider ?? this.hooks.executionProvider?.(session) ?? (this.hooks.resource === 'local' ? 'local' : undefined)
+  }
+  interactiveAntigravity(session = this.current()): boolean { return this.executionProvider(session) === 'antigravity' }
+  private isCodexSession(session: Conversation): boolean {
+    const provider = this.executionProvider(session)
+    return provider ? executionEngine(provider) === 'codex-app-server' : this.hooks.nativeExecution?.(session) === true
+  }
   childModel(config: ConversationConfig) { return this.hooks.childModel?.(config) }
   async childProvider(config: ConversationConfig, accountId: string | null): Promise<AIProvider> {
     if (this.hooks.resource === 'local' && config.accountRoute) throw new ChatError('This local conversation cannot launch an online account through its local runtime. Choose Inherit parent model for local workers, or start the worker from an online conversation.')
     if ((await this.hooks.accountIdentity?.() ?? null) !== accountId) throw new ChatError('The selected account changed. Continue with the original account before launching a sub-agent.')
-    return this.hooks.provider(config, { isolated: true, coding: true })
+    const parent = this.generation?.executionProvider ?? this.executionProvider()
+    if (parent === 'third-party') {
+      const parentRoute = this.generation?.config.accountRoute ?? this.current().config.accountRoute ?? this.hooks.defaultAccountRoute?.(parent)
+      if (config.accountRoute && (config.accountRoute.provider !== parent || config.accountRoute.accountId !== parentRoute?.accountId)) {
+        throw new ChatError('Third-Party Inference workers must use the parent’s inference configuration. Choose Inherit parent model or a worker from the same configuration.')
+      }
+      config = { ...config, accountRoute: parentRoute }
+    }
+    if (parent === 'subscription' || config.accountRoute?.provider === 'subscription') {
+      throw new ChatError('A fallback or delegated Athena sub-agent cannot start Codex. Native Codex owns sub-agents in Codex conversations.')
+    }
+    if (parent === 'cursor' || config.accountRoute?.provider === 'cursor') throw new ChatError('Cursor runs its own native sub-agents inside the Cursor conversation.')
+    if (parent === 'antigravity' || config.accountRoute?.provider === 'antigravity') throw new ChatError('Personal Antigravity sessions accept directly supervised chat. Choose an authorized worker account.')
+    // A selected worker account comes from the explicitly saved Sub-agents
+    // setting. Inherited workers keep the parent execution binding.
+    const provider = await this.hooks.provider(config, { isolated: true, coding: true, executionProvider: parent })
+    if (provider.nativeCodex) throw new ChatError('The selected worker adapter resolved to Codex. No sub-agent was started.')
+    if ((parent === 'third-party' || config.accountRoute?.provider === 'third-party') &&
+      (provider.nativeAgent || provider.nativeAntigravity || provider.nativeCursor || !provider.inferenceConfiguration || !provider.verifyProjectTools)) {
+      throw new ChatError('Third-Party Inference workers require Athena Sandbox. No sub-agent was started.')
+    }
+    return provider
   }
   activeExecution(): ChatMessage | undefined { return this.state.messages.find((entry) => entry.id === this.generation?.id) }
   recordSearchAttempts(attempts: import('../../../shared/searchOutcome').SearchAttempt[]): void {
@@ -235,14 +279,16 @@ export class ChatController {
     checkpoint.resumable = this.contextPolicy(session).safeTaskRecovery && (reply.status !== 'complete' || checkpoint.control?.status === 'blocked' || checkpoint.control?.status === 'waiting-user') && checkpoint.pendingActions.length > 0
     checkpoint.workspaceIds = session.workspaces.map((workspace) => workspace.id)
   }
-  private timeline(reply: ChatMessage, kind: 'started' | 'text' | 'activity' | 'status', text?: string, activityId?: string): void {
+  private timeline(reply: ChatMessage, kind: 'started' | 'text' | 'activity' | 'status', text?: string, activityId?: string, textItemId?: string): void {
+    if (kind === 'text' && !text) return
     const entries = reply.execution?.timeline
     if (!entries || entries.length >= 1100) return
-    if (kind === 'text' && entries.at(-1)?.kind === 'text') {
-      entries[entries.length - 1].text = (entries.at(-1)?.text ?? '') + (text ?? '')
+    const previous = entries.at(-1)
+    if (kind === 'text' && previous?.kind === 'text' && previous.textItemId === textItemId) {
+      previous.text = (previous.text ?? '') + (text ?? '')
       return
     }
-    entries.push({ id: randomUUID(), kind, createdAt: Date.now(), ...(text ? { text } : {}), ...(activityId ? { activityId } : {}) })
+    entries.push({ id: randomUUID(), kind, createdAt: Date.now(), ...(text ? { text } : {}), ...(activityId ? { activityId } : {}), ...(textItemId ? { textItemId } : {}) })
   }
   activity(tool: string, label: string, parentActivityId?: string): string {
     if (this.voiceAbort && !this.generation) {
@@ -281,7 +327,7 @@ export class ChatController {
     activity.label = label.slice(0, 300)
     this.publish()
   }
-  finishActivity(id: string, result: Pick<AgentActivity, 'status' | 'summary' | 'changes' | 'fullOutput'>): void {
+  finishActivity(id: string, result: Pick<AgentActivity, 'status' | 'summary' | 'changes' | 'fullOutput' | 'exitCode' | 'rawCommand'>): void {
     const voice = this.voiceActivities.get(id)
     if (voice) {
       const progress = this.state.automationProgress, step = progress?.steps.find(item => item.id === id)
@@ -313,7 +359,7 @@ export class ChatController {
     const accepted = await manual()
     return accepted && !signal.aborted
   }
-  approve(request: Omit<AgentApproval, 'id'>, signal: AbortSignal): Promise<boolean> {
+  approve(request: Omit<AgentApproval, 'id'>, signal: AbortSignal, nativeRemember?: () => void): Promise<boolean> {
     const session = this.current()
     const execution = session.messages.find((entry) => entry.id === this.generation?.id)?.execution
     if (signal.aborted) return Promise.resolve(false)
@@ -325,7 +371,7 @@ export class ChatController {
         signal.addEventListener('abort', cancel, { once: true })
         void pending.settled.then(() => {
           signal.removeEventListener('abort', cancel)
-          resolve(!signal.aborted && this.generation === owner ? this.approve(request, signal) : false)
+          resolve(!signal.aborted && this.generation === owner ? this.approve(request, signal, nativeRemember) : false)
         })
       })
     }
@@ -355,7 +401,8 @@ export class ChatController {
       const answered = new Promise<void>(done => { notify = done })
       const finish = (allow: boolean, remember = false) => {
         if (settled) return
-        if (allow && remember) {
+        if (allow && remember && request.nativeRememberLabel && nativeRemember && !signal.aborted) nativeRemember()
+        else if (allow && remember) {
           if (!rememberScope || !this.hooks.rememberedPermissions || signal.aborted) throw new Error('This permission cannot be remembered.')
           const current = this.hooks.rememberedPermissions.eligible(rememberScope)
           if (JSON.stringify(current) !== JSON.stringify(rememberScope)) throw new Error('Permission scope changed. Deny this request and retry.')
@@ -540,7 +587,7 @@ export class ChatController {
     const state = this.states.get(session.id) ?? { ...emptyChatSnapshot(), messages: session.messages }
     return structuredClone({ ...state, nativeCodex:session.nativeCodex, codexAccess:session.codexAccess, mediaFocus: this.mediaFocus?.sessionId===session.id && Date.now()-this.mediaFocus.requestedAt<15000 ? this.mediaFocus : undefined, revision: this.revision, error: this.storageFailed ? 'Saved history is unreadable. New changes cannot be saved until conversations.json is restored from a backup and Athena is restarted.' : state.error, cursorModelNotice: this.cursorModelNotice, messages: session.messages.slice(-this.pageSize), sessionId: session.id, config: session.config, draft: session.draft,
       attachments: session.attachments, workspaces: session.workspaces.map((workspace) => ({ ...workspace, authorized: this.hooks.authorized?.(workspace.id) ?? false })),
-      sessions: this.library.sessions.map(({ id, title, createdAt, updatedAt, config, workspaces, unreadCompletion, messages }) => { const approval = [...messages].reverse().find((message) => message.execution?.approval)?.execution?.approval; return { id, title, createdAt, updatedAt, config, project: workspaces[0], executionStatus: approval ? 'waiting-approval' as const : this.generations.get(id)?.queued ? 'queued' as const : this.generations.has(id) ? 'running' as const : messages.at(-1)?.execution?.status === 'waiting-auth' || /Request interrupted when Athena closed/.test(messages.at(-1)?.error ?? '') ? 'paused' as const : undefined, ...(approval ? { pendingApprovalId: approval.id } : {}), unreadCompletion } }).sort((a, b) => b.updatedAt - a.updatedAt), hasMore: session.messages.length > this.pageSize,
+      sessions: this.library.sessions.map(({ id, title, createdAt, updatedAt, config, workspaces, unreadCompletion, messages }) => { const approval = [...messages].reverse().find((message) => message.execution?.approval)?.execution?.approval; return { id, title, createdAt, updatedAt, config, project: workspaces[0], executionStatus: approval ? 'waiting-approval' as const : messages.at(-1)?.nativeCodexQuestion && this.generations.has(id) ? 'waiting-input' as const : this.generations.get(id)?.queued ? 'queued' as const : this.generations.has(id) ? 'running' as const : messages.at(-1)?.execution?.status === 'waiting-auth' || /Request interrupted when Athena closed/.test(messages.at(-1)?.error ?? '') ? 'paused' as const : undefined, ...(approval ? { pendingApprovalId: approval.id } : {}), unreadCompletion } }).sort((a, b) => b.updatedAt - a.updatedAt), hasMore: session.messages.length > this.pageSize,
       voiceSearchPreview: this.voiceSearchPreview?.sessionId === session.id ? this.voiceSearchPreview.message : undefined })
   }
   /** A transient voice-only turn using the selected provider, model, effort and project retrieval.
@@ -709,18 +756,18 @@ export class ChatController {
     try { this.storage?.save(this.library); return true }
     catch { this.state.error = 'Could not save conversation history. Check disk space and folder permissions; keep Athena open and retry.'; return false }
   }
-  sessionChanged(): void { const session = this.current(); if (!this.hooks.nativeExecution?.(session) && session.config.agentMode === 'full-access' && session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id) session.config.agentMode = 'ask'; session.updatedAt = Date.now(); this.publish() }
+  sessionChanged(): void { const session = this.current(); if (!this.isCodexSession(session) && session.config.agentMode === 'full-access' && session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id) session.config.agentMode = 'ask'; session.updatedAt = Date.now(); this.publish() }
   addAttachments(id: string, attachments: Attachment[]): void {
     const session = this.getSession(id)
     if (!session || (id === this.library.activeId && this.generation)) throw new ChatError('Wait for the response before attaching files.')
-    if (session.attachments.length + attachments.length > 8) throw new ChatError('Attach up to 8 files per message.')
+    if (session.attachments.length + attachments.length > MAX_ATTACHMENTS) throw new ChatError(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
     session.attachments.push(...attachments); this.publish()
   }
   addWorkspace(id: string, workspace: WorkspaceReference): void {
     const session = this.getSession(id)
     if (!session) throw new ChatError('Conversation is no longer available.')
     for (const conversation of this.library.sessions) conversation.workspaces = conversation.workspaces.map((entry) => entry.id === workspace.id ? { ...workspace } : entry)
-    if (!session.workspaces.some((entry) => entry.id === workspace.id)) { if (session.workspaces.length >= 8) throw new ChatError('Connect up to 8 projects per conversation.'); if (!this.hooks.nativeExecution?.(session) && !session.workspaces.length && session.config.agentMode === 'full-access') session.config.agentMode = 'ask'; session.workspaces.push(workspace) }
+    if (!session.workspaces.some((entry) => entry.id === workspace.id)) { if (session.workspaces.length >= 8) throw new ChatError('Connect up to 8 projects per conversation.'); if (!this.isCodexSession(session) && !session.workspaces.length && session.config.agentMode === 'full-access') session.config.agentMode = 'ask'; session.workspaces.push(workspace) }
     this.publish()
   }
   consolidateWorkspace(workspace: WorkspaceReference, legacyIds: string[]): void {
@@ -784,12 +831,22 @@ export class ChatController {
   }
   command(input: unknown, resolvedCommand?: SlashCommandMeta): ChatResult {
     const parsed = sessionCommandSchema.safeParse(input)
-    if (!parsed.success || this.disposed) return { ok: false, message: 'Invalid conversation operation.' }
+    if (!parsed.success) return { ok: false, message: invalidSessionCommandMessage(input) }
+    if (this.disposed) return { ok: false, message: 'Invalid conversation operation.' }
     const command = parsed.data
     if (command.action === 'codex-answer') {
-      const pending=this.nativeAnswers.get(command.id)
-      if(!pending || pending.requestId!==command.requestId)return {ok:false,message:'This Codex question is no longer pending.'}
-      pending.resolve(command.answers)
+      const pending=this.nativeAnswers.get(command.eventId)
+      if (!pending || pending.record.status !== 'pending' || pending.sessionId !== command.id || pending.request.requestId !== command.requestId ||
+        this.generations.get(command.id)?.id !== pending.executionId) return {ok:false,message:'This question is no longer pending.'}
+      const { questions, provider } = pending.request
+      const answers = command.answers
+      const skipping = !Object.keys(answers).length && provider === 'Cursor'
+      if (!skipping && (Object.keys(answers).length !== questions.length || questions.some(q => {
+        const values = answers[q.id]?.answers
+        return !values?.length || (!q.allowMultiple && values.length !== 1) || values.some(value => !value.trim() ||
+          (q.options?.length && !q.isOther && !q.options.some(option => (option.value ?? option.label) === value)))
+      }))) return {ok:false,message:'Select a valid answer for each question.'}
+      pending.resolve(answers)
       return {ok:true}
     }
     if (command.action === 'create') {
@@ -810,8 +867,23 @@ export class ChatController {
         try { approval.resolve(command.allow, command.remember); return { ok: true } }
         catch { return { ok: false, message: 'Permission could not be saved or its scope changed. No operation was approved. Retry, deny, or use Allow once.' } }
       }
+      if (command.action === 'cursor-mode' || (command.action === 'agent-mode' || command.action === 'project-permissions') && this.executionProvider(session) === 'cursor') {
+        if (this.executionProvider(session) !== 'cursor') return { ok:false, message:'Select a Cursor account for this operation.' }
+        const mode = command.action === 'cursor-mode' ? command.mode : command.mode === 'read-only' ? 'ask' : command.mode === 'ask' ? 'agent' : undefined
+        if (!mode) return { ok:false, message:'Cursor ACP supports Agent with native approvals, Plan, and Ask.' }
+        session.config.cursorMode = mode
+        session.config.agentMode = mode === 'agent' ? 'ask' : 'read-only'
+        if (command.action === 'project-permissions') session.config.contextSettings = { ...this.contextPolicy(session), allowProjectCommands:command.allowCommands, allowProjectDeletion:command.allowDeletion }
+        this.save(); this.publish(); return {ok:true}
+      }
+      if ((command.action === 'agent-mode' || command.action === 'project-permissions') && this.executionProvider(session) === 'antigravity') {
+        if (!antigravityModes[command.mode]) return { ok: false, message: antigravityModeUnavailable }
+        session.config.agentMode = command.mode
+        this.publish(); this.save()
+        return { ok: true }
+      }
       if (command.action === 'agent-mode') {
-        if (this.hooks.nativeExecution?.(session)) {
+        if (this.isCodexSession(session)) {
           if (command.mode === 'full-access' && !session.config.codexFullAccessConfirmed && command.confirmed !== true) return {ok:false,message:'Confirm unrestricted Codex Full Access in the composer before enabling it.'}
           session.config.agentMode = command.mode
           if (command.mode === 'full-access') session.config.codexFullAccessConfirmed = true
@@ -859,6 +931,8 @@ export class ChatController {
           this.stopSession(command.id)
         }
         try { this.storage?.archive(session) } catch { return { ok: false, message: 'Could not archive the conversation. Nothing was deleted.' } }
+        if (session.nativeCursor) this.hooks.releaseCursor?.(session.nativeCursor.id)
+        if (session.nativeAntigravity) this.hooks.releaseAntigravity?.(session.nativeAntigravity.id)
         this.media?.release(session)
         this.library.sessions = this.library.sessions.filter((entry) => entry.id !== command.id)
         this.discardSessionState(command.id)
@@ -867,23 +941,47 @@ export class ChatController {
         if (this.library.activeId === command.id) this.switchTo(this.library.sessions[0].id)
       }
       if (command.action === 'configure') {
-        if (this.generation && session.id === this.library.activeId) return { ok: false, message: 'Stop the response before switching models.' }
-        if (command.config.agentMode === 'full-access' && (this.hooks.nativeExecution?.({...session,config:command.config}) ? !session.config.codexFullAccessConfirmed : session.config.agentMode !== 'full-access' || session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id)) return { ok: false, message: 'Enable Full Access from the composer and confirm its warning.' }
+        if (this.generations.has(session.id)) return { ok: false, message: 'Stop the response before switching models.' }
+        if (JSON.stringify(command.config.accountRoute ?? null) !== JSON.stringify(session.config.accountRoute ?? null)) return { ok: false, message: 'Select a model from the intended account to change providers.' }
+        if (command.config.agentMode === 'full-access' && (this.isCodexSession({...session,config:command.config}) ? !session.config.codexFullAccessConfirmed : session.config.agentMode !== 'full-access' || session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id)) return { ok: false, message: 'Enable Full Access from the composer and confirm its warning.' }
         rememberThirdPartyEffort(session.config)
-        session.config = { ...command.config, thirdPartyEfforts: { ...session.config.thirdPartyEfforts, ...command.config.thirdPartyEfforts }, fullAccessWorkspaceId: session.config.fullAccessWorkspaceId, codexFullAccessConfirmed:session.config.codexFullAccessConfirmed, effort: (this.hooks.modelSupportsEffort?.(command.config.model, command.config.effort, command.config.accountRoute) ?? modelCapabilities(command.config.model).efforts.includes(command.config.effort)) ? command.config.effort : 'auto' }
+        session.config = { ...command.config, thirdPartyEfforts: { ...session.config.thirdPartyEfforts, ...command.config.thirdPartyEfforts }, fullAccessWorkspaceId: session.config.fullAccessWorkspaceId, codexFullAccessConfirmed:session.config.codexFullAccessConfirmed, effort: this.interactiveAntigravity(session) || (this.hooks.modelSupportsEffort?.(command.config.model, command.config.effort, command.config.accountRoute) ?? modelCapabilities(command.config.model).efforts.includes(command.config.effort)) ? command.config.effort : 'auto' }
       }
       if (command.action === 'configure-model') {
-        if (this.generation && session.id === this.library.activeId) return { ok: false, message: 'Stop the response before switching models.' }
+        if (this.generations.has(session.id)) return { ok: false, message: 'Stop the response before switching models.' }
         rememberThirdPartyEffort(session.config)
         session.config.model = command.model
         const saved = thirdPartyEffortKey(session.config)
         if (saved) session.config.effort = session.config.thirdPartyEfforts?.[saved] ?? 'auto'
-        if (!(this.hooks.modelSupportsEffort?.(command.model, session.config.effort, session.config.accountRoute) ?? modelCapabilities(command.model).efforts.includes(session.config.effort))) session.config.effort = 'auto'
+        if (!this.interactiveAntigravity(session) && !(this.hooks.modelSupportsEffort?.(command.model, session.config.effort, session.config.accountRoute) ?? modelCapabilities(command.model).efforts.includes(session.config.effort))) session.config.effort = 'auto'
       }
       if (command.action === 'select-account-model') {
+        if (this.hooks.resource === 'local') return { ok: false, message: 'Choose an installed local model for this conversation.' }
         if (this.generations.has(session.id)) return { ok: false, message: 'Stop this conversation before switching its account or model.' }
-        const leavingThirdParty = session.config.accountRoute?.provider === 'third-party'
+        const previousRoute = session.config.accountRoute
+        const leavingThirdParty = previousRoute?.provider === 'third-party'
+        const nextKey = accountPreferenceKey(command.route)
+        const previousProvider = this.executionProvider(session)
+        const boundRoute = previousRoute ?? (previousProvider ? this.hooks.defaultAccountRoute?.(previousProvider) : undefined)
+        const accountChanged = boundRoute ? accountPreferenceKey(boundRoute) !== nextKey
+          : previousProvider !== undefined && (previousProvider !== command.route.provider ||
+            previousProvider === 'subscription' && command.route.accountId !== 'codex-local')
         rememberThirdPartyEffort(session.config)
+        if (accountChanged) {
+          const previousKey = previousRoute ? accountPreferenceKey(previousRoute) : accountPreferenceKey({provider: 'subscription', accountId: 'codex-local'})
+          if (session.nativeCodex) (session.previousCodexThreads ??= {})[previousKey] = session.nativeCodex
+          session.nativeCodex = session.previousCodexThreads?.[nextKey]
+          session.codexAccess = undefined
+          this.nativeHistoryReadAt.delete(session.id)
+          if (session.config.agentMode !== 'read-only') session.config.agentMode = 'ask'
+          session.config.codexFullAccessConfirmed = undefined
+          session.config.fullAccessWorkspaceId = undefined
+          if (session.config.contextSettings) {
+            session.config.contextSettings.allowProjectCommands = false
+            session.config.contextSettings.allowProjectDeletion = false
+          }
+          session.config.effort = 'auto'
+        }
         session.config.accountRoute = command.route
         session.config.model = command.model
         delete session.config.cursorPendingModel
@@ -891,11 +989,11 @@ export class ChatController {
         const saved = thirdPartyEffortKey(session.config)
         if (saved) session.config.effort = session.config.thirdPartyEfforts?.[saved] ?? 'auto'
         else if (leavingThirdParty) session.config.effort = 'auto'
-        if (!(this.hooks.modelSupportsEffort?.(command.model, session.config.effort, session.config.accountRoute) ?? modelCapabilities(command.model).efforts.includes(session.config.effort))) session.config.effort = 'auto'
+        if (!this.interactiveAntigravity(session) && !(this.hooks.modelSupportsEffort?.(command.model, session.config.effort, session.config.accountRoute) ?? modelCapabilities(command.model).efforts.includes(session.config.effort))) session.config.effort = 'auto'
         session.contextCheckpoint = undefined
       }
       if (command.action === 'configure-effort') {
-        if (this.generation && session.id === this.library.activeId) return { ok: false, message: 'Stop the response before changing reasoning effort.' }
+        if (this.generations.has(session.id)) return { ok: false, message: 'Stop the response before changing reasoning effort.' }
         if (!(this.hooks.modelSupportsEffort?.(session.config.model, command.effort, session.config.accountRoute) ?? modelCapabilities(session.config.model).efforts.includes(command.effort))) return { ok: false, message: 'The selected model does not support that reasoning effort.' }
         session.config.effort = command.effort
         rememberThirdPartyEffort(session.config)
@@ -903,7 +1001,9 @@ export class ChatController {
       if (command.action === 'draft') session.draft = command.text
       if (command.action === 'more' && session.id === this.library.activeId) this.pageSize += 60
       if (command.action === 'edit') {
-        if (session.nativeCodex) return {ok:false,message:'Native Codex history cannot be rewritten here. Send a correction as a new message or create a new conversation.'}
+        if (session.nativeCursor && this.executionProvider(session) === 'cursor') return {ok:false,message:'Cursor owns this session history. Send a correction in a new message.'}
+        if (session.nativeAntigravity && this.interactiveAntigravity(session)) return {ok:false,message:'Antigravity owns this session history. Send a correction in a new message.'}
+        if (session.nativeCodex || session.previousCodexThreads || session.messages.some(message => message.nativeTurnId)) return {ok:false,message:'Native Codex history cannot be rewritten here. Send a correction as a new message or create a new conversation.'}
         if (session.id !== this.library.activeId || this.generation) return { ok: false, message: 'Stop the response and select this conversation before editing.' }
         const index = session.messages.findIndex((message) => message.id === command.messageId && message.role === 'user')
         if (index < 0) return { ok: false, message: 'User message not found.' }
@@ -934,6 +1034,8 @@ export class ChatController {
   private publish(forceBroadcast = false): void {
     clearTimeout(this.publishTimer); this.publishTimer = undefined
     this.revision++
+    const reply=this.state.messages.at(-1)
+    if(this.generation && reply?.id===this.generation.id && reply.status==='streaming')this.hooks.visualTurn?.(reply)
     if (!this.generations.size) this.save()
     else if (!this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 500)
     if (!this.disposed && (forceBroadcast || this.scopedId === this.library.activeId)) this.hooks.changed(this.snapshot())
@@ -952,17 +1054,19 @@ export class ChatController {
     this.state.ownership = this.state.messages.at(-1)?.ownership
     this.hooks.phase(phase, this.state.ownership)
   }
-  send(input: unknown, resolvedCommand?: SlashCommandMeta): ChatResult {
+  send(input: unknown, resolvedCommand?: SlashCommandMeta, origin?: 'composer'): ChatResult {
+    if (this.interactiveAntigravity() && origin !== 'composer') return { ok: false, message: 'Submit this Antigravity request directly from the chat composer.' }
     const parsed = chatInputSchema.safeParse(input)
     if (!parsed.success) return { ok: false, message: 'Enter a message of 1–12,000 characters.' }
     if (parsed.data.sessionId && parsed.data.sessionId !== this.library.activeId) return { ok: false, message: 'Conversation changed. Review your message and send again.' }
     if (parsed.data.requestId && this.state.messages.some((entry) => entry.requestId === parsed.data.requestId)) return { ok: true }
     if (this.disposed || this.generation || this.voiceAbort) return { ok: false, message: 'Wait for Athena, or stop the current response first.' }
+    if (this.interactiveAntigravity() && this.running >= this.maxConcurrent()) return { ok: false, message: 'All chat execution slots are occupied. Send your Antigravity prompt when a slot is available.' }
     if (this.state.messages.length >= 9998) return { ok: false, message: 'Start a new conversation to continue (10,000 message limit).' }
     const session = this.current()
     // Ordinary Codex messages go to the native harness, including media intent.
     // Explicit media-mode commands remain a separately selected Athena feature.
-    const op = resolvedCommand || this.hooks.nativeExecution?.(session) ? undefined : this.media?.intent(session, parsed.data.text)
+    const op = resolvedCommand || this.isCodexSession(session) || this.executionProvider(session) === 'antigravity' ? undefined : this.media?.intent(session, parsed.data.text)
     if (op) return this.createMediaMessage(session,{action:'generate',sessionId:session.id,requestId:parsed.data.requestId??randomUUID(),operation:op,prompt:parsed.data.text,parentId:session.attachments.some(a=>a.kind==='image'||a.kind==='video')?undefined:session.config.mediaParentId,options:{}})
     this.voiceSearchPreview = undefined
     if (!session.messages.length && session.title === 'New conversation') session.title = parsed.data.text.replace(/\s+/g, ' ').slice(0, 72)
@@ -983,9 +1087,23 @@ export class ChatController {
     const last = this.state.messages.at(-1)
     if (!last || last.role !== 'assistant') return { ok: false, message: 'There is no response to retry.' }
     if (last.mediaJob) return { ok: false, message: 'Use the media controls to track or explicitly generate another result.' }
-    const native = this.current().nativeCodex
+    const session = this.current()
     const user = this.state.messages.findLast(message => message.role === 'user')
-    if (this.hooks.nativeExecution?.(this.current()) && native?.turnId && native.lastMessageId === user?.id && native.submission !== 'pending' && last.status !== 'complete') {
+    const priorRoute = last.execution?.routing
+    if (priorRoute?.engine === 'cursor-acp' && (this.executionProvider(session) !== 'cursor' || session.nativeCursor?.lastMessageId === user?.id)) {
+      return { ok:false, message:'This turn belongs to the saved Cursor session. Send a new follow-up in that session to continue without repeating the original operation.' }
+    }
+    if (priorRoute?.engine === 'antigravity-acp' && this.executionProvider(session) !== 'antigravity') {
+      return { ok: false, message: 'Select the original Antigravity account or send a new instruction to the selected provider.' }
+    }
+    if (session.nativeAntigravity?.lastMessageId && session.nativeAntigravity.lastMessageId === user?.id) {
+      return { ok: false, message: 'That prompt was already submitted to Antigravity. Send a follow-up so the agent can inspect its existing session before continuing.' }
+    }
+    const native = session.nativeCodex
+    if (last.nativeTurnId && (!native || priorRoute && priorRoute.accountId !== this.current().config.accountRoute?.accountId)) {
+      return { ok: false, message: 'Select the original Codex account to retry this turn, or send a new instruction to the selected provider.' }
+    }
+    if (this.isCodexSession(this.current()) && native?.turnId && native.lastMessageId === user?.id && native.submission !== 'pending' && last.status !== 'complete') {
       // An explicit continuation is new input on the same native thread. Reusing
       // the old client message ID only reconciles that already-submitted turn.
       // The adapter checks that the prior turn is idle before submitting this.
@@ -998,11 +1116,26 @@ export class ChatController {
     this.start(resumable || Boolean(last.execution?.activities.length))
     return { ok: true }
   }
-  private start(resuming = false): void {
+  private start(resuming = false, continuationConfig?: ConversationConfig): void {
     const reply: ChatMessage = { id: randomUUID(), role: 'assistant', content: '', status: 'streaming', createdAt: Date.now() }
     reply.execution = { startedAt: reply.createdAt, updatedAt: reply.createdAt, status: 'working', activities: [], timeline: [] }
+    const session = this.current()
+    const provider = this.executionProvider(session)
+    const config = structuredClone(continuationConfig ?? {
+      ...session.config, contextSettings: this.contextPolicy(session),
+      accountRoute: session.config.accountRoute ?? (provider && this.hooks.defaultAccountRoute?.(provider) || undefined),
+    })
+    if (provider) {
+      const engine = executionEngine(provider)
+      reply.execution.routing = {
+        conversationId: session.id, provider, accountId: config.accountRoute?.accountId, requestedModel: config.model,
+        engine, effort: config.effort, access: config.agentMode ?? 'ask',
+        toolPath: engine === 'codex-app-server' ? 'codex-native' : engine === 'antigravity-acp' ? 'antigravity-native' : engine === 'cursor-acp' ? 'cursor-native' : 'athena-tools', fallback: 'none',
+        ...(provider === 'third-party' ? { inferenceConfiguration: { toolCalling: 'unverified' } } : {}),
+      }
+    }
     const request = [...this.state.messages].reverse().find((entry) => entry.role === 'user')
-    if (!this.hooks.nativeExecution?.(this.current())) {
+    if (!this.isCodexSession(session) && provider !== 'antigravity') {
       if (request?.command) this.timeline(reply, 'started', `${resuming ? 'Continuing' : 'Starting'} ${request.command.name}.`)
       else if (!resuming && this.current().workspaces.length && this.state.messages.filter((entry) => entry.role === 'user').length === 1) this.timeline(reply, 'started', 'I’ll inspect the authorized project and its current state before making changes.')
       reply.execution.taskCheckpoint = { taskId: reply.id, model: this.hooks.effectiveModel?.() ?? this.current().config.model ?? '', originalRequest: [...this.state.messages].reverse().find((entry) => entry.role === 'user')?.content ?? '', workspaceIds: this.current().workspaces.map((entry) => entry.id), instructionMessageIds: this.state.messages.filter((entry) => entry.role === 'user').map((entry) => entry.id), completedOperationIds: [], modifiedFiles: [], verificationOperationIds: [], verificationGates: { productionBuild: 'not-run', developmentServer: 'not-run', browserVerification: 'not-run' }, pendingActions: ['Complete the user request and applicable verification.'], updatedAt: reply.createdAt, continuationAttempts: 0 }
@@ -1014,11 +1147,10 @@ export class ChatController {
       Object.assign(reply.execution.taskCheckpoint, { conversationId: this.current().id, requestedModel: this.current().config.model ?? undefined, effort: this.current().config.effort, permissionMode: this.current().config.agentMode, accountRoute: JSON.stringify(this.current().config.accountRoute ?? null) })
       if (!this.contextPolicy().taskCheckpoints) reply.execution.taskCheckpoint = undefined
     }
-    const context = recentContext(this.state.messages, Infinity)
-    const messages = context.messages
+    const messages = provider === 'antigravity' && request ? [request] : recentContext(this.state.messages, Infinity).messages
     this.state.contextNotice = undefined
     const abort = new AbortController()
-    const generation: Generation = { id: reply.id, abort, queued: true, startedAt: performance.now(), nativeConfig:this.hooks.nativeExecution?.(this.current()) ? structuredClone(this.current().config) : undefined }
+    const generation: Generation = { id: reply.id, queueContext: this.followupContext(session), abort, queued: true, startedAt: performance.now(), config, executionProvider: provider }
     this.generation = generation
     reply.ownership = { origin: this.hooks.origin ?? 'online-chat', sessionId: this.current().id, correlationId: reply.id }
     this.state.messages.push(reply)
@@ -1060,11 +1192,12 @@ export class ChatController {
   private readonly nativeHistoryReadAt = new Map<string,number>()
   async refreshNativeHistory(id = this.library.activeId): Promise<void> {
     const session=this.getSession(id)
-    if(!session?.nativeCodex || this.generations.has(id) || !this.hooks.nativeHistory || Date.now()-(this.nativeHistoryReadAt.get(id)??0)<10_000)return
+    if(!session?.nativeCodex || !this.isCodexSession(session) || this.generations.has(id) || !this.hooks.nativeHistory || Date.now()-(this.nativeHistoryReadAt.get(id)??0)<10_000)return
+    const thread = session.nativeCodex
     this.nativeHistoryReadAt.set(id,Date.now())
-    const history=await this.hooks.nativeHistory(session)
-    if(this.generations.has(id))return
-    for(const {turn,items} of history.reverse()) {
+    const history=await this.hooks.nativeHistory({...session,nativeCodex:thread})
+    if(session.nativeCodex !== thread || !this.isCodexSession(session) || this.generations.has(id))return
+    for(const {turn,items} of history.toReversed()) {
       let reply=session.messages.find(m=>m.nativeTurnId===turn.id && m.role==='assistant')
       if(!reply) {
         // Do not import arbitrary external messages into an unrelated conversation.
@@ -1072,25 +1205,87 @@ export class ChatController {
         reply={id:randomUUID(),role:'assistant',content:'',createdAt:(turn.startedAt??Date.now()/1000)*1000,status:'stopped',nativeTurnId:turn.id}
         session.messages.push(reply)
       }
-      reply.content=items.filter(e=>e.item.type==='agentMessage').map(e=>e.item.type==='agentMessage'?e.item.text:'').join('\n\n').slice(0,MAX_RESPONSE_LENGTH)
-      reply.status=turn.status==='completed'?'complete':turn.status==='failed'?'error':'stopped'
-      reply.error=turn.status==='completed'?undefined:turn.error?.message??'Codex has not reported a completed turn. No operation was replayed.'
-      if(reply.execution){reply.execution.status=turn.status==='completed'?'complete':'error';reply.execution.finishedAt=(turn.completedAt??Date.now()/1000)*1000;reply.execution.timeline=undefined}
+      const canonical = items.flatMap(({ item }) => item.type === 'agentMessage' ? [item.text] : []).join('\n\n').slice(0, MAX_RESPONSE_LENGTH)
+      const recorded = reply.execution?.timeline?.filter((event) => event.kind === 'text').map((event) => event.text ?? '').join('')
+      const status = turn.status === 'completed' ? 'complete' : 'error'
+      const finishedAt = (turn.completedAt ?? Date.now() / 1000) * 1000
+      reply.status = turn.status === 'completed' ? 'complete' : turn.status === 'failed' ? 'error' : 'stopped'
+      reply.error = turn.status === 'completed' ? undefined : turn.error?.message ?? 'Codex has not reported a completed turn. No operation was replayed.'
+      const execution = reply.execution ??= { startedAt: reply.createdAt, updatedAt: finishedAt, status, providerId: 'codex-subscription', activities: [] }
+      execution.status = status
+      execution.finishedAt = finishedAt
+      for (const {item} of items) if (item.type === 'userMessage' && item.clientId) {
+        const input = execution.timeline?.find(event => event.kind === 'user-input' && event.id === item.clientId)
+        if (input) input.delivery = 'accepted'
+      }
+      if (items.length && (canonical || !reply.content) && (!execution.timeline?.length || recorded?.trimEnd() !== canonical.trimEnd())) {
+        restoreCodexTimeline(execution, items, turn.status === 'completed')
+      }
+      if (canonical || !reply.content) reply.content = canonical
     }
     this.save();this.publish(true)
   }
-  async steerNative(id:string,text:string):Promise<ChatResult> {
-    const steer=this.nativeSteering.get(id),session=this.getSession(id)
-    if(!steer || !session || !text.trim() || text.length>12000)return {ok:false,message:'This native Codex turn is not available for follow-up input.'}
-    const message:ChatMessage={id:randomUUID(),role:'user',content:text,status:'complete',createdAt:Date.now()}
-    try {await steer(text,message.id);session.messages.push(message);session.draft='';this.save();this.publish(true);return {ok:true}}
-    catch {return {ok:false,message:'Codex did not confirm the follow-up. It was not automatically retried; check native history before sending it again.'}}
+  async steerNative(id: string, text: string): Promise<ChatResult> {
+    const generation = this.generations.get(id)
+    if (!generation || !this.nativeSteering.has(id) || !this.getSession(id)?.messages.some(m => m.id === generation.id && m.execution?.providerId === 'codex-subscription')) return {ok:false,message:'This native turn is no longer available.'}
+    return this.turnInput({action:'turn-input', id, executionId:generation.id, inputId:randomUUID(), text})
   }
-  private readonly nativeAnswers = new Map<string, { requestId: string; resolve(answers: Record<string,{answers:string[]}>): void }>()
+
+  async turnInput(command: Extract<import('../../../shared/conversations').SessionCommand, {action:'turn-input'}>): Promise<ChatResult> {
+    const session = this.getSession(command.id)
+    const reply = session?.messages.find(message => message.id === command.executionId)
+    const events = reply?.execution?.timeline
+    const generation = this.generations.get(command.id)
+    const previous = events?.find(event => event.kind === 'user-input' && event.id === command.inputId)
+    if (previous) return {ok:['accepted','queued','continued'].includes(previous.delivery ?? ''), message:'This instruction has already been submitted.'}
+    if (!session || !reply || !events || generation?.id !== reply.id || reply.status !== 'streaming' || !command.text.trim() ||
+      command.text.length > 12000 || events.length >= 1099) return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
+    if (command.choicePrompt && (events.some(event => event.choicePrompt === command.choicePrompt && event.delivery !== 'unsent') || reply.nativeCodexQuestion || !reply.content.trimEnd().endsWith(command.choicePrompt.trimEnd()) ||
+      !parseChoiceInteraction(command.choicePrompt,{conversationId:session.id,messageId:reply.id}))) return {ok:false,message:'The question changed. Review the current options.'}
+    const steer = this.nativeSteering.get(session.id)
+    const native = !!steer || generation.executionProvider === 'subscription' || reply.execution?.providerId === 'codex-subscription' || (!generation.executionProvider && this.isCodexSession(session))
+    if (native && !steer) return {ok:false,message:'Codex is connecting. Your instruction is still in the composer.'}
+    if (!steer && events.filter(e => e.delivery === 'queued').reduce((n,e) => n + (e.text?.length ?? 0) + 2, command.text.length) > 12000)
+      return {ok:false,message:'The follow-up queue is full. Your instruction is still in the composer.'}
+    const event: TimelineEvent = {id:command.inputId,kind:'user-input',text:command.text,createdAt:Date.now(),delivery:steer ? 'sending' : 'queued',choicePrompt:command.choicePrompt}
+    events.push(event)
+    if (!this.save()) {
+      events.pop()
+      return {ok:false,message:'Athena could not save this instruction. Your text is still available.'}
+    }
+    this.publish(true)
+    if (!steer) return {ok:true}
+    try {
+      await steer(command.text, command.inputId)
+      event.delivery = 'accepted'
+      return {ok:true}
+    } catch {
+      event.delivery = 'unconfirmed'
+      return {ok:false,message:'The provider did not confirm delivery. The instruction is saved in the conversation.'}
+    } finally { this.save(); this.publish(true) }
+  }
+
+  private followupContext(session: Conversation): string {
+    return JSON.stringify([this.executionProvider(session), session.config, session.workspaces.map(w => w.id)])
+  }
+
+  private finishQueuedInputs(reply: ChatMessage, generation: Generation, completed: boolean): void {
+    const queued = reply.execution?.timeline?.filter(event => event.delivery === 'queued') ?? []
+    if (!queued.length) return
+    const session = this.current()
+    const deliver = completed && generation.queueContext === this.followupContext(session) && session.messages.length < 9998
+    for (const event of queued) event.delivery = deliver ? 'continued' : 'unsent'
+    if (deliver) {
+      session.messages.push({id:randomUUID(),queuedFrom:reply.id,role:'user',content:queued.map(event => event.text).join('\n\n'),status:'complete',createdAt:Date.now()})
+      this.start(false, generation.config)
+    } else { this.save(); this.publish(true) }
+  }
+
+  private readonly nativeAnswers = new Map<string, { record: QuestionRecord; request: NativeCodexQuestion; sessionId: string; executionId: string; resolve(answers: QuestionAnswers): void }>()
   private readonly nativeSteering = new Map<string, (text: string, id: string) => Promise<void>>()
   private async generateNative(provider: AIProvider, generation: Generation, reply: ChatMessage, messages: ChatMessage[]): Promise<void> {
     const session = this.current(), signal = generation.abort.signal
-    const config = generation.nativeConfig ?? structuredClone(session.config)
+    const config = generation.config
     clearTimeout(generation.timeout)
     if (!this.hooks.prepareNative) throw new ChatError('Native Codex workspace configuration is unavailable.')
     if (reply.execution) {
@@ -1100,71 +1295,317 @@ export class ChatController {
     }
     session.contextCheckpoint = undefined
     const prepared = await this.hooks.prepareNative({...session,config}, messages, signal)
-    if (!session.nativeCodex && session.messages.some(m => m.role === 'assistant' && m.id !== reply.id)) {
-      this.state.contextNotice = 'A new native Codex thread starts here. Earlier Athena messages remain visible but were not replayed. Include any previous requirements you want Codex to use.'
+    if (reply.execution?.routing) reply.execution.routing.workingDirectory = prepared.cwd
+    const user = messages.findLast(message => message.role === 'user')
+    const historyEnd = messages.findLastIndex(message => message.id === user?.id)
+    const thread = session.nativeCodex
+    const nativeStart = thread ? messages.findLastIndex(message =>
+      message.id === thread.lastMessageId || Boolean(thread.turnId && message.nativeTurnId === thread.turnId)) : -1
+    const prior = messages.slice(Math.max(0, nativeStart + 1), historyEnd).slice(-8)
+    const externalHistory = prior.some(message => message.execution?.routing &&
+      (message.execution.routing.provider !== 'subscription' || message.execution.routing.accountId !== config.accountRoute?.accountId))
+    const conversationHandoff = externalHistory ? prior
+      .filter(message => message.status === 'complete' && message.content)
+      .map(message => ({ role: message.role, text: redactOutput(message.content).slice(0, 700) })) : undefined
+    if (!session.nativeCodex && session.messages.some(message => message.role === 'assistant' && message.id !== reply.id)) {
+      this.state.contextNotice = conversationHandoff?.length
+        ? 'A new native Codex thread starts here with recent conversation text. Earlier turns and tool actions remain in their original history.'
+        : 'A new native Codex thread starts here. Earlier Athena messages remain visible but were not replayed. Include any previous requirements you want Codex to use.'
       this.timeline(reply, 'status', this.state.contextNotice)
     }
-    let complete = false
+    const route = config.accountRoute ?? { provider: 'subscription' as const, accountId: 'codex-local' }
+    const routeKey = accountPreferenceKey(route)
+    const ownsCurrentRoute = () => this.isCodexSession(session) &&
+      accountPreferenceKey(session.config.accountRoute ?? route) === routeKey
     try {
-    for await (const chunk of provider.streamMessage(messages, {
+    await this.renderNativeTurn(generation, reply, provider.streamMessage(messages, {
       signal, effort:config.effort, permissionMode:config.agentMode ?? 'ask', conversationId:session.id, executionId:reply.id,
       context:prepared.context,
+      onStreamPhase: phase => {
+        if (this.generation !== generation || !reply.execution || reply.execution.streamPhase === phase) return
+        reply.execution.streamPhase = phase
+        this.publish()
+      },
       onModelResponse:usage=>{if(reply.execution){const previous=reply.execution.providerUsage;reply.execution.providerUsage={inputTokens:(previous?.inputTokens??0)+usage.inputTokens,cachedInputTokens:(previous?.cachedInputTokens??0)+(usage.cachedInputTokens??0),outputTokens:(previous?.outputTokens??0)+usage.outputTokens,reasoningTokens:(previous?.reasoningTokens??0)+(usage.reasoningTokens??0),estimated:!!(previous?.estimated||usage.estimated),requestCount:(previous?.requestCount??0)+1,updatedAt:Date.now()}}},
-      nativeCodex:{ computerTools:prepared.computer, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{session.codexAccess=status;this.save();this.publish(true)}, ready:steer=>this.nativeSteering.set(session.id,steer),finalText:text=>{reply.content=text.slice(0,MAX_RESPONSE_LENGTH);if(reply.execution)reply.execution.timeline=undefined}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
+      nativeCodex:{ computerTools:prepared.computer, conversationHandoff, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{if (ownsCurrentRoute() && this.generation === generation) {session.codexAccess=status;this.save();this.publish(true)}}, ready:steer=>{if (this.generation === generation) this.nativeSteering.set(session.id,steer)}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
+        finalText: (text, orderedItems) => {
+          const canonical = text.slice(0, MAX_RESPONSE_LENGTH)
+          if (reply.execution && orderedItems?.length) restoreCodexTimeline(reply.execution, orderedItems, true)
+          else if (canonical.trimEnd() !== reply.content.trimEnd() && canonical.startsWith(reply.content)) this.timeline(reply, 'text', canonical.slice(reply.content.length))
+          reply.content = canonical
+        },
         persist: state => {
-          session.nativeCodex = state
+          if (!this.getSession(session.id)) return
+          if (ownsCurrentRoute()) {
+            if (this.generation !== generation && session.nativeCodex?.lastMessageId !== user?.id) return
+            session.nativeCodex = state
+          } else {
+            const archived = (session.previousCodexThreads ??= {})
+            if (archived[routeKey]?.lastMessageId && archived[routeKey].lastMessageId !== user?.id) return
+            archived[routeKey] = state
+          }
           reply.nativeTurnId = state.turnId
           if (!this.save()) throw new ChatError('Could not save the Codex thread association. No further turn was submitted.')
         },
-        requestUserInput: (request, requestSignal) => this.executionScope.run(session.id,()=>new Promise(resolve => {
-          reply.nativeCodexQuestion = request
-          const finish = (answers:Record<string,{answers:string[]}>) => {
-            requestSignal.removeEventListener('abort', cancelled)
-            this.nativeAnswers.delete(session.id); reply.nativeCodexQuestion = undefined
-            this.publish(true); resolve(answers)
-          }
-          const cancelled = () => finish({})
-          this.nativeAnswers.set(session.id,{requestId:request.requestId,resolve:answers=>this.executionScope.run(session.id,()=>finish(answers))})
-          requestSignal.addEventListener('abort',cancelled,{once:true})
-          if (requestSignal.aborted) cancelled(); else this.publish(true)
-        })),
+        questionResolved: (threadId, requestId) => this.resolveQuestion(reply, requestId, threadId),
+        requestUserInput: (request, requestSignal) => this.nativeQuestion(session, reply, request, requestSignal),
       },
       requestApproval:(title,description,approvalSignal,changes) => this.executionScope.run(session.id,()=>this.approve({title,description,changes,fullAccessEligible:false},approvalSignal)),
-    })) {
+    }), 'Codex')
+    } finally { await prepared.computer?.dispose?.() }
+  }
+  private resolveQuestion(reply: ChatMessage, requestId: string, threadId?: string): void {
+    const record = reply.execution?.timeline?.findLast(event => event.question?.request.requestId === requestId &&
+      event.question.request.threadId === threadId)?.question
+    if (!record || !['pending','submitted'].includes(record.status)) return
+    record.status = record.status === 'submitted' ? Object.keys(record.answers ?? {}).length ? 'answered' : 'skipped' : 'closed'
+    record.resolvedAt = Date.now()
+    this.updatePendingQuestion(reply)
+    this.save(); this.publish(true)
+  }
+
+  private updatePendingQuestion(reply: ChatMessage): void {
+    reply.nativeCodexQuestion = reply.execution?.timeline?.findLast(event => event.question &&
+      (event.question.status === 'pending' || event.question.status === 'submitted'))?.question?.request
+    if (!reply.nativeCodexQuestion && this.generation?.id === reply.id && !this.generation.abort.signal.aborted) this.generation.resumeTimeout?.()
+  }
+
+  private nativeQuestion(session: Conversation, reply: ChatMessage, request: NativeCodexQuestion, signal: AbortSignal): Promise<QuestionAnswers> {
+    return this.executionScope.run(session.id, () => new Promise((resolve, reject) => {
+      const events = reply.execution?.timeline
+      if (!events || events.length >= 1100 || signal.aborted || this.generation?.id !== reply.id)
+        return reject(new ChatError('The turn can no longer accept a question.'))
+      const id = randomUUID()
+      const record: QuestionRecord = {request, status:'pending'}
+      events.push({id,kind:'question',question:record,createdAt:Date.now()})
+      reply.nativeCodexQuestion = request
+      if (request.isBlocking !== false) clearTimeout(this.generation?.timeout)
+      const clear = () => {
+        this.nativeAnswers.delete(id)
+      }
+      const close = () => this.executionScope.run(session.id, () => {
+        clear()
+        if (record.status === 'pending' || record.status === 'submitted') {
+          record.status = 'closed'
+          record.resolvedAt = Date.now()
+        }
+        this.updatePendingQuestion(reply)
+        this.save(); this.publish(true); resolve({})
+      })
+      signal.addEventListener('abort',close,{once:true})
+      this.nativeAnswers.set(id,{request,record,sessionId:session.id,executionId:reply.id,resolve: answers => this.executionScope.run(session.id, () => {
+        clear()
+        // Secret values travel only in the provider response.
+        record.answers = Object.fromEntries(request.questions.filter(q => answers[q.id]).map(q => [q.id, q.isSecret ? {answers:['••••']} : answers[q.id]]))
+        record.status = 'submitted'
+        this.save(); this.publish(true); resolve(answers)
+      })})
+      this.save(); this.publish(true)
+    }))
+  }
+
+  private async generateCursor(provider: AIProvider, generation: Generation, reply: ChatMessage, messages: ChatMessage[]): Promise<void> {
+    const session = this.current(), config = generation.config, signal = generation.abort.signal
+    const user = messages.findLast(m => m.role === 'user')
+    if (!user || !this.hooks.prepareACPAttachments) throw new ChatError('Cursor chat input is unavailable.')
+    clearTimeout(generation.timeout)
+    const attachments = await this.hooks.prepareACPAttachments(session, user, signal)
+    const routing = reply.execution?.routing
+    const prior = session.nativeCursor
+    const previousUser = prior?.lastMessageId ? session.messages.find(m => m.id === prior.lastMessageId && m.role === 'user') : undefined
+    const previousReply = previousUser ? session.messages[session.messages.indexOf(previousUser) + 1] : undefined
+    if (routing && prior) Object.assign(routing, { nativeSessionId: prior.id, workingDirectory: prior.cwd })
+    const note = (message: string) => { if (!signal.aborted && this.generation === generation) { this.timeline(reply, 'status', message); this.publish(true) } }
+    if (!session.nativeCursor && messages.some(m => m.role === 'assistant' && m.id !== reply.id)) note('Earlier messages remain in Athena. This turn starts a native Cursor session.')
+    const watch = () => {
+      clearTimeout(generation.timeout)
+      if (reply.execution?.streamPhase === 'running-tools') generation.timeout = setTimeout(() => note('Cursor is still running a tool. No recent tool update has arrived.'), (config.contextSettings?.acpToolInactivityMinutes ?? 30) * 60_000)
+    }
+    const mode = config.cursorMode ?? (config.agentMode === 'read-only' ? 'ask' : 'agent')
+    if (!config.cursorMode && config.agentMode && !['read-only','ask'].includes(config.agentMode)) throw new ChatError('Choose a supported Cursor access mode in the composer.')
+    if (reply.execution) { reply.execution.providerId = 'cursor-subscription'; reply.execution.modelId = provider.modelId }
+    await this.renderNativeTurn(generation, reply, provider.streamMessage([user], {
+      signal, chatComputer: mode==='agent' ? this.hooks.prepareACPComputer?.({...session,config}, user, signal) : undefined,
+      context: { attachments, repositoryText:'', sources:[] }, contextSettings:config.contextSettings ?? this.contextPolicy(session),
+      effort:config.effort, permissionMode:config.agentMode, conversationId:session.id, executionId:reply.id, storeArtifact:this.hooks.storeArtifact,
+      onMeaningfulProgress:watch, onStreamPhase: phase => {
+        if (!reply.execution || this.generation !== generation) return
+        reply.execution.streamPhase = phase; watch(); this.publish()
+      },
+      cursor:{
+        state:prior, mode, status:note,
+        recoverText: previousUser && previousReply?.role === 'assistant' && previousReply.status !== 'complete'
+          ? (userText, response) => {
+            if (this.generation === generation && userText === previousUser.content && response.startsWith(previousReply.content)) {
+              previousReply.content = response
+              this.save()
+            }
+          } : undefined,
+        persist:state => {
+          signal.throwIfAborted()
+          if (this.generation !== generation) throw new ChatError('This Cursor turn is no longer active.')
+          session.nativeCursor = state
+          if (routing) Object.assign(routing,{nativeSessionId:state.id,workingDirectory:state.cwd})
+          if (reply.execution) reply.execution.accountId = 'cursor:' + state.accountScope
+          if (!this.save()) throw new ChatError('Athena could not save the Cursor session association.')
+        },
+        configured:(effectiveModel,version,nativeMode,sessionOperation,nativeEffort) => {
+          if (routing) Object.assign(routing,{effectiveModel:effectiveModel ?? undefined,cliVersion:version ?? undefined,nativeMode,sessionOperation,nativeEffort})
+        },
+        questionResolved: requestId => this.resolveQuestion(reply, requestId),
+        requestUserInput:(request, requestSignal) => this.nativeQuestion(session,reply,request,requestSignal),
+        permission:(title,description,requestSignal,nativeRememberLabel) => this.executionScope.run(session.id,async () => {
+          let always = false
+          const allowed = await this.approve({title,description,nativeRememberLabel,fullAccessEligible:false},requestSignal,() => {always = true})
+          return allowed ? always ? 'allow_always' : 'allow_once' : 'reject_once'
+        }),
+      },
+    }), 'Cursor ACP')
+  }
+
+  private recordStreamActivity(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'activity' }>): void {
+    const execution = reply.execution
+    if (!execution) return
+    const { type: _type, changes, ...fields } = chunk
+    const now = Date.now()
+    const existing = execution.activities.find((activity) => activity.id === chunk.id)
+    if (!existing) {
+      if (execution.activities.length >= 500) return
+      execution.activities.push({ ...fields, changes, startedAt: now, finishedAt: chunk.status === 'running' ? undefined : now })
+      this.timeline(reply, 'activity', undefined, chunk.id)
+    } else {
+      if (existing.finishedAt !== undefined && chunk.status === 'running') return
+      Object.assign(existing, fields)
+      if (chunk.status !== 'running') existing.finishedAt ??= now
+      if (changes?.length) {
+        const merged = new Map((existing.changes ?? []).map((change) => [change.id, change]))
+        for (const change of changes) merged.set(change.id, change)
+        existing.changes = [...merged.values()]
+      }
+    }
+  }
+
+  private async renderNativeTurn(generation: Generation, reply: ChatMessage, stream: AsyncIterable<AIChunk>, name: string): Promise<void> {
+    let complete = false
+    const signal = generation.abort.signal
+    for await (const chunk of stream) {
       if (this.generation !== generation || signal.aborted) return
       if (chunk.type === 'done') {complete=true;break}
       if (chunk.type === 'text') {
-        // A display cap never aborts Codex or changes its authoritative history.
-        const text = chunk.text.slice(0,Math.max(0,MAX_RESPONSE_LENGTH-reply.content.length))
-        reply.content += text; this.timeline(reply,'text',text)
-      } else if (chunk.type === 'activity' && reply.execution) {
-        let activity = reply.execution.activities.find(a=>a.id===chunk.id)
-        if (!activity && reply.execution.activities.length<500) {
-          activity={id:chunk.id,tool:chunk.tool,label:chunk.label,status:chunk.status,startedAt:Date.now()}
-          reply.execution.activities.push(activity);this.timeline(reply,'activity',undefined,chunk.id)
+        if (chunk.replace && chunk.itemId && reply.execution?.timeline) {
+          const entries = reply.execution.timeline
+          const replaced = entries.find((event) => event.kind === 'text' && event.textItemId === chunk.itemId)
+          if (replaced) {
+            const remaining = entries.filter((event) => event.kind !== 'text' || event.textItemId !== chunk.itemId)
+            const otherLength = remaining.reduce((length, event) => length + (event.kind === 'text' ? event.text?.length ?? 0 : 0), 0)
+            replaced.text = chunk.text.slice(0, Math.max(0, MAX_RESPONSE_LENGTH - otherLength))
+            reply.execution.timeline = entries.filter((event) => event === replaced || event.kind !== 'text' || event.textItemId !== chunk.itemId)
+            reply.content = reply.execution.timeline.flatMap((event) => event.kind === 'text' ? [event.text ?? ''] : []).join('')
+            if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(), 40)
+            continue
+          }
         }
-        if (activity) {Object.assign(activity,chunk);if(chunk.status!=='running')activity.finishedAt=Date.now()}
+        // The native agent keeps the full response when the local display reaches its cap.
+        const text = chunk.text.slice(0,Math.max(0,MAX_RESPONSE_LENGTH-reply.content.length))
+        reply.content += text; this.timeline(reply, 'text', text, undefined, chunk.itemId)
+      } else if (chunk.type === 'artifact') {
+        reply.artifacts = [...(reply.artifacts ?? []),chunk.artifact].slice(0,32); this.save()
+      } else if (chunk.type === 'activity') {
+        this.recordStreamActivity(reply, chunk)
       }
       if(reply.execution)reply.execution.updatedAt=Date.now()
       if(!this.publishTimer)this.publishTimer=setTimeout(()=>this.publish(),40)
     }
-    if(!complete)throw new ChatError('Codex did not report successful turn completion. Native history is preserved.')
-    reply.status='complete'
-    if(reply.execution)reply.execution.streamPhase=undefined
-    } finally { await prepared.computer?.dispose?.() }
+    if (!complete) throw new ChatError(name + ' did not confirm successful turn completion.')
+    reply.status = 'complete'
+    if (reply.execution) reply.execution.streamPhase = undefined
   }
+
+  private async generateAntigravity(provider: AIProvider, generation: Generation, reply: ChatMessage, messages: ChatMessage[]): Promise<void> {
+    const session = this.current(), config = generation.config, signal = generation.abort.signal
+    const user = messages.findLast(message => message.role === 'user')
+    if (!user || !this.hooks.prepareACPAttachments) throw new ChatError('Antigravity chat input is unavailable.')
+    clearTimeout(generation.timeout)
+    const attachments = await this.hooks.prepareACPAttachments(session, user, signal)
+    const native = session.nativeAntigravity
+    const previousUser = native?.lastMessageId && session.messages.find(message => message.id === native.lastMessageId)
+    const previous = previousUser ? session.messages[session.messages.indexOf(previousUser) + 1] : undefined
+    if (reply.execution) {
+      reply.execution.providerId = 'google-antigravity-subscription'
+      reply.execution.accountId = 'antigravity:' + (config.accountRoute?.accountId ?? 'antigravity')
+      reply.execution.modelId = provider.modelId
+    }
+    if (!native && session.messages.some(m => m.role === 'assistant' && m.id !== reply.id)) {
+      this.state.contextNotice = 'Earlier messages remain in Athena. This turn starts a native Antigravity session.'
+    }
+    const note = (message: string) => {
+      if (this.generation === generation && !signal.aborted) { this.timeline(reply, 'status', message); this.publish(true) }
+    }
+    const toolWatch = () => {
+      clearTimeout(generation.timeout)
+      if (reply.execution?.streamPhase === 'running-tools') generation.timeout = setTimeout(() => note('Antigravity is still running a tool. No recent tool update was received. You can wait or stop this turn.'), (config.contextSettings?.acpToolInactivityMinutes ?? 30) * 60_000)
+    }
+    await this.renderNativeTurn(generation, reply, provider.streamMessage([user], {
+      signal, chatComputer: this.hooks.prepareACPComputer?.({...session,config}, user, signal),
+      context: { attachments, repositoryText: '', sources: [] }, contextSettings: config.contextSettings,
+      effort: config.effort, permissionMode: config.agentMode ?? 'ask', conversationId: session.id, executionId: reply.id,
+      antigravity: {
+        state: native,
+        persist: state => {
+          signal.throwIfAborted()
+          if (this.generation !== generation) throw new ChatError('This Antigravity turn is no longer active.')
+          session.nativeAntigravity = state
+          if (reply.execution?.routing) Object.assign(reply.execution.routing, { workingDirectory: state.cwd, nativeSessionId: state.id })
+          if (!this.save()) throw new ChatError('Athena could not save the native Antigravity session. No prompt was sent.')
+        },
+        configured: mode => { if (reply.execution?.routing) reply.execution.routing.nativeMode = mode },
+        status: note,
+        recoverText: previous?.role === 'assistant' && previous.status !== 'complete' && previousUser
+          ? (userText, answer) => { if (this.generation === generation && userText === previousUser.content && answer.startsWith(previous.content)) { previous.content = answer; this.save() } } : undefined,
+      },
+      onStreamPhase: phase => {
+        if (!reply.execution || this.generation !== generation || reply.execution.streamPhase === phase) return
+        reply.execution.streamPhase = phase
+        toolWatch()
+        this.publish()
+      },
+      onMeaningfulProgress: toolWatch,
+      requestApproval: (title, description, approvalSignal, changes) => this.executionScope.run(session.id, () => this.approve({ title, description, changes, fullAccessEligible: false }, approvalSignal)),
+    }), 'Antigravity ACP')
+  }
+
   private async generate(generation: Generation, reply: ChatMessage, messages: ChatMessage[], resuming = false): Promise<void> {
     let cursorNativeChanges = false
     try {
       const session = this.current()
+      const config = generation.config
+      const policy = config.contextSettings ?? this.contextPolicy(session)
       const providerStarted = performance.now()
-      const provider = await this.hooks.provider({ ...(generation.nativeConfig ?? session.config), contextSettings: this.contextPolicy(session) }, { isolated: false, coding: session.workspaces.length > 0 })
+      const provider = await this.hooks.provider(generation.config, { isolated: false, coding: session.workspaces.length > 0, executionProvider: generation.executionProvider })
       if (generation.abort.signal.aborted || this.generation !== generation) return
+      const actualEngine = provider.nativeCodex ? 'codex-app-server' : provider.nativeAntigravity ? 'antigravity-acp' : provider.nativeCursor ? 'cursor-acp' : 'athena-sandbox'
+      if (generation.executionProvider && (actualEngine !== executionEngine(generation.executionProvider) ||
+        generation.executionProvider === 'third-party' && (provider.nativeAgent || !provider.inferenceConfiguration || !provider.verifyProjectTools))) {
+        throw new ChatError('The selected provider resolved to the wrong execution engine. No turn was submitted.')
+      }
+      if (provider.nativeCursor) { cursorNativeChanges = true; await this.generateCursor(provider, generation, reply, messages); return }
+      if (provider.nativeAntigravity) { cursorNativeChanges = true; await this.generateAntigravity(provider, generation, reply, messages); return }
       if (provider.nativeCodex) { await this.generateNative(provider, generation, reply, messages); return }
       const accountId = await this.hooks.accountIdentity?.() ?? null
+      if (reply.execution) {
+        reply.execution.providerId = this.hooks.usageProviderId?.(provider) ?? (this.hooks.resource === 'local' ? 'local-ai' : 'unknown')
+        reply.execution.modelId = provider.modelId?.slice(0, 200)
+        if (reply.execution.routing?.provider === 'third-party' && provider.inferenceConfiguration) {
+          reply.execution.routing.inferenceConfiguration = provider.inferenceConfiguration
+        }
+        if (reply.execution.routing && session.workspaces[0] && this.hooks.authorized?.(session.workspaces[0].id)) {
+          reply.execution.routing.workingDirectory = await this.hooks.workspaceRoot?.(session.workspaces[0].id)
+        }
+      }
       if (this.generation !== generation) return
       const instruction=messages.findLast(message=>message.role==='user')
-      if(this.hooks.resolveComputerCommand && instruction && !instruction.attachments?.length && !resuming){
+      const thirdPartyReadOnly = generation.executionProvider === 'third-party' && config.agentMode === 'read-only'
+      if(this.hooks.resolveComputerCommand && instruction && !instruction.attachments?.length && !resuming && !thirdPartyReadOnly){
         const result=await this.hooks.resolveComputerCommand(session,instruction.content,instruction.id,generation.abort.signal)
         if(this.generation!==generation || generation.abort.signal.aborted)return
         if(result.handled){
@@ -1179,7 +1620,7 @@ export class ChatController {
       if (resuming) {
         const previous = resumeEvidence(messages)
         const task = previous?.execution?.taskCheckpoint
-        const accountChanged = Boolean(task?.accountRoute && task.accountRoute !== JSON.stringify(session.config.accountRoute ?? null) || previous?.execution?.accountId && previous.execution.accountId !== accountId)
+        const accountChanged = Boolean(task?.accountRoute && task.accountRoute !== JSON.stringify(config.accountRoute ?? null) || previous?.execution?.accountId && previous.execution.accountId !== accountId)
         if (accountChanged) {
           migrationAuthorized = await this.approve({ title: 'Resume with the selected account', description: 'Send this task’s saved conversation, attachments, project context and verified results to the currently selected account/provider? Its own billing or subscription allowance applies. Credentials and native sessions will not be transferred.', fullAccessEligible: false }, generation.abort.signal)
           if (!migrationAuthorized) throw new ChatError('Task transfer was declined. Select the same ChatGPT account or explicitly approve the destination account before resuming. Completed work is preserved.')
@@ -1191,10 +1632,10 @@ export class ChatController {
 
       if (generation.abort.signal.aborted || this.generation !== generation) return
       clearTimeout(generation.timeout)
-      generation.timeout = setTimeout(() => this.stopSession(session.id, 'The configured task deadline was reached. Review Activity for actual changes before continuing.', true, 'task_deadline'), this.contextPolicy(session).maxExecutionMinutes * 60_000)
+      generation.timeout = setTimeout(() => this.stopSession(session.id, 'The configured task deadline was reached. Review Activity for actual changes before continuing.', true, 'task_deadline'), policy.maxExecutionMinutes * 60_000)
       const completeMessages = messages
       const priorIdentity = resuming ? resumeEvidence(messages)?.execution?.taskCheckpoint : undefined
-      const identityChanged = Boolean(priorIdentity && (priorIdentity.model !== (provider.modelId ?? session.config.model) || priorIdentity.accountRoute !== JSON.stringify(session.config.accountRoute ?? null) || priorIdentity.provider !== (this.hooks.usageProviderId?.(provider) ?? 'unknown')))
+      const identityChanged = Boolean(priorIdentity && (priorIdentity.model !== (provider.modelId ?? config.model) || priorIdentity.accountRoute !== JSON.stringify(config.accountRoute ?? null) || priorIdentity.provider !== (this.hooks.usageProviderId?.(provider) ?? 'unknown')))
       const saved = identityChanged ? undefined : session.contextCheckpoint
       const index = saved ? messages.findIndex((entry) => entry.id === saved.coveredThrough) : -1
       const workspaceAllowed = !session.workspaces.length || session.workspaces.every((workspace) => this.hooks.authorized?.(workspace.id))
@@ -1205,7 +1646,25 @@ export class ChatController {
         if (prior?.workspaceRoots && JSON.stringify(prior.workspaceRoots) !== JSON.stringify(roots)) throw new ChatError('The project directory changed since this task paused. Restore its original authorized workspace before resuming.')
         reply.execution.taskCheckpoint.workspaceRoots = roots
       }
-      const checkpoint = provider.contextCheckpointFormat === 'openai-responses' && this.contextPolicy(session).taskCheckpoints && saved && workspaceAllowed && index >= 0 && saved.fingerprint === contextFingerprint(session, messages.slice(0, index + 1)) ? saved.input as unknown as ResponseInput : undefined
+      const checkpoint = provider.contextCheckpointFormat === 'openai-responses' && policy.taskCheckpoints && saved && workspaceAllowed && index >= 0 && saved.fingerprint === contextFingerprint(session, messages.slice(0, index + 1)) ? saved.input as unknown as ResponseInput : undefined
+      const needsComputerTools = generation.executionProvider === 'third-party' && instruction &&
+        (this.hooks.requiresChatComputer?.(session,instruction.content) ?? chatComputerInstruction(instruction.content))
+      if (provider.verifyProjectTools && (workspaceAllowed && session.workspaces.length || needsComputerTools)) {
+        const capability = reply.execution?.routing?.inferenceConfiguration
+        const needsCheck = capability?.toolCalling === 'unverified'
+        if (needsCheck) {
+          capability.toolCalling = 'checking'
+          this.publish()
+        }
+        try {
+          await provider.verifyProjectTools(generation.abort.signal)
+        } catch (error) {
+          if (capability && capability.toolCalling !== 'disabled') capability.toolCalling = generation.abort.signal.aborted ? 'unverified' : 'failed'
+          throw error
+        }
+        if (capability) capability.toolCalling = 'verified'
+        if (generation.abort.signal.aborted || this.generation !== generation) return
+      }
       if (checkpoint) messages = messages.slice(index + 1)
       else session.contextCheckpoint = undefined
       const originalUser = resuming ? completeMessages.findLast(entry => entry.role === 'user' && entry.content === priorIdentity?.originalRequest) : undefined
@@ -1216,7 +1675,7 @@ export class ChatController {
         const prompt = await this.hooks.resolveCommand(session, invoked.command, invoked.content, generation.abort.signal)
         expandedRequest = prompt
         if (reply.execution) reply.execution.subagentRequirements = workflowSubagentRequirements(prompt)
-        log('ai.command_expanded', { command: invoked.command.name, model: session.config.model ?? 'provider-default', effort: session.config.effort, instructionBytes: Buffer.byteLength(prompt), historyMessages: messages.length })
+        log('ai.command_expanded', { command: invoked.command.name, model: config.model ?? 'provider-default', effort: config.effort, instructionBytes: Buffer.byteLength(prompt), historyMessages: messages.length })
         messages = messages.map((entry) => entry.id === invoked.id ? { ...entry, content: prompt } : entry)
       }
       if (resuming) {
@@ -1262,30 +1721,29 @@ export class ChatController {
         }
         if (prior && reply.execution.taskCheckpoint) {
           reply.execution.taskCheckpoint.migration = { fromTaskId: prior.taskId, fromProvider: prior.provider, fromModel: prior.model, authorized: true }
-          log('ai.task_migration', { taskId: reply.id, fromTaskId: prior.taskId, fromProvider: prior.provider ?? 'unknown', fromModel: prior.model, provider: reply.execution.providerId ?? 'unknown', model: provider.modelId ?? session.config.model ?? 'default', accountTransfer: migrationAuthorized })
+          log('ai.task_migration', { taskId: reply.id, fromTaskId: prior.taskId, fromProvider: prior.provider ?? 'unknown', fromModel: prior.model, provider: reply.execution.providerId ?? 'unknown', model: provider.modelId ?? config.model ?? 'default', accountTransfer: migrationAuthorized })
         }
       }
-      const historyFit = provider.promptHistoryLimitBytes && this.contextPolicy(session).automaticCompaction ? fitConversationHistory(messages, provider.promptHistoryLimitBytes) : undefined
+      const historyFit = provider.promptHistoryLimitBytes && policy.automaticCompaction ? fitConversationHistory(messages, provider.promptHistoryLimitBytes) : undefined
       const historyLimitBytes = provider.promptHistoryLimitBytes ?? 0
       if (historyFit?.compacted) {
         messages = historyFit.messages
         const optimizedNotice = 'Conversation context optimized. Older turns were summarized for this provider; the full conversation and attachments remain saved.'
         if (reply.execution) reply.execution.budgetNotice = optimizedNotice
-        log('ai.context_compacted', { provider: provider.constructor.name, model: provider.modelId ?? session.config.model ?? 'unknown', conversationId: session.id, executionId: reply.id,
+        log('ai.context_compacted', { provider: provider.constructor.name, model: provider.modelId ?? config.model ?? 'unknown', conversationId: session.id, executionId: reply.id,
           estimatedPromptTokens: Math.ceil(historyFit.finalBytes / 3), serializedPayloadBytes: historyFit.finalBytes, historyBytes: historyFit.originalBytes,
           projectContextBytes: 0, attachmentCount: 0, attachmentBytes: 0, compactionStatus: 'history-summary', estimatedContextRemaining: Math.max(0, historyLimitBytes - historyFit.finalBytes), safetyMarginBytes: Math.max(0, historyLimitBytes - historyFit.finalBytes) })
       }
       const activityTimeout = provider.executionTimeoutPolicy === 'activity'
       cursorNativeChanges = activityTimeout
-      const progressTimed = activityTimeout || session.workspaces.length > 0
+      const progressTimed = activityTimeout || session.workspaces.length > 0 || generation.executionProvider === 'copilot'
       generation.activityTimeout = progressTimed
-      const policy = this.contextPolicy(session)
       const taskInactivityMs = policy.acpInactivityMinutes * 60_000
       // Native ACP tools use their own window, independent of prompt response
       // timing and of the non-ACP overall task deadline.
       const toolInactivityMs = policy.acpToolInactivityMinutes * 60_000
       const refreshTaskDeadline = () => {
-        if (!progressTimed || this.generation !== generation || reply.execution?.approval) return
+        if (!progressTimed || this.generation !== generation || reply.execution?.approval || reply.nativeCodexQuestion && reply.nativeCodexQuestion.isBlocking !== false) return
         clearTimeout(generation.timeout)
         const runningTool = reply.execution?.streamPhase === 'running-tools'
         if (!activityTimeout) {
@@ -1298,24 +1756,27 @@ export class ChatController {
       }
       generation.resumeTimeout = refreshTaskDeadline
       refreshTaskDeadline()
-      if (this.hooks.resource === 'local') log('ai.local_chat_pipeline', { traceId: reply.id, stage: 'provider-initialization-complete', durationMs: Math.round(performance.now() - providerStarted), model: provider.modelId ?? session.config.model ?? 'selected-local-model' })
+      if (this.hooks.resource === 'local') log('ai.local_chat_pipeline', { traceId: reply.id, stage: 'provider-initialization-complete', durationMs: Math.round(performance.now() - providerStarted), model: provider.modelId ?? config.model ?? 'selected-local-model' })
       if (reply.execution?.taskCheckpoint && provider.modelId) reply.execution.taskCheckpoint.model = provider.modelId
       if (this.generation !== generation) return
       const contextStarted = performance.now()
-      const context = await this.hooks.prepare?.({ ...session, config: { ...session.config, contextSettings: policy } }, messages, generation.abort.signal)
+      const context = await this.hooks.prepare?.({ ...session, config: { ...config, contextSettings: policy } }, messages, generation.abort.signal)
       if (this.hooks.resource === 'local') log('ai.local_chat_pipeline', { traceId: reply.id, stage: 'context-preparation-complete', durationMs: Math.round(performance.now() - contextStarted), tools: context?.projectTools?.definitions.length ?? 0, repositoryCharacters: context?.repositoryText.length ?? 0 })
       if (provider.constructor.name === 'AntigravityProvider') log('ai.antigravity_execution', { executionId: reply.id, model: provider.modelId ?? 'unselected', stage: 'context-prepared', durationMs: Math.round(performance.now() - contextStarted), attachmentCount: context?.attachments.length ?? 0, repositoryBytes: Buffer.byteLength(context?.repositoryText ?? '', 'utf8') })
       const preparedHistoryBytes = Buffer.byteLength(JSON.stringify(messages.map(({ role, content, attachments }) => ({ role, content, attachments }))), 'utf8')
       const preparedProjectBytes = Buffer.byteLength(context?.repositoryText ?? '', 'utf8')
       const preparedAttachmentBytes = (context?.attachments ?? []).reduce((sum, attachment) => sum + Buffer.byteLength(attachment.data, 'utf8'), 0)
       const preparedBytes = preparedHistoryBytes + preparedProjectBytes + preparedAttachmentBytes
-      log('ai.context_prepared', { provider: provider.constructor.name, model: provider.modelId ?? session.config.model ?? 'unknown', conversationId: session.id, executionId: reply.id,
+      log('ai.context_prepared', { provider: provider.constructor.name, model: provider.modelId ?? config.model ?? 'unknown', conversationId: session.id, executionId: reply.id,
         estimatedPromptTokens: Math.ceil(preparedBytes / 3), serializedPayloadBytes: preparedBytes, historyBytes: preparedHistoryBytes,
         projectContextBytes: preparedProjectBytes, attachmentCount: context?.attachments.length ?? 0, attachmentBytes: preparedAttachmentBytes,
         compactionStatus: historyFit?.compacted ? 'structured-history-summary' : provider.promptHistoryLimitBytes ? 'within-history-budget' : 'provider-managed',
         estimatedContextRemaining: provider.promptHistoryLimitBytes ? Math.max(0, provider.promptHistoryLimitBytes - preparedHistoryBytes) : -1,
         safetyMarginBytes: provider.promptHistoryLimitBytes ? Math.max(0, provider.promptHistoryLimitBytes - preparedHistoryBytes) : -1 })
-      if (resuming && session.workspaces.length && !context?.projectTools?.definitions.length && !provider.nativeAgent) throw new ChatError('The selected model has no verified project tool support. Choose an agent-capable model to resume this coding task. Completed work is preserved.')
+      if (resuming && session.workspaces.length && !context?.projectTools?.definitions.length && !provider.nativeAgent) {
+        if (generation.executionProvider === 'third-party') throw new ChatError('Athena could not attach authorized project tools to this request. Check Personal File Access and reconnect the original project, then resume.')
+        throw new ChatError('The selected model has no verified project tool support. Choose an agent-capable model to resume this coding task. Completed work is preserved.')
+      }
       if (context?.repositoryRef && reply.execution?.taskCheckpoint) {
         if (priorIdentity?.repositoryRef && priorIdentity.repositoryRef !== context.repositoryRef) throw new ChatError(`The repository changed from ${priorIdentity.repositoryRef} to ${context.repositoryRef}. Resume on the original branch or start a new task for this branch.`)
         reply.execution.taskCheckpoint.repositoryRef = context.repositoryRef
@@ -1345,7 +1806,7 @@ export class ChatController {
         this.checkpointTask(reply, session)
         if (!durable && !this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 500)
         if (durable && !this.save()) throw new ChatError('The task checkpoint could not be saved. Execution stopped before the next operation to avoid losing recovery records. Check disk space and folder permissions; completed work is preserved.')
-      }, previousTask?.control, { taskId: reply.id, conversationId: session.id, provider: reply.execution?.providerId ?? 'unknown', model: provider.modelId ?? session.config.model ?? 'default', effort: session.config.effort, mode: session.config.agentMode ?? 'ask' })
+      }, previousTask?.control, { taskId: reply.id, conversationId: session.id, provider: reply.execution?.providerId ?? 'unknown', model: provider.modelId ?? config.model ?? 'default', effort: config.effort, mode: config.agentMode ?? 'ask' })
       if (reply.execution?.taskCheckpoint) reply.execution.taskCheckpoint.control = structuredClone(continuation.state)
       // Track the existing executor at its shared boundary. This also covers
       // native SDK/app-server adapters that do not use ToolCallSession.
@@ -1375,11 +1836,16 @@ export class ChatController {
           return output
         } }
       }
-      for await (const chunk of provider.streamMessage(messages, { signal: generation.abort.signal, effort: session.config.effort, context, contextSettings: policy, checkpoint, storeArtifact: this.hooks.storeArtifact,
+      for await (const chunk of provider.streamMessage(messages, { signal: generation.abort.signal, effort: config.effort, context, contextSettings: policy, checkpoint, storeArtifact: this.hooks.storeArtifact,
         continuation,
-        reliabilityIdentity: { provider: session.config.accountRoute?.provider ?? this.hooks.usageProviderId?.(provider) ?? 'api', model: provider.modelId ?? session.config.model ?? 'configured-model' },
+        turnInput: {
+          ready: steer => { if (this.generation === generation) this.nativeSteering.set(session.id, steer) },
+          question: (request, signal) => this.nativeQuestion(session, reply, request, signal),
+          resolved: requestId => this.resolveQuestion(reply, requestId),
+        },
+        reliabilityIdentity: { provider: config.accountRoute?.provider ?? this.hooks.usageProviderId?.(provider) ?? 'api', model: provider.modelId ?? config.model ?? 'configured-model' },
         runtimeCapacity: provider.contextLimits,
-        modelContextWindow: policy.modelContextWindows[contextModelKey(provider.modelId ?? session.config.model ?? '', session.config.accountRoute)],
+        modelContextWindow: policy.modelContextWindows[contextModelKey(provider.modelId ?? config.model ?? '', config.accountRoute)],
         onResponseModel: model => { if (this.generation === generation && reply.execution?.taskCheckpoint && /^[a-zA-Z0-9._:/-]{1,200}$/.test(model)) reply.execution.taskCheckpoint.responseModel = model },
         onNativeSession: id => { if (reply.execution?.taskCheckpoint && this.generation === generation) { reply.execution.taskCheckpoint.nativeSessionId = id.slice(0, 256); this.save() } },
         activeRequest: [...messages].reverse().find(message => message.role === 'user')?.content,
@@ -1402,7 +1868,7 @@ export class ChatController {
           reply.execution.streamDiagnostics = [...(reply.execution.streamDiagnostics ?? []), diagnostic].slice(-20)
           reply.execution.updatedAt = Date.now(); this.save(); this.publish()
         },
-        permissionMode: session.config.agentMode ?? 'ask',
+        permissionMode: config.agentMode ?? 'ask',
         permissionStateVersion: this.permissionVersions.get(session.id) ?? 0,
         onBudget: (notice) => {
           if (this.generation !== generation || !reply.execution || reply.execution.budgetNotice === notice) return
@@ -1424,11 +1890,16 @@ export class ChatController {
         },
         onPromptBudget: budget => {
           if (this.generation !== generation || !reply.execution) return
-          reply.execution.promptBudget = { ...budget, routeKey: contextModelKey(provider.modelId ?? session.config.model ?? '', session.config.accountRoute) }
+          reply.execution.promptBudget = { ...budget, routeKey: contextModelKey(provider.modelId ?? config.model ?? '', config.accountRoute) }
           this.publish()
         },
         onUsage: (usage) => {
           if (this.generation !== generation || !reply.execution) return
+          const previous = reply.execution.contextUsage?.compactions ?? 0
+          for (let index = previous; index < usage.compactions && reply.execution.activities.length < 500; index++) {
+            this.recordStreamActivity(reply, { type: 'activity', id: randomUUID(), tool: 'context_compaction', label: 'Compacted context', status: 'complete',
+              summary: `Provider context after compaction: ${usage.contextTokens.toLocaleString()} tokens.` })
+          }
           reply.execution.contextUsage = usage; reply.execution.updatedAt = Date.now(); this.publish()
         },
         onModelResponse: (usage) => {
@@ -1485,21 +1956,7 @@ export class ChatController {
           continue
         }
         if (chunk.type === 'activity') {
-          const existing = reply.execution?.activities.find((activity) => activity.id === chunk.id)
-          if (!existing && reply.execution && reply.execution.activities.length < 500) {
-            reply.execution.activities.push({ id: chunk.id, tool: chunk.tool, label: chunk.label, status: chunk.status, startedAt: Date.now(), ...(chunk.status !== 'running' ? { finishedAt: Date.now() } : {}), ...(chunk.changes?.length ? { changes: chunk.changes } : {}) })
-            this.timeline(reply, 'activity', undefined, chunk.id)
-          } else if (existing) {
-            existing.tool = chunk.tool
-            existing.label = chunk.label
-            existing.status = chunk.status
-            if (chunk.status !== 'running') existing.finishedAt ??= Date.now()
-            if (chunk.changes?.length) {
-              const changes = new Map((existing.changes ?? []).map((change) => [change.id, change]))
-              for (const change of chunk.changes) changes.set(change.id, change)
-              existing.changes = [...changes.values()]
-            }
-          }
+          this.recordStreamActivity(reply, chunk)
           if (reply.execution) reply.execution.updatedAt = Date.now()
           if (activityTimeout && chunk.status !== 'running') { this.checkpointTask(reply, session); this.save() }
           if (activityTimeout && chunk.status !== 'running') refreshTaskDeadline()
@@ -1552,12 +2009,22 @@ export class ChatController {
         if (reply.execution.taskCheckpoint.control) reply.execution.taskCheckpoint.control.status = reply.interaction ? 'waiting-user' : failed ? 'blocked' : 'responded'
       }
       log('ai.request_completed')
-      log('ai.task_outcome', { provider: reply.execution?.providerId ?? 'unknown', model: reply.execution?.modelId ?? session.config.model ?? 'default', effort: session.config.effort, taskId: reply.id, conversationId: session.id, durationMs: Date.now() - reply.createdAt, status: reply.execution?.taskCheckpoint?.control?.status ?? 'responded', continuations: continuation.state.continuations, compactions: continuation.state.compactions, toolCalls: reply.execution?.activities.length ?? continuation.state.toolCalls })
+      log('ai.task_outcome', { provider: reply.execution?.providerId ?? 'unknown', model: reply.execution?.modelId ?? config.model ?? 'default', effort: config.effort, taskId: reply.id, conversationId: session.id, durationMs: Date.now() - reply.createdAt, status: reply.execution?.taskCheckpoint?.control?.status ?? 'responded', continuations: continuation.state.continuations, compactions: continuation.state.compactions, toolCalls: reply.execution?.activities.length ?? continuation.state.toolCalls })
     } catch (error) {
       if (this.generation !== generation) return
       reply.status = 'error'
       if (reply.execution) reply.execution.streamPhase = 'paused'
       reply.error = error instanceof ChatError ? error.userMessage : 'Athena could not complete the request. Please retry.'
+      if (error instanceof ChatError && error.code === 'codex-input-size') {
+        const session = this.current(), user = messages.findLast(message => message.role === 'user')
+        // The native turn was never submitted. Return it to the composer when
+        // it is safe to do so without overwriting anything entered meanwhile.
+        if (user && !session.draft && !session.attachments.length && session.messages.at(-2)?.id === user.id && session.messages.at(-1)?.id === reply.id) {
+          session.draft = user.content
+          session.attachments = user.attachments ?? []
+          session.messages.splice(-2)
+        }
+      }
       if (reply.execution?.taskCheckpoint?.control) {
         reply.execution.taskCheckpoint.control.status = 'resumable'
         reply.execution.taskCheckpoint.control.stopReason ??= 'provider-or-tool-interrupted'
@@ -1577,9 +2044,9 @@ export class ChatController {
       this.state.error = reply.error
       log('ai.request_failed')
     } finally {
-      this.nativeSteering.delete(this.current().id)
       clearTimeout(generation.timeout)
       if (this.generation === generation) {
+        this.nativeSteering.delete(this.current().id)
         if (reply.execution) { for (const activity of reply.execution.activities) if (activity.status === 'running') { activity.status = 'cancelled'; activity.finishedAt = Date.now(); activity.summary = 'The provider did not report a final status for this operation.' }; this.checkpointTask(reply, this.current()); if (reply.execution.recovery) reply.execution.recovery.continuing = false; reply.execution.finishedAt = Date.now(); if (reply.execution.status !== 'waiting-auth') reply.execution.status = reply.status === 'complete' && reply.execution.taskCheckpoint?.control?.status !== 'blocked' ? 'complete' : 'error' }
         generation.abort.abort()
         generation.releaseResource?.(); generation.releaseResource = undefined
@@ -1598,6 +2065,7 @@ export class ChatController {
         }
         if (generation.controllerReserved) this.running--
         this.drain()
+        this.finishQueuedInputs(reply, generation, reply.status === 'complete' && reply.execution?.status === 'complete')
       }
     }
   }
@@ -1605,6 +2073,7 @@ export class ChatController {
     const generation = this.generation
     if (!generation) return { ok: true }
     this.generation = undefined
+    this.nativeSteering.delete(this.current().id)
     generation.abort.abort(reason ? new StreamFault(reason, message ?? 'Execution stopped.') : undefined); clearTimeout(generation.timeout)
     generation.releaseResource?.(); generation.releaseResource = undefined
     if (generation.queued) {
@@ -1634,6 +2103,7 @@ export class ChatController {
     this.state.error = message ?? null
     this.applyPendingCursorModel()
     this.phase('idle'); this.publish(true)
+    if (reply) this.finishQueuedInputs(reply, generation, false)
     if (reply) this.hooks.taskEnded?.(this.current().id, reply)
     if (generation.controllerReserved) { this.running--; this.drain() }
     log('ai.request_stopped')
@@ -1649,7 +2119,16 @@ export class ChatController {
     this.clearHandsFreeContext()
     this.stop()
     this.media?.release(this.current())
-    if(this.current().nativeCodex){this.storage?.archive(this.current());this.current().nativeCodex=undefined}
+    if (this.current().nativeCodex || this.current().previousCodexThreads || this.current().nativeAntigravity || this.current().nativeCursor) {
+      this.storage?.archive(this.current())
+      if (this.current().nativeAntigravity) this.hooks.releaseAntigravity?.(this.current().nativeAntigravity!.id)
+      if (this.current().nativeCursor) this.hooks.releaseCursor?.(this.current().nativeCursor!.id)
+      this.current().nativeCursor = undefined
+      this.current().nativeAntigravity = undefined
+      this.current().nativeCodex = undefined
+      this.current().previousCodexThreads = undefined
+      this.current().codexAccess = undefined
+    }
     this.current().messages = []; this.current().contextCheckpoint = undefined; this.state.messages = this.current().messages; this.current().attachments = []; this.current().draft = ''; this.state.error = null
     this.publish()
     return { ok: true }

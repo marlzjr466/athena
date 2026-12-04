@@ -97,6 +97,10 @@
     ],
     "extraResources": [
       {
+        "from": "scripts/chat-mcp-stdio.cjs",
+        "to": "chat-mcp-stdio.cjs"
+      },
+      {
         "from": "build/search-runtime/${platform}-${arch}",
         "to": "search-runtime"
       },
@@ -119,9 +123,10 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "notarize": true,
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "Athena uses your microphone for chat dictation, optional local wake-word detection, and authorized meeting recording. Meeting audio is transcribed locally and retained only according to your meeting settings. Passive wake-word audio is not saved or uploaded.",
-        "NSAudioCaptureUsageDescription": "Athena captures system audio only when you explicitly enable authorized meeting recording.",
-        "NSScreenCaptureUsageDescription": "Athena captures only the screen context you authorize for meeting assistance."
+        "NSMicrophoneUsageDescription": "Athena uses your microphone for chat dictation, optional local wake-word detection, and authorized meeting recording. Meeting transcription uses the local or online provider you authorize. Passive wake-word audio is not saved or uploaded.",
+        "NSAudioCaptureUsageDescription": "Athena captures the application you select for Meeting Awareness after you authorize listening.",
+        "NSScreenCaptureUsageDescription": "Athena uses Screen Recording for the window preview, requested screen observations, and authorized meeting assistance.",
+        "NSAppleEventsUsageDescription": "Athena uses Automation to interact with the application you select for a desktop task."
       },
       "icon": "build/icon.png",
       "category": "public.app-category.productivity",
@@ -131,6 +136,10 @@
       ],
       "darkModeSupport": true,
       "extraResources": [
+        {
+          "from": "build/native/athena-meeting-audio",
+          "to": "native/athena-meeting-audio"
+        },
         {
           "from": "build/native/athena-screen-ocr",
           "to": "native/athena-screen-ocr"

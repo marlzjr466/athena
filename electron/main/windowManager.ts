@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import type { Surface } from '../../shared/contracts'
 import { fitPosition, panelPosition } from '../../shared/geometry'
 import type { Settings } from '../../shared/settings'
+import { appearanceBackgrounds } from '../../shared/appearance'
 import { currentArea, getDisplays } from './screenManager'
 import { log } from './logger'
 import { matchesRendererURL } from './rendererSecurity'
@@ -33,11 +34,13 @@ export class WindowManager {
     this.control = this.make('control', {
       width: 1240, height: 860, minWidth: 960, minHeight: 680,
       title: 'Athena', titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 22, y: 22 },
-      backgroundColor: '#050810',
+      backgroundColor: appearanceBackgrounds[this.settings().appearance],
     })
     this.control.on('close', (event) => {
-      if (!this.quitting && this.settings().minimizeToTray) { event.preventDefault(); this.control.hide() }
-      else if (!this.quitting) app.quit()
+      if (this.quitting) return
+      event.preventDefault()
+      if (this.settings().minimizeToTray) this.control.hide()
+      else app.quit()
     })
     const size = this.settings().size
     this.floating = this.make('floating', {
@@ -57,6 +60,14 @@ export class WindowManager {
       frame: false, hasShadow: false, resizable: false, maximizable: false,
       fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
     })
+    // Both surfaces also host desktop services while their windows are hidden.
+    for (const window of [this.floating, this.panel]) {
+      window.on('close', event => {
+        if (this.quitting) return
+        event.preventDefault()
+        window.hide()
+      })
+    }
     this.panel.on('blur', () => { if (!this.dialogActive && !this.shouldKeepPanelOpen?.()) this.panel.hide() })
     this.startup?.bindControl(this.control, () => {
       if (!this.quitting && (!this.settings().startHidden || this.requestedControl)) this.control.showInactive()
@@ -90,6 +101,7 @@ export class WindowManager {
     const developmentURL = !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined
     const rendererURL = new URL(developmentURL || 'athena://renderer/index.html')
     rendererURL.searchParams.set('surface', surface)
+    if (surface === 'control') rendererURL.searchParams.set('appearance', this.settings().appearance)
     const contentsId = window.webContents.id, windowId = window.id
     this.rendererURLs.set(contentsId, rendererURL.href)
     window.once('closed', () => { this.rendererURLs.delete(contentsId); this.ready.delete(windowId) })
@@ -99,22 +111,22 @@ export class WindowManager {
   all(): BrowserWindow[] { return [this.control, this.floating, this.panel, this.meeting].filter((window): window is BrowserWindow => !!window && !window.isDestroyed()) }
   owns(sender: Electron.WebContents): boolean { return this.all().some((window) => window.webContents.id === sender.id) }
   isTrustedURL(sender: Electron.WebContents, url: string): boolean { return matchesRendererURL(url, this.rendererURLs.get(sender.id)) }
-  showControl(page?: string): void {
+  showControl(page?: string, background=false): void {
     // A second-instance/activate event can arrive while macOS is still
     // tearing down a previous process during restart. Never call methods on
     // the destroyed BrowserWindow in that short race window.
     if (this.quitting || !this.control || this.control.isDestroyed()) return
     if (this.startup?.active) {
+      if(background)return
       this.requestedControl = true
       this.requestedPage = page ?? this.requestedPage
       this.startup.focus()
       return
     }
-    this.control.show()
-    this.control.focus()
+    if(!background){this.control.show();this.control.focus()}
     if (page) this.control.webContents.send('athena:navigate', page)
   }
-  async navigateVoice(page: string, signal: AbortSignal): Promise<string> {
+  async navigateVoice(page: string, signal: AbortSignal, background=false): Promise<string> {
     signal.throwIfAborted()
     if (this.startup?.active || !this.control || this.control.isDestroyed() || this.quitting) throw new Error('The main Athena window is unavailable.')
     if (page === 'hide') {
@@ -124,7 +136,7 @@ export class WindowManager {
     }
     const contents = this.control.webContents
     const id = randomUUID()
-    this.showControl()
+    this.showControl(undefined,background)
     return new Promise((resolve, reject) => {
       const finish = (message?: string) => {
         clearTimeout(timeout)

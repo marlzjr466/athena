@@ -1,3 +1,5 @@
+import { ChatAutomationPreview } from './ChatAutomationPreview'
+import { useTurnInput } from './useTurnInput'
 import { ComposerActions } from './ComposerActions'
 import { mediaIntent } from '../../../shared/mediaGeneration'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
@@ -22,7 +24,7 @@ import { HeldPermissionPrompt } from '../../components/PermissionPrompt'
 import { conversationScrollKey } from './conversationScrollKey'
 import { PushToTalk } from '../voice/PushToTalk'
 import { useSpeechOutput } from '../voice/useSpeechOutput'
-import { LONG_TEXT_PASTE_THRESHOLD, MAX_ATTACHMENT_BYTES, MAX_DRAFT_LENGTH, type Attachment, type ContextCommand } from '../../../shared/conversations'
+import { LONG_TEXT_PASTE_THRESHOLD, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_DRAFT_LENGTH, type Attachment, type ContextCommand } from '../../../shared/conversations'
 import { inferPastedTextName } from '../../../shared/textAttachments'
 import { isAvailableOpenAIAPIGptModel } from '../../../shared/modelCatalog'
 import { BUILTIN_SLASH_COMMANDS, commandAtStart, filterSlashCommands, resolveSlashCommand, slashQuery, type SlashCommandCatalog, type SlashCommandDefinition } from '../../../shared/slashCommands'
@@ -228,7 +230,7 @@ export function ChatView() {
   const createPastedTextAttachment = async (text: string): Promise<boolean> => {
     const sessionId = snapshot.sessionId
     if (!sessionId) return false
-    if (snapshot.attachments?.length && snapshot.attachments.length >= 8) { setContextIssue('Attach up to eight files per message.'); return false }
+    if (snapshot.attachments?.length && snapshot.attachments.length >= MAX_ATTACHMENTS) { setContextIssue(`Attach up to ${MAX_ATTACHMENTS} files per message.`); return false }
     if (!text.trim()) { setContextIssue('The pasted text is empty.'); return false }
     setContextIssue(''); setUploading(true)
     try {
@@ -263,7 +265,7 @@ export function ChatView() {
     if (!sessionId || busy || uploading) return
     setDraggingFiles(false); setContextIssue(''); setUploading(true)
     try {
-      if (files.length + (snapshot.attachments?.length ?? 0) > 8) throw new Error('Attach up to 8 files per message.')
+      if (files.length + (snapshot.attachments?.length ?? 0) > MAX_ATTACHMENTS) throw new Error(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
       for (let index = 0; index < files.length; index++) {
         const file = files[index]
         if (!file.size || file.size > MAX_ATTACHMENT_BYTES) throw new Error('Each file must be non-empty and no larger than 20 MB.')
@@ -276,22 +278,32 @@ export function ChatView() {
   useEffect(() => {
     const disconnect = connectChat()
     let live = true
-    void (async () => {
+    let readId = 0
+    const load = async () => {
+      const id = ++readId
+      const current = () => live && id === readId
       try {
         const result = await desktop.getAIStatus()
-        if (live) { setConfig(result.status); setConfigurationError(result.ok ? '' : result.message); setLoading(false) }
+        if (current()) { setConfig(result.status); setConfigurationError(result.ok ? '' : result.message); setLoading(false) }
       } catch {
-        if (live) { setLoading(false); setConfigurationError('Could not load AI settings.') }
+        if (current()) { setLoading(false); setConfigurationError('Could not load AI settings.') }
       }
       // Use the main-process catalog cache on page entry. Provider/model
       // catalogs are refreshed by explicit account actions, not each time a
       // conversation is reopened.
-      try { const value = await desktop.getUnifiedAccounts(); if (live) setCatalog(value) }
-      catch { if (live) setConfigurationError('Could not load connected AI accounts.') }
-    })()
+      try { const value = await desktop.getUnifiedAccounts(); if (current()) setCatalog(value) }
+      catch { if (current()) setConfigurationError('Could not load connected AI accounts.') }
+    }
+    let lastCodexState = ''
+    const off = desktop.onCodexStatus?.(status => {
+      if (status.phase === 'checking') return
+      const state = JSON.stringify([status.phase, status.identity, status.models])
+      if (state !== lastCodexState) { lastCodexState = state; void load() }
+    })
+    void load()
     const network = () => setOnline(navigator.onLine)
     window.addEventListener('online', network); window.addEventListener('offline', network)
-    return () => { live = false; disconnect(); window.removeEventListener('online', network); window.removeEventListener('offline', network) }
+    return () => { live = false; off?.(); disconnect(); window.removeEventListener('online', network); window.removeEventListener('offline', network) }
   }, [settings?.aiMode, settings?.chatGPTCodingBackend])
   useEffect(() => {
     const preferences = settings?.unifiedAccountEnabled ?? {}
@@ -380,11 +392,17 @@ export function ChatView() {
     }
     return true
   }
+  const midTurn = useTurnInput(desktop.chatSession)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if(busy && snapshot.messages.some(m=>m.status==='streaming' && m.execution?.providerId==='codex-subscription') && input.trim() && snapshot.sessionId) {
-      const result=await desktop.codexCommand({action:'steer',sessionId:snapshot.sessionId,text:input.trim()})
-      if(result.ok)changeInput('');else setSlashNotice(result.message??'Could not send follow-up.');return
+    if (busy) {
+      const sessionId = snapshot.sessionId
+      if (!input.trim() || pending || uploading || voiceActive) return
+      const result = await midTurn.submit(sessionId, snapshot.messages.at(-1), input)
+      if (sessionId !== sessionRef.current) return
+      if (result.ok && composer.current?.value === input) changeInput('')
+      else if (result.message) setSlashNotice(result.message)
+      return
     }
     if ((!input.trim() && !hasAttachments) || busy || voiceActive || pending || uploading || !available) return
     const resolution = !mediaMode && input.trim() ? resolveSlashCommand(input, slashCatalog.commands) : undefined
@@ -497,12 +515,12 @@ export function ChatView() {
     {snapshot.error && <p role="alert" className="chat-error">{snapshot.error}</p>}
     {!isDesktop && <p role="status">Use the desktop app for Athena chat.</p>}
     {projectBrowser && <WorkspacePanel key={snapshot.sessionId} close={() => setProjectBrowser(false)} report={setContextIssue} />}
-    <div className="chat-transcript-wrap"><div className="chat-transcript" ref={transcript} role="log" aria-label="Conversation history" aria-live="off" onWheelCapture={cancelAutoScroll} onPointerDownCapture={cancelAutoScroll} onKeyDownCapture={(event) => {
+    <div className="chat-transcript-wrap">{snapshot.sessionId && <ChatAutomationPreview key={snapshot.sessionId} conversationId={snapshot.sessionId}/>}<div className="chat-transcript" ref={transcript} role="log" aria-label="Conversation history" aria-live="off" onWheelCapture={cancelAutoScroll} onPointerDownCapture={cancelAutoScroll} onKeyDownCapture={(event) => {
       if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) cancelAutoScroll()
     }} onScroll={() => { if (!autoScrolling.current) updateFollowFromPosition() }}>
       {snapshot.hasMore && <button className="chat-action chat-load-more" onClick={() => { follow.current = false; void command({ action: 'more', id: snapshot.sessionId! }) }}>Load earlier messages</button>}
       {!snapshot.messages.length && !snapshot.voiceSearchPreview && <div className="chat-empty"><div className="chat-empty-symbol"><Sparkles size={28} /></div><span className="chat-empty-eyebrow">A LITTLE CLARITY. A LITTLE POSSIBILITY.</span><h1>What’s on your mind?</h1><p>A question, an idea, a little help with your code.<br />Let’s work through it together.</p><div className="chat-starters">{[{ icon: Code2, title: 'Work through code', text: 'Help me understand a piece of code.' }, { icon: Lightbulb, title: 'Explore an idea', text: 'Help me brainstorm an idea.' }].map(({ icon: Icon, title, text }) => <button key={title} disabled={loading || !available || !isDesktop} onClick={() => { changeInput(text); composer.current?.focus() }}><Icon size={18} /><span>{title}</span><ArrowUp size={14} /></button>)}</div></div>}
-      {snapshot.messages.map((message) => <ChatMessage key={message.id} message={message} sessionId={snapshot.sessionId} workspaceRoot={activityWorkspaceRoot} speaking={speechStatus.phase === 'playing' && speechStatus.messageId === message.id} onSpeak={() => { if (snapshot.sessionId) void speakMessage(snapshot.sessionId, message.id) }} onStopSpeaking={stopSpeaking} canRetry={message.id === last?.id} retryDisabled={busy || pending || !available} onRetry={() => void retry()} onAnswerChoice={message.id === last?.id && message.role === 'assistant' ? async (answer) => {
+      {snapshot.messages.filter(message => !message.queuedFrom || !snapshot.messages.some(parent => parent.id === message.queuedFrom)).map((message) => <ChatMessage key={message.id} message={message} sessionId={snapshot.sessionId} workspaceRoot={activityWorkspaceRoot} speaking={speechStatus.phase === 'playing' && speechStatus.messageId === message.id} onSpeak={() => { if (snapshot.sessionId) void speakMessage(snapshot.sessionId, message.id) }} onStopSpeaking={stopSpeaking} canRetry={message.id === last?.id} retryDisabled={busy || pending || !available} onRetry={() => void retry()} onAnswerChoice={message.id === last?.id && message.role === 'assistant' ? async (answer) => {
         if (busy || pending || uploading || !available || voiceActive) return false
         follow.current = true
         return send(answer)
@@ -598,7 +616,7 @@ export function ChatView() {
         {label:'Create video',icon:<Film size={16}/>,selected:mediaMode==='video',disabled:busy || pending,run:() => void setMediaMode('video')},
       ]}/><PushToTalk hideIdleTrigger activation={voiceActivation} sessionId={snapshot.sessionId} toggle disabled={busy || pending || uploading || loading || !available || !isDesktop} onActive={setVoiceActive} onTranscript={(text, id) => {
         receiveTranscript(text, id)
-      }} /></div><ConversationControls config={config} catalog={catalog} />{speechStatus.phase !== 'idle' && <button type="button" className="chat-action" aria-label="Stop speaking" title="Stop speaking" onClick={stopSpeaking}><VolumeX size={14} /></button>}{busy ? <button type="button" className="chat-send" aria-label="Stop generation" title="Stop generation" disabled={pending} onClick={() => void stop()}><Square size={16} fill="currentColor" /></button> : <button className="chat-send" type="submit" aria-label="Send message" title={hasAttachments && !input.trim() ? 'Send attached content' : 'Send message'} disabled={voiceActive || pending || uploading || loading || !available || (!input.trim() && !hasAttachments)}><ArrowUp size={19} /></button>}</div>
+      }} /></div><ConversationControls config={config} catalog={catalog} />{speechStatus.phase !== 'idle' && <button type="button" className="chat-action" aria-label="Stop speaking" title="Stop speaking" onClick={stopSpeaking}><VolumeX size={14} /></button>}{busy && input.trim() && <button className="chat-send" type="submit" aria-label="Send follow-up" title="Send follow-up" disabled={midTurn.sending || pending || uploading || voiceActive}><ArrowUp size={19}/></button>}{busy ? <button type="button" className="chat-send" aria-label="Stop generation" title="Stop generation" disabled={pending} onClick={() => void stop()}><Square size={16} fill="currentColor" /></button> : <button className="chat-send" type="submit" aria-label="Send message" title={hasAttachments && !input.trim() ? 'Send attached content' : 'Send message'} disabled={voiceActive || pending || uploading || loading || !available || (!input.trim() && !hasAttachments)}><ArrowUp size={19} /></button>}</div>
     </form></div>
     <p className="chat-privacy-note">AI can make mistakes · History saved on this Mac · Requests use the account selected with this conversation’s model</p>
   </section>{sidebar && <ConversationSidebar />}</div>

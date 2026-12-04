@@ -1,3 +1,5 @@
+import { appearanceBackgrounds } from '../../shared/appearance'
+import { CoreActivityFeed } from './coreActivity'
 import { app, globalShortcut, powerMonitor, systemPreferences, type BrowserWindow } from 'electron'
 import { join } from 'node:path'
 import { AvatarModelRepository } from './avatarModelRepository'
@@ -38,7 +40,7 @@ export class AthenaController {
   avatarModels: AvatarModelRepository
   state: AthenaState = 'idle'
   flight: Flight | null = null
-  panelMode: 'chat' | 'menu' = 'chat'
+  panelMode: Snapshot['panelMode'] = 'chat'
   error: string | null = null
   private persistTimer?: ReturnType<typeof setTimeout>
   private reactionTimer?: ReturnType<typeof setTimeout>
@@ -52,6 +54,8 @@ export class AthenaController {
   private taskVisualSource?: 'local-chat' | 'background'
   private taskStartedAt?: number
   private voiceMedia?: {label:string;startedAt:number}
+  readonly coreActivity = new CoreActivityFeed(() => { if (this.settings.avatarVariant === 'classic' && this.settings.taskActivityEnabled) this.broadcast() })
+  private readonly computerOperations=new Set<string>()
   private voiceAutomation?: AutomationProgress
   private taskStartTimer?: ReturnType<typeof setTimeout>
   private taskCompletionTimer?: ReturnType<typeof setTimeout>
@@ -69,7 +73,7 @@ export class AthenaController {
     this.windows.create()
     this.motion = new MotionController(this.windows.floating, {
       settings: () => this.settings,
-      blocked: () => this.voiceState ? 'voice input' : this.settings.pauseFloatingWhileWorking && this.speechState ? 'voice output' : this.settings.pauseFloatingWhileWorking && this.conversationState ? 'conversation'
+      blocked: () => this.computerOperations.size ? 'computer control' : this.voiceState ? 'voice input' : this.settings.pauseFloatingWhileWorking && this.speechState ? 'voice output' : this.settings.pauseFloatingWhileWorking && this.conversationState ? 'conversation'
         : this.windows.panel.isVisible() ? 'user interaction'
         : this.settings.doNotDisturb ? 'do not disturb'
         : this.settings.reducedMotion || systemPreferences.getAnimationSettings().prefersReducedMotion ? 'reduced motion' : null,
@@ -102,13 +106,15 @@ export class AthenaController {
       const model = this.avatarModels.list().find(m => m.id === this.settings.avatarVariant)
       return {
         selected: isVrmAvatar(this.settings.avatarVariant) && (!model || model.importStatus === 'ready'),
-        blocked: Boolean(this.flight || this.motion?.isDragging || this.voiceState || this.speechState || ['moving', 'speaking', 'listening'].includes(this.state) || mode === 'cancelled' || this.settings.doNotDisturb || this.settings.reducedMotion || systemPreferences.getAnimationSettings().prefersReducedMotion),
+        blocked: Boolean(this.computerOperations.size || this.flight || this.motion?.isDragging || this.voiceState || this.speechState || ['moving', 'speaking', 'listening'].includes(this.state) || mode === 'cancelled' || this.settings.doNotDisturb || this.settings.reducedMotion || systemPreferences.getAnimationSettings().prefersReducedMotion),
         random: (model?.animationSettings.random ?? this.settings.vroidRandomActions) && (isWindowVisible(this.windows.floating) || isWindowVisible(this.windows.control)),
         enabled: model?.enabledActions ?? this.settings.vroidEnabledActions, task,
       }
     }, changed: () => this.broadcast() })
     this.windows.control.on('show', () => this.broadcast())
     this.windows.control.on('hide', () => this.broadcast())
+    this.windows.control.on('minimize', () => this.broadcast())
+    this.windows.control.on('restore', () => this.broadcast())
     this.windows.floating.on('show', () => { this.motion.start(); this.actions.reconcile(); this.broadcast() })
     this.windows.floating.on('hide', () => { this.actions.cancel(); this.motion.stop(); this.broadcast() })
     this.windows.floating.once('closed', () => this.actions.dispose())
@@ -122,10 +128,12 @@ export class AthenaController {
     return {
       settings: this.settings, displays: getDisplays(), state: this.state, flight: this.flight, idleAction: this.actions?.current ?? null,
       taskVisual: this.taskVisualSnapshot(),
+      ...(this.settings.avatarVariant === 'classic' && this.settings.taskActivityEnabled ? {coreActivity:this.coreActivity.state} : {}),
       vroidActions: this.vroidActions?.snapshot(),
       importedAvatars: this.avatarModels.list(),
       visible: isWindowVisible(this.windows.floating), panelMode: this.panelMode,
       panelVisible: isWindowVisible(this.windows.panel),
+      controlVisible: isWindowVisible(this.windows.control) && !this.windows.control.isMinimized?.(),
       handsFreeState: this.handsFreeState,
       floatingVoiceActive: Boolean(this.activeFloatingVoicePhase()),
       onBattery: powerMonitor.isOnBatteryPower(), reducedMotion: systemPreferences.getAnimationSettings().prefersReducedMotion,
@@ -237,6 +245,7 @@ export class AthenaController {
     this.broadcast()
   }
   setVoiceAutomationProgress(progress?: AutomationProgress): void {
+    if(progress?.cancelTarget==='voice') this.coreActivity.voice(progress)
     this.voiceAutomation = progress?.cancelTarget === 'voice' ? progress : undefined
     this.updateTaskWindow(); this.broadcast()
   }
@@ -362,6 +371,15 @@ export class AthenaController {
     this.motion.reconcile(); this.updateTaskWindow(); this.actions.reconcile()
     if (broadcast) this.broadcast()
   }
+  updateAppearance(input: unknown): Snapshot {
+    const { appearance } = mergeSettings(this.settings, input)
+    const next = { ...this.settings, appearance }
+    this.repository.save(next)
+    this.settings = next
+    this.windows.control.setBackgroundColor(appearanceBackgrounds[appearance])
+    this.broadcast()
+    return this.snapshot()
+  }
   updateSettings(input: unknown): Snapshot {
     const next = mergeSettings(this.settings, input)
     const previous = this.settings
@@ -412,6 +430,8 @@ export class AthenaController {
       case 'unpin': this.updateSettings({ pinned: false }); break
       case 'open-control': this.windows.showControl('companion'); break
       case 'open-chat': this.windows.showControl('conversation'); break
+      case 'open-meetings': this.windows.showControl('meetings'); break
+      case 'open-recorder': this.windows.showControl('meeting-recorder'); break
       case 'open-settings': this.windows.showControl('general'); break
       case 'open-panel':
       case 'open-menu':
@@ -443,7 +463,17 @@ export class AthenaController {
       log('shortcuts.registration_failed')
     }
   }
+  setComputerUseActive(id:string,active:boolean):void {
+    const wasActive=this.computerOperations.size>0
+    if(active)this.computerOperations.add(id)
+    else this.computerOperations.delete(id)
+    if(wasActive===(this.computerOperations.size>0))return
+    this.motion.reconcile()
+    this.actions.reconcile()
+    this.vroidActions.reconcile()
+  }
   private canPerformIdleAction(): boolean {
+    if(this.computerOperations.size)return false
     if (this.settings.taskActivityEnabled && this.taskMode !== 'idle') return false
     if (this.voiceState || this.speechState || this.conversationState || !this.motion.availableForIdle || this.flight || this.state !== 'idle' || !this.settings.floatingEnabled || this.windows.panel.isVisible()) return false
     if (this.settings.doNotDisturb || this.settings.reducedMotion || systemPreferences.getAnimationSettings().prefersReducedMotion) return false

@@ -1,5 +1,6 @@
+import { MeetingMicrophone } from '../features/meetings/MeetingMicrophone'
 import { MeetingView } from '../features/meetings/MeetingView'
-import { useEffect } from 'react'
+import { useEffect, useLayoutEffect } from 'react'
 import { ControlCenter } from './ControlCenter'
 import { FloatingAthena } from '../features/floating/FloatingAthena'
 import { MiniPanel } from '../features/floating/MiniPanel'
@@ -11,6 +12,14 @@ export function App() {
   const error = useAthena((state) => state.error)
   useEffect(connectDesktop, [])
   useEffect(() => { document.documentElement.dataset.surface = surface }, [surface])
+  const appearance = snapshot?.settings.appearance
+  const reducedMotion = Boolean(snapshot?.reducedMotion || snapshot?.settings.reducedMotion)
+  useLayoutEffect(() => {
+    if (surface !== 'control' || !appearance) return
+    const root = document.documentElement
+    root.dataset.appearance = appearance
+    root.toggleAttribute('data-reduced-appearance-motion', reducedMotion)
+  }, [surface, appearance, reducedMotion])
   useEffect(() => {
     if (surface !== 'control' || !snapshot) return
     // A connected snapshot and two paint opportunities, not just a loaded HTML shell.
@@ -22,5 +31,5 @@ export function App() {
   if (!snapshot) return surface === 'floating' ? null : <div className="loading-screen"><span>ATHENA</span><p>{error ?? 'A little presence is on its way…'}</p></div>
   if (surface === 'floating') return <FloatingAthena />
   if (surface === 'panel') return <MiniPanel />
-  return <ControlCenter />
+  return <><MeetingMicrophone/><ControlCenter /></>
 }

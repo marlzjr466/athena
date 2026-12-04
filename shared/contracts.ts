@@ -31,9 +31,11 @@ export type AthenaState = typeof athenaStates[number]
 export type TaskVisualMode = 'idle' | 'thinking' | 'exploring' | 'reading' | 'searching' | 'typing' | 'terminal' | 'browser' | 'completed' | 'failed' | 'cancelled'
 export interface TaskVisualSnapshot { mode: TaskVisualMode; source?: 'local-chat' | 'background' | 'voice-automation'; label?: string; activityType?: string; startedAt?: number; anchor: { x: number; y: number } }
 export type Surface = 'control' | 'floating' | 'panel' | 'meeting'
-export const commandSchema = z.enum(['show', 'hide', 'toggle', 'pin', 'unpin', 'open-control', 'open-chat', 'open-settings', 'open-panel', 'open-menu', 'close-panel', 'close-chat', 'next-monitor', 'quit'])
+export const commandSchema = z.enum(['show', 'hide', 'toggle', 'pin', 'unpin', 'open-control', 'open-chat', 'open-meetings', 'open-recorder', 'open-settings', 'open-panel', 'open-menu', 'close-panel', 'close-chat', 'next-monitor', 'quit'])
 export type DesktopCommand = z.infer<typeof commandSchema>
+export interface CoreActivitySnapshot { thinking:boolean; executing:boolean; toolAt:number; endedAt:number; outcome?:'complete'|'failed'|'cancelled' }
 export interface Snapshot {
+  coreActivity?: CoreActivitySnapshot
   importedAvatars?: ImportedAvatar[]
   vroidActions?: VroidActionSnapshot
   settings: Settings
@@ -43,8 +45,9 @@ export interface Snapshot {
   taskVisual?: TaskVisualSnapshot
   idleAction: IdleActionSession | null
   visible: boolean
-  panelMode: 'chat' | 'menu'
+  panelMode: 'chat' | 'menu' | 'meeting-reply'
   panelVisible: boolean
+  controlVisible?: boolean
   handsFreeState?: HandsFreeState
   /** Explicit local Floating Athena voice ownership; independent of avatar model and speech playback. */
   floatingVoiceActive?: boolean
@@ -55,6 +58,9 @@ export interface Snapshot {
   error: string | null
 }
 export interface AthenaAPI {
+  onChatPreview(id: string, callback: (update: import('./chatAutomation').ChatPreviewUpdate) => void): () => void
+  setChatPreview(id: string, taskId: string, action: 'show' | 'hide'): void
+  onAutomationPreview(callback:(frame:import('./automationPreview').PreviewFrame|null)=>void):()=>void
   mediaGeneration(input: import('./mediaGeneration').MediaCommand): Promise<import('./mediaGeneration').MediaCatalog | {ok: boolean; message?:string}>
   liveVoice(input: import('./liveVoice').LiveCommand): Promise<import('./liveVoice').LiveReply>
   audioDevices(input: import('./audioDevices').AudioDeviceCommand): Promise<import('./audioDevices').AudioDeviceState>
@@ -66,8 +72,8 @@ export interface AthenaAPI {
   speechPlaying(input: SpeechPart): Promise<{ ok: boolean; reason?: string }>
   stopSpeech(input: SpeechStop): Promise<{ ok: boolean }>
   onSpeech(callback: (status: SpeechStatus) => void): () => void
-  reportSpeechLevel(input: { level: number }): Promise<{ ok: boolean }>
-  onSpeechLevel(callback: (input: { level: number }) => void): () => void
+  reportSpeechLevel(input: import('./speech').AvatarMeter): Promise<{ ok: boolean }>
+  onSpeechLevel(callback: (input: import('./speech').AvatarMeter) => void): () => void
   getLocalVoiceStatus(): Promise<LocalVoiceStatus>
   installLocalVoice(input: { engine: VoiceEngine }): Promise<{ ok: boolean; message: string }>
   cancelLocalVoiceInstall(): Promise<{ ok: boolean }>
@@ -86,17 +92,18 @@ export interface AthenaAPI {
   disableHandsFree(ownership?: import('./aiOwnership').AIOwnership): Promise<{ ok: boolean }>
   transcribeHandsFree(input: HandsFreeAudio): Promise<{ ok: boolean; transcript?: string; message?: string }>
   cancelHandsFreeTranscription(input: { id: string }): Promise<{ ok: boolean }>
-  answerHandsFree(input: { liveRequest?:string; id?: string; text: string; ownership?: import('./aiOwnership').AIOwnership; diagnosticDirect?: boolean }): Promise<HandsFreeReplyResult>
+  answerHandsFree(input: import('zod').input<typeof import('./handsFree').handsFreeReplySchema>): Promise<HandsFreeReplyResult>
   onHandsFreeReplyProgress(callback: (progress: import('./handsFree').HandsFreeReplyProgress) => void): () => void
   steerVoiceAutomation(input:{paused:boolean;ownership:import('./aiOwnership').AIOwnership}):Promise<boolean>
   onVoiceSubmissionEnded(callback:(id:string,complete:boolean)=>void):()=>void
   onVoiceAutomationStopped(callback:()=>void):()=>void
   computerUseCheck(action:import('./applicationAutomation').AutomationControl):Promise<import('./automation').ComputerUseStatus>
+  authorizedApplications(command: import('./automation').AuthorizedApplicationsCommand): Promise<import('./automation').AuthorizedApplicationsView>
   cancelHandsFreeReply(emergency?:boolean): Promise<{ ok: boolean }>
   clearHandsFreeContext(): Promise<{ ok: boolean }>
   speakHandsFree(input: { id: string; text: string; ownership?: import('./aiOwnership').AIOwnership; cache?: boolean }): Promise<HandsFreeSpeechResult>
   nextHandsFreeSpeech(input: { id: string; index: number; ownership: import('./aiOwnership').AIOwnership }): Promise<HandsFreeSpeechResult>
-  stopHandsFreeSpeech(): Promise<{ ok: boolean }>
+  stopHandsFreeSpeech(options?:{playbackOnly:boolean}): Promise<{ ok: boolean }>
   handsFreePlayback(input: { playing: boolean; ownership?: import('./aiOwnership').AIOwnership }): Promise<{ ok: boolean }>
   setHandsFreeState(input: HandsFreeState): Promise<{ ok: boolean }>
   openApplicationByVoice(input: { app: string; confirmed?: boolean }): Promise<DesktopActionResult>
@@ -205,6 +212,7 @@ export interface AthenaAPI {
   beginDrag(): Promise<void>
   endDrag(): Promise<boolean>
   onSnapshot(callback: (snapshot: Snapshot) => void): () => void
+  onCodexStatus(callback: (status: import('./codex').CodexCLIStatus) => void): () => void
   onNavigate(callback: (page: string) => string | void): () => void
 }
 export { IPC } from './ipcChannels'

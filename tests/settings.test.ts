@@ -3,6 +3,11 @@ import { defaultSettings, mergeSettings, restoreSettings, settingsPatchSchema } 
 import { automationPermissionDefaults } from '../shared/automation'
 
 describe('validated preferences', () => {
+  it('preserves an explicit GPT-Live selection when older settings lack Realtime preferences',()=>{
+    const restored=restoreSettings({liveVoice:{engine:'live',cloudAllowed:true}})
+    expect(restored.liveVoice.engine).toBe('live')
+    expect(restored.liveVoice.realtime).toEqual(defaultSettings.liveVoice.realtime)
+  })
   it('requires opt-in to hands-free browser searches and persists granting or withdrawing it',()=>{
     expect(defaultSettings.computerUse.handsFreeBrowserSearches).toBe(false)
     const legacy=restoreSettings({computerUse:{voice:true,reuseBrowserWindows:false}})

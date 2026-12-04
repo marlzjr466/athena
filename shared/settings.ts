@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { WANDER_POSITIONS } from './flight'
 import { IDLE_ACTIONS } from './idleActions'
 import { VROID_ACTION_IDS, VROID_RANDOM_IDS } from './vroidActions'
-import { avatarIdSchema } from './avatarModels'
+import { avatarIdSchema, DEFAULT_AVATAR } from './avatarModels'
 import { generationSettingsSchema, generationDefaults } from './generation'
 import { DEFAULT_SPEECH_VOICE, MAX_SPEECH_SPEED, MIN_SPEECH_SPEED, speechVoiceSchema } from './speech'
 import { localAISettingsSchema, localAIDefaults, localAIPresets, localInferenceDefaults } from './localAI'
@@ -12,8 +12,10 @@ import { localVoiceSettingsSchema, defaultLocalVoiceSettings } from './localVoic
 import { voiceInteractionSettingsSchema, voiceInteractionDefaults } from './handsFree'
 import { webAccessDefaults, webAccessSettingsSchema } from './webAccess'
 import { subagentDefaults, subagentSettingsSchema } from './subagents'
-import { automationPermissionDefaults, automationPermissionsSchema } from './automation'
+import { authorizedApplicationSchema, automationPermissionDefaults, automationPermissionsSchema, installedApplicationKey } from './automation'
 import { contextDefaults, contextSettingsSchema } from './context'
+import { appIdentifierSchema } from './desktopActions'
+import { appearanceModes, defaultAppearance } from './appearance'
 
 export const SIZE = { min: 80, max: 400, default: 180 } as const
 export const DEFAULT_WANDER_INTERVAL_SECONDS = 30
@@ -26,15 +28,27 @@ export const pointSchema = z.object({ x: z.number().finite(), y: z.number().fini
 import { mediaDefaults, mediaSettingsSchema } from './mediaGeneration'
 import { applicationAutomationDefaults, applicationAutomationSchema } from './applicationAutomation'
 export const settingsSchema = z.object({
+  appearance: z.enum(appearanceModes).default(defaultAppearance),
   applicationAutomation: applicationAutomationSchema.default(applicationAutomationDefaults),
   computerUse: z.object({
     enabled: z.boolean().default(true),
     voice: z.boolean().default(true),
     handsFreeBrowserSearches: z.boolean().default(false),
+    approvalMode: z.enum(['always-ask','trusted-session','trusted-applications','full-access']).default('trusted-session'),
+    codexAutoShare: z.array(z.enum(['structured','snapshot'])).max(2).default([]),
+    realtimeAutoShare: z.array(z.enum(['structured','snapshot'])).max(2).default([]),
+    authorizationMinutes: z.number().int().min(1).max(60).default(15),
+    trustedRoutineApps: z.array(appIdentifierSchema).max(30).default([]),
     planner: z.enum(['selected','local']).default('selected'),
     browser: z.enum(['playwright','embedded']).default('playwright'),
     applicationAwareness: z.boolean().default(true),
     reuseBrowserWindows: z.boolean().default(true),
+    backgroundControl: z.boolean().default(true),
+    livePreview: z.boolean().default(true),
+    previewAutoShow: z.boolean().default(true),
+    previewAutoHide: z.boolean().default(true),
+    previewAlwaysOnTop: z.boolean().default(true),
+    previewQuality: z.enum(['low','balanced','high']).default('balanced'),
     visibleCursor: z.boolean().default(true),
     highlightTargets: z.boolean().default(true),
     smoothCursor: z.boolean().default(true),
@@ -45,9 +59,10 @@ export const settingsSchema = z.object({
     vision:z.boolean().default(false),
     input:z.boolean().default(true),
     clipboard: z.boolean().default(false),
-    trustedInstalled:z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100).default([]),
+    trustedInstalled: z.array(installedApplicationKey).max(100).default([]), // Legacy fingerprints, migrated on discovery.
+    authorizedApplications: z.array(authorizedApplicationSchema).max(100).refine(apps => new Set(apps.map(app => app.key)).size === apps.length).default([]),
     blockedApps: z.array(z.string().max(40)).max(100).default([]),
-  }).default({enabled:true,voice:true,handsFreeBrowserSearches:false,planner:'selected',browser:'playwright', applicationAwareness: true, reuseBrowserWindows: true, visibleCursor: true, highlightTargets: true, smoothCursor: true, clickRipple: true, pauseOnConflict: true, animationSpeed: 1, browserDebugPort: 0, vision:false,input:true,clipboard:false,trustedInstalled:[],blockedApps:[]}),
+  }).default({enabled:true,voice:true,handsFreeBrowserSearches:false,backgroundControl:true,livePreview:true,previewAutoShow:true,previewAutoHide:true,previewAlwaysOnTop:true,previewQuality:'balanced',approvalMode:'trusted-session',codexAutoShare:[],realtimeAutoShare:[],authorizationMinutes:15,trustedRoutineApps:[],planner:'selected',browser:'playwright', applicationAwareness:true,reuseBrowserWindows:true,visibleCursor:true,highlightTargets:true,smoothCursor:true,clickRipple:true,pauseOnConflict:true,animationSpeed:1,browserDebugPort:0,vision:false,input:true,clipboard:false,trustedInstalled:[],authorizedApplications:[],blockedApps:[]}),
   liveVoice: liveVoiceSchema.default(liveVoiceDefaults),
   mediaGeneration: mediaSettingsSchema.default(mediaDefaults),
   version: z.literal(1).default(1),
@@ -93,7 +108,8 @@ export const settingsSchema = z.object({
   voiceSpeed: z.number().finite().min(MIN_SPEECH_SPEED).max(MAX_SPEECH_SPEED).default(1),
   voiceVolume: z.number().finite().min(0).max(1).default(0.8),
   size: z.number().int().min(SIZE.min).max(SIZE.max).default(SIZE.default),
-  avatarVariant: avatarIdSchema.default('vroid-athena'),
+  avatarVariant: avatarIdSchema.default(DEFAULT_AVATAR),
+  vroidAvatarsEnabled: z.boolean().default(false),
   avatarEnergyFX: z.boolean().default(true),
   vroidRandomActions: z.boolean().default(true),
   vroidEnabledActions: z.array(z.enum(VROID_ACTION_IDS)).max(20).refine(values => new Set(values).size === values.length).default([...VROID_RANDOM_IDS]),
@@ -142,6 +158,13 @@ const patchFields = Object.fromEntries(Object.entries(writableFields).map(([key,
 export const settingsPatchSchema = z.object(patchFields).partial().strict()
 export type SettingsPatch = z.infer<typeof settingsPatchSchema>
 export const defaultSettings = settingsSchema.parse({})
+
+function normalizeAvatar(settings: Settings): Settings {
+  const { avatarVariant, vroidAvatarsEnabled } = settings
+  if (avatarVariant === 'vroid-athena' || (!vroidAvatarsEnabled && avatarVariant.startsWith('imported-')))
+    return { ...settings, avatarVariant: DEFAULT_AVATAR }
+  return settings
+}
 
 export function restoreSettings(input: unknown): Settings {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { ...defaultSettings }
@@ -213,7 +236,7 @@ export function restoreSettings(input: unknown): Settings {
   // Noise suppression is a fixed part of the hands-free capture pipeline.
   // Normalize legacy settings that exposed an on/off switch.
   restored.voiceInteraction = { ...restored.voiceInteraction, noiseSuppression: true }
-  return restored
+  return normalizeAvatar(restored)
 }
 
 export function mergeSettings(current: Settings, input: unknown): Settings {
@@ -227,5 +250,5 @@ export function mergeSettings(current: Settings, input: unknown): Settings {
   // Retain the legacy field for compatibility, but do not allow it to disable
   // the always-on microphone noise suppression pipeline.
   next.voiceInteraction = { ...next.voiceInteraction, noiseSuppression: true }
-  return settingsSchema.parse(next)
+  return normalizeAvatar(settingsSchema.parse(next))
 }

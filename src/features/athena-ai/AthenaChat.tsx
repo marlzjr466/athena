@@ -1,3 +1,4 @@
+import { useTurnInput } from '../chat/useTurnInput'
 import { ComposerActions } from '../chat/ComposerActions'
 import { mediaIntent } from '../../../shared/mediaGeneration'
 import { ArtifactCards } from '../chat/ArtifactCards'
@@ -6,7 +7,7 @@ import { HeldPermissionPrompt } from '../../components/PermissionPrompt'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ImagePlus, Film, ArrowUp, Check, Circle, Code2, FolderOpen, LoaderCircle, Paperclip, PanelRight, Pencil, RefreshCw, Sparkles, Square, X } from 'lucide-react'
 import { MAX_MESSAGE_LENGTH, stripTrailingSourcesSection, type ChatMessage as Message } from '../../../shared/chat'
-import { MAX_ATTACHMENT_BYTES, type ContextCommand } from '../../../shared/conversations'
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, type ContextCommand } from '../../../shared/conversations'
 import { localChatCompatibility, type LocalStatus } from '../../../shared/localAI'
 import { desktop, isDesktop } from '../../services/desktop'
 import { connectAthenaChat, useAthenaChat } from '../../store/athenaChatStore'
@@ -22,63 +23,36 @@ import { localContextNotice } from './localContextNotice'
 import { conversationScrollKey } from '../chat/conversationScrollKey'
 import { ChatChoices } from '../chat/ChatChoices'
 import { parseChoiceInteraction } from '../../../shared/chatInteraction'
-import { activityFileSummaryLabels, operationLabel, timelineBlocks } from '../chat/agentTimelinePresentation'
 import '../../styles/chat.css'
 import '../../styles/conversations.css'
 import '../../styles/athenaChat.css'
 import '../../styles/automationProgress.css'
 import { ApplicationAutomationProgress } from '../chat/ApplicationAutomationProgress'
-
-function localActivitySummary(activities: NonNullable<Message['execution']>['activities'], workspaceRoot?: string): string {
-  const unique = [...new Map(activities.map(activity => [activity.id, activity])).values()]
-  const files = activityFileSummaryLabels(unique, workspaceRoot)
-  const operationCount = unique.length
-  return [...files, `${operationCount} ${operationCount === 1 ? 'operation' : 'operations'}`, ...(unique.some(activity => activity.status === 'error') ? ['failed'] : [])].join(' · ')
-}
+import { CollapsibleUserMessage } from '../chat/CollapsibleUserMessage'
+import { AgentLiveStatus, AgentTimeline } from '../chat/AgentActivity'
 
 function LocalMessage({ message, sessionId, workspaceRoot, retry, command, busy, canRetry = false, onAnswerChoice }: {
   message: Message; sessionId?: string; workspaceRoot?: string; retry(): void; command: ReturnType<typeof useAthenaChat.getState>['command']; busy: boolean; canRetry?: boolean; onAnswerChoice?(answer: string): Promise<boolean>
 }) {
-  const [error, setError] = useState('')
   const [editing, setEditing] = useState(false)
   const [text, setText] = useState(message.content)
   const assistant = message.role === 'assistant'
   const execution = message.execution
   const visible = assistant ? stripTrailingSourcesSection(message.content) : message.content
-  const blocks = execution ? timelineBlocks(execution, message.id) : []
   const parsedChoice = assistant && message.status === 'complete' ? parseChoiceInteraction(visible, { conversationId: sessionId ?? 'conversation', messageId: message.id }) : null
   const storedInteraction = message.interaction?.messageId === message.id && (!sessionId || message.interaction.conversationId === sessionId) ? message.interaction : undefined
-  const choiceInteraction = assistant && message.status === 'complete' ? storedInteraction ?? (onAnswerChoice ? parsedChoice?.interaction : undefined) : undefined
+  const choiceInteraction = assistant && !message.execution?.timeline?.some(event => event.kind === 'question' || event.choicePrompt && message.content.trimEnd().endsWith(event.choicePrompt.trimEnd())) && message.status === 'complete' ? storedInteraction ?? (onAnswerChoice ? parsedChoice?.interaction : undefined) : undefined
   const choiceBody = parsedChoice?.bodyContent ?? visible
-  if (choiceInteraction && execution) {
-    let finalText = -1
-    for (let index = blocks.length - 1; index >= 0; index--) if (blocks[index].kind === 'text') { finalText = index; break }
-    if (finalText >= 0) {
-      const block = blocks[finalText]
-      if (choiceBody.trim() && block.kind === 'text') block.text = choiceBody
-      else blocks.splice(finalText, 1)
-    }
-  }
-  const timelineText = blocks.some(block => block.kind === 'text' && block.text.trim())
-  const revert = async (id: string) => {
-    if (!sessionId || !window.confirm('Restore this file if the recorded change still matches its current state?')) return
-    const result = await desktop.athenaChatContext({ action: 'revert-change', sessionId, id, confirmed: true })
-    setError(result.ok ? '' : result.message ?? 'This change could not be reverted.')
-  }
   return <div className={`chat-message-row ${message.role}`}>
     {!assistant && !!message.attachments?.length && sessionId && <div className="chat-message-attachments"><AttachmentCards sessionId={sessionId} attachments={message.attachments} context={desktop.athenaChatContext} /></div>}
     <article className={`chat-message ${message.role}`} aria-label={assistant ? 'Athena local message' : 'Your local message'}>
-    {editing ? <form className="chat-edit" onSubmit={event => { event.preventDefault(); if (!sessionId) return; void command({ action: 'edit', id: sessionId, messageId: message.id, text }).then(ok => { if (ok) setEditing(false) }) }}><textarea autoFocus aria-label="Edit message" value={text} maxLength={MAX_MESSAGE_LENGTH} onChange={event => setText(event.target.value)} /><p className="chat-message-note">Resending replaces all later messages in this local conversation.</p><button type="button" className="chat-action" onClick={() => setEditing(false)}>Cancel</button><button className="chat-action" disabled={busy || !text.trim()}>Save &amp; resend</button></form> : !assistant ? <div className="chat-message-content"><MessageMarkdown content={message.content} stripSources={false} /></div> : <>
-      {blocks.map(block => block.kind === 'text' ? <div className="chat-message-content" key={block.id}><MessageMarkdown content={block.text} /></div>
-        : block.kind === 'note' ? <p className="chat-message-note" key={block.id}>{block.text}</p>
-          : <details className="athena-chat-activity" key={block.id}><summary>{block.legacy ? 'Earlier activity · ' : ''}{localActivitySummary(block.activities, workspaceRoot)}</summary>
-            {block.activities.map(activity => <details key={activity.id} className="athena-chat-operation"><summary>{operationLabel(activity)} · {activity.status}</summary><p><code>{activity.tool}</code> · {new Date(activity.startedAt).toLocaleTimeString()}{activity.finishedAt ? `–${new Date(activity.finishedAt).toLocaleTimeString()}` : ''}</p>{activity.summary && <p>{activity.summary}</p>}{activity.fullOutput && <details><summary>Output</summary><pre>{activity.fullOutput}</pre></details>}{activity.changes?.map(change => <details key={change.id}><summary>{change.path} · {change.status}</summary><MessageMarkdown content={`\`\`\`diff\n${change.diff}\n\`\`\``} />{change.status === 'applied' && change.revertible !== false && execution?.status !== 'working' && <button type="button" className="chat-action" onClick={() => void revert(change.id)}>Undo recorded change</button>}</details>)}{activity.subagent?.error && <p role="alert">{activity.subagent.error}</p>}</details>)}
-          </details>)}
-      {visible && !timelineText && <div className="chat-message-content"><MessageMarkdown content={choiceInteraction ? choiceBody : visible} /></div>}
-      {message.status === 'streaming' && !visible && <div className="chat-thinking" aria-label="Local model responding"><span /><span /><span /></div>}
+    {editing ? <form className="chat-edit" onSubmit={event => { event.preventDefault(); if (!sessionId) return; void command({ action: 'edit', id: sessionId, messageId: message.id, text }).then(ok => { if (ok) setEditing(false) }) }}><textarea autoFocus aria-label="Edit message" value={text} maxLength={MAX_MESSAGE_LENGTH} onChange={event => setText(event.target.value)} /><p className="chat-message-note">Resending replaces all later messages in this local conversation.</p><button type="button" className="chat-action" onClick={() => setEditing(false)}>Cancel</button><button className="chat-action" disabled={busy || !text.trim()}>Save &amp; resend</button></form> : !assistant ? <CollapsibleUserMessage messageId={message.id} content={message.content}><MessageMarkdown content={message.content} stripSources={false} /></CollapsibleUserMessage> : <>
+      {execution ? <AgentTimeline execution={execution} message={message} executionId={message.id} sessionId={sessionId}
+        workspaceRoot={workspaceRoot} fallbackText={visible} choiceBodyContent={choiceInteraction ? choiceBody : undefined}
+        controls={{ command, pending: busy, context: desktop.athenaChatContext }} />
+        : <><div className="chat-message-content"><MessageMarkdown content={choiceInteraction ? choiceBody : visible} /></div><AgentLiveStatus message={message} /></>}
       {message.error && <p className="chat-error" role="alert">{message.error}</p>}
       {message.status === 'stopped' && <p className="chat-message-note">Stopped · partial local response preserved</p>}
-      {error && <p className="chat-error" role="alert">{error}</p>}
     </>}
     {sessionId && !!message.artifacts?.length && <ArtifactCards sessionId={sessionId} artifacts={message.artifacts} job={message.mediaJob} context={desktop.athenaChatContext} />}
     {sessionId && message.mediaJob && <MediaJobControls context={desktop.athenaChatContext} message={message} sessionId={sessionId} />}
@@ -159,7 +133,7 @@ export function AthenaChat() {
     if (!files || !sessionId || busy) return
     setUploading(true); setNotice('')
     try {
-      if (files.length + (snapshot.attachments?.length ?? 0) > 8) throw new Error('Attach up to eight files per message.')
+      if (files.length + (snapshot.attachments?.length ?? 0) > MAX_ATTACHMENTS) throw new Error(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
       for (const file of files) {
         if (!file.size || file.size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be non-empty and at most 20 MB.')
         if (file.type.startsWith('image/') && !model?.capabilities.includes('vision')) throw new Error('This model has no verified vision support. Select a vision-capable model before attaching an image.')
@@ -202,9 +176,18 @@ export function AthenaChat() {
     try { const r=await desktop.mediaGeneration({action:'compose',sessionId,mode}); if ('ok' in r && !r.ok) setNotice(r.message ?? 'Could not change mode.') } catch { setNotice('Could not change generation mode.') }
     setSelectedSlash(null); setSlashOpen(false); composer.current?.focus()
   }
-  const submit = (event: FormEvent) => {
+  const midTurn = useTurnInput(desktop.athenaChatSession)
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!draft.trim() || busy || pending || uploading || (!modelReady && !canSendMedia)) return
+    if (busy) {
+      if (!draft.trim() || pending || uploading) return
+      const result = await midTurn.submit(sessionId, snapshot.messages.at(-1), draft)
+      if (useAthenaChat.getState().snapshot.sessionId !== sessionId) return
+      if (result.ok && composer.current?.value === draft) changeDraft('')
+      else if (result.message) setNotice(result.message)
+      return
+    }
+    if (!draft.trim() || pending || uploading || (!modelReady && !canSendMedia)) return
     const resolution = mediaMode ? undefined : resolveSlashCommand(draft, catalog.commands)
     const entry = resolution?.matches.find(e => e.id === selectedSlash?.id) ?? (resolution?.matches.length === 1 ? resolution.matches[0] : undefined)
     if (resolution && !entry) { setNotice('Choose an available command source from the menu.'); setSlashOpen(true); return }
@@ -252,7 +235,7 @@ export function AthenaChat() {
       <div className="chat-transcript-wrap"><div className="athena-chat-transcript chat-transcript" ref={transcript} role="log" aria-label="Athena Chat history" onScroll={event => { const element = event.currentTarget; follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90 }}>
         {snapshot.hasMore && sessionId && <button className="chat-action" onClick={() => void command({ action: 'more', id: sessionId })}>Load earlier messages</button>}
         {!snapshot.messages.length && <div className="chat-empty"><div className="chat-empty-symbol"><Sparkles size={28} /></div><span className="chat-empty-eyebrow">PRIVATE. LOCAL. YOURS.</span><h1>What’s on your mind?</h1><p>Ask your local Athena a question or work through code.<br />Your online conversations stay separate.</p><div className="chat-starters"><button type="button" disabled={!modelReady} onClick={() => changeDraft('Help me understand a piece of code.')}><Code2 size={18} /><span>Work through code</span><ArrowUp size={14} /></button><button type="button" disabled={!modelReady} onClick={() => changeDraft('Help me brainstorm an idea.')}><Sparkles size={18} /><span>Explore an idea</span><ArrowUp size={14} /></button></div></div>}
-        {snapshot.messages.map(message => <LocalMessage key={message.id} message={message} sessionId={sessionId} workspaceRoot={activityWorkspaceRoot} retry={() => void retry()} command={command} busy={busy || pending} canRetry={message.id === snapshot.messages.at(-1)?.id} onAnswerChoice={message.id === snapshot.messages.at(-1)?.id && message.role === 'assistant' ? async answer => {
+        {snapshot.messages.filter(message => !message.queuedFrom || !snapshot.messages.some(parent => parent.id === message.queuedFrom)).map(message => <LocalMessage key={message.id} message={message} sessionId={sessionId} workspaceRoot={activityWorkspaceRoot} retry={() => void retry()} command={command} busy={busy || pending} canRetry={message.id === snapshot.messages.at(-1)?.id} onAnswerChoice={message.id === snapshot.messages.at(-1)?.id && message.role === 'assistant' ? async answer => {
           if (busy || pending || uploading || (!modelReady && !canSendMedia)) return false
           follow.current = true
           return send(answer)
@@ -281,7 +264,7 @@ export function AthenaChat() {
             if (needsConfirmation && !window.confirm('Enable Full Access for this conversation and project? Athena may automatically modify or overwrite files, delete files, execute terminal commands, install dependencies, change project configuration, and perform other authorized operations. Project boundaries and system permissions still apply.')) return
             void command({ action: 'agent-mode', id: sessionId, mode: mode as 'ask' | 'read-only' | 'full-access', ...(needsConfirmation ? { confirmed: true as const } : {}) })
           }} menuPlacement="up" className={`athena-chat-permissions ${snapshot.config?.agentMode === 'full-access' ? 'full-access-active' : ''}`} />}<CustomSelect ariaLabel="Athena Chat model" value={activeModel ?? ''} disabled={busy || pending || !connected} options={[...activeModel && !status?.models.some(item => item.name === activeModel) ? [{ value: activeModel, label: `${activeModel} · unavailable`, disabled: true }] : [], ...(status?.models.map(item => ({ value: item.name, label: `${item.label ?? item.name} · ${item.provider === 'mlx' ? 'MLX' : 'Ollama'}${localChatCompatibility(item) === 'unsupported' ? ' · no chat' : ''}`, disabled: localChatCompatibility(item) === 'unsupported' })) ?? [])]} onChange={name => void changeModel(name)} menuPlacement="up" className="conversation-model-selector" /></div>
-          {busy ? <button className="chat-send" type="button" aria-label="Stop local response" onClick={() => void stop()}><Square size={16} /></button> : <button className="chat-send" type="submit" aria-label="Send local message" disabled={!draft.trim() || !modelReady || pending || uploading}><ArrowUp size={19} /></button>}</div>
+          {busy && draft.trim() && <button className="chat-send" type="submit" aria-label="Send local follow-up" disabled={midTurn.sending || pending || uploading}><ArrowUp size={19}/></button>}{busy ? <button className="chat-send" type="button" aria-label="Stop local response" onClick={() => void stop()}><Square size={16} /></button> : <button className="chat-send" type="submit" aria-label="Send local message" disabled={!draft.trim() || !modelReady || pending || uploading}><ArrowUp size={19} /></button>}</div>
       </form></div>
       <p className="chat-privacy-note">AI can make mistakes · History saved on this Mac · Requests use your selected local model · {model?.provider === 'mlx' ? 'MLX inference' : 'Ollama inference'}</p>
     </section>

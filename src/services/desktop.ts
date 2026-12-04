@@ -19,6 +19,8 @@ const publish = () => { for (const listener of listeners) listener(preview) }
 const unavailableAI = async (): Promise<AIResult> => ({ ok: false, status: emptyAIStatus(), message: 'Open the macOS desktop app to configure secure AI access.' })
 const unavailablePermissionResult = async (): Promise<PermissionResult> => ({ ok: false, snapshot: unavailablePermissions(), message: 'Open Athena on macOS to manage permissions.' })
 const previewApi: AthenaAPI = {
+  onChatPreview: () => () => {}, setChatPreview: () => {},
+  onAutomationPreview: () => () => {},
   mediaGeneration: async () => ({routes:[],notices:['Media generation requires the desktop app.'],paidRequests:0}),
   liveVoice: async () => ({credential:false, message:'GPT-Live requires the Athena desktop app.'}),
   audioDevices: async () => emptyAudioDeviceState(), onAudioDevices: () => () => {},
@@ -44,6 +46,7 @@ const previewApi: AthenaAPI = {
   onVoiceSubmissionEnded:()=>()=>{},
   onVoiceAutomationStopped:()=>()=>{},
   computerUseCheck:async()=>({browser:'Desktop integration unavailable',locked:false,recent:[]}),
+  authorizedApplications: async () => ({saved: [], installed: [], discoveryIssue: 'Installed applications are available in the desktop app.'}),
   cancelHandsFreeReply: async () => ({ ok: true }),
   clearHandsFreeContext: async () => ({ ok: true }),
   speakHandsFree: async () => ({ ok: false, message: 'Hands-free voice requires the macOS desktop app.' }),
@@ -105,6 +108,7 @@ const previewApi: AthenaAPI = {
   getChatGPTStatus: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }),
   codexCommand: async () => ({ok:false,message:'Codex requires the desktop app.'}),
   getCodexCLIStatus: async () => ({ ...emptyCodexCLIStatus(), message: 'Codex CLI requires the macOS desktop app.' }),
+  onCodexStatus: () => () => {},
   addChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }), retryAddChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }),
   confirmChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }), cancelChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }),
   reconnectChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }), selectChatGPTAccount: async () => ({ ...emptyChatGPTStatus(), message: 'Desktop app unavailable.' }),
@@ -140,6 +144,8 @@ const previewApi: AthenaAPI = {
     if (command === 'unpin') await previewApi.updateSettings({ pinned: false })
     if (command === 'hide' || command === 'show' || command === 'toggle') await previewApi.updateSettings({ floatingEnabled: command === 'show' || (command === 'toggle' && !preview.visible) })
     if (command === 'open-settings') window.dispatchEvent(new CustomEvent('athena:navigate', { detail: 'general' }))
+    if (command === 'open-recorder') window.dispatchEvent(new CustomEvent('athena:navigate', { detail: 'meeting-recorder' }))
+    if (command === 'open-meetings') window.dispatchEvent(new CustomEvent('athena:navigate', { detail: 'meetings' }))
     // The browser preview has no native microphone bridge; the desktop app
     // handles the direct floating voice activation through IPC.
   },

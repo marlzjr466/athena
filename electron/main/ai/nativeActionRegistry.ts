@@ -1,3 +1,6 @@
+import { meetingIntentSchema, type MeetingIntent } from '../../../shared/meetingIntent'
+import { sensitiveComputerControl } from '../../../shared/desktopIntent'
+import { requestsBackgroundOnly } from '../../../shared/realtimeBrowserIntent'
 import { z } from 'zod'
 import type { AutomationPermission } from '../../../shared/automation'
 import type { AutomationProgress } from '../../../shared/automation'
@@ -16,10 +19,10 @@ import { APPLICATIONS, accessibilityLabelSchema, accessibilityShortcutSchema, ac
 import type { AutomationAuditLog } from './automationAudit'
 import { safeAutomationDiagnostic } from './automationAudit'
 import { log } from '../logger'
-import { installedVoicePlan, resolveVoiceActionPlan, matchesDictatedText, hasDictatedSubmitIntent } from './voiceActionPlan'
+import { resolvedComposerDictation, focusedComposerDictation, installedVoicePlan, resolveVoiceActionPlan, matchesDictatedText, hasDictatedSubmitIntent } from './voiceActionPlan'
 
 const emptySchema = z.object({}).strict()
-const pageSchema = z.object({ page: z.enum(['companion', 'online-chat', 'athena-chat', 'academy', 'settings', 'ai-settings', 'privacy', 'conversation-history','hide','back','forward','voice','appearance','notifications','shortcuts']) }).strict()
+const pageSchema = z.object({ page: z.enum(['companion', 'online-chat', 'athena-chat', 'meetings', 'academy', 'settings', 'ai-settings', 'privacy', 'conversation-history','hide','back','forward','voice','appearance','notifications','shortcuts']) }).strict()
 const sessionSchema = z.object({ sessionId: z.string().uuid() }).strict()
 const modelSchema = z.object({ sessionId: z.string().uuid(), requestedModel: z.string().trim().min(1).max(200) }).strict()
 const localModelSchema = z.object({ sessionId: z.string().uuid(), model: z.string().trim().min(1).max(200) }).strict()
@@ -27,7 +30,7 @@ const textSchema = z.object({ sessionId: z.string().uuid(), text: z.string().min
 const renameSchema = z.object({ sessionId: z.string().uuid(), title: z.string().trim().min(1).max(120) }).strict()
 const appSchema = z.object({ app: appIdentifierSchema }).strict()
 const urlSchema = z.object({ url: z.string().url().max(2048).refine(value => { try { const parsed = new URL(value); return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password } catch { return false } }) }).strict()
-export const nativeActionResultSchema = z.object({ executionMethod:z.string().optional(), fallbackReason:z.string().optional(), ok: z.boolean(), message: z.string().max(2000).optional(), sessionId: z.string().uuid().optional(), model: z.string().max(200).optional(), candidates: z.array(z.object({ slug: z.string(), displayName: z.string() })).optional(), sessions: z.array(z.object({ id: z.string(), title: z.string(), updatedAt: z.number() })).optional(), sentMessageId: z.string().uuid().optional(), duplicate: z.boolean().optional(), progress: z.unknown().optional(), elements: z.array(z.object({ label: z.string(), role: z.string(), enabled: z.boolean(), value: z.string().optional() })).optional(), window: z.string().optional(), verified: z.boolean().optional(), verifiedDestination: z.boolean().optional(), data: z.unknown().optional() }).strict()
+export const nativeActionResultSchema = z.object({ executionMethod:z.string().optional(), fallbackReason:z.string().optional(), ok: z.boolean(), message: z.string().max(2000).optional(), sessionId: z.string().uuid().optional(), model: z.string().max(200).optional(), candidates: z.array(z.object({ slug: z.string(), displayName: z.string() })).optional(), sessions: z.array(z.object({ id: z.string(), title: z.string(), updatedAt: z.number() })).optional(), sentMessageId: z.string().uuid().optional(), duplicate: z.boolean().optional(), progress: z.unknown().optional(), elements: z.array(z.object({ label: z.string(), role: z.string(), enabled: z.boolean(), value: z.string().optional() })).optional(), window: z.string().optional(), verified: z.boolean().optional(), inputIssued: z.boolean().optional(), verifiedDestination: z.boolean().optional(), verifiedPlayback:z.boolean().optional(), data: z.unknown().optional() }).strict()
 const resultSchema = nativeActionResultSchema
 
 export type NativeActionMetadata = {
@@ -52,10 +55,13 @@ export interface NativeActionOptions {
   userText: string
   requestId: string
   voiceOnly: boolean
+  dictatedSpan?: string
+  providerBound?: boolean
   /** Set only by the main-process Codex bridge after scope sharing. The user may
    * review a contextual browser/desktop step whose arguments were not spoken. */
   preferredComputer?(name:string,input:Record<string,unknown>,signal:AbortSignal,check:()=>Promise<void>,diagnostics:Record<string,string>):Promise<Record<string,unknown>|undefined>
   reviewComputerStep?(detail: string, signal: AbortSignal): Promise<boolean>
+  authorizedRoutineComputerStep?(action:string,input:Record<string,unknown>):boolean
   /** Main-process recovery only: a structured adapter declined before issuing input. */
   visualTarget?: import('../../../shared/desktopActions').AppIdentifier
 }
@@ -80,7 +86,9 @@ export class NativeActionRegistry {
         const name=last.actionId.split('.').slice(1).join(' ').replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase()
         return {ok:true,message:'The last action was '+name+'. Its status was '+last.status+'.'}
       }},
-    { id: 'athena.navigate', toolName: 'athena_navigate', description: 'Open a supported Athena page when the user explicitly asks to navigate. Valid pages: companion, online-chat, athena-chat, academy, settings, ai-settings, privacy, conversation-history.', inputSchema: pageSchema, requiredPermission: 'internalNavigation', confirmation: 'explicit-user-command', cancellable: true, resultSchema },
+    { id:'athena.meeting.awareness',toolName:'athena_meeting_awareness',description:'Floating Athena listens and writes notes in the background. Use start for requests to take notes during a call, summary or minutes for existing speech, screen to explain a shared presentation, follow-screen or unfollow-screen to change live presentation awareness during a call, ask for follow-ups, and open only when asked to show the notes page. Understand ordinary English and Taglish. Supply the app or window the user named. Use presentation false for audio-only notes. Use microphone false when the user wants only participants, and keepNotes false for temporary notes. Use watch or unwatch for explicit requests about automatic meeting detection. After the source disclosure use confirm or cancel-start for the user’s spoken answer. Private answers appear beside floating Athena.',inputSchema:meetingIntentSchema,requiredPermission:'internalNavigation',confirmation:'explicit-user-command',cancellable:true,resultSchema,
+      run:async(input,options,signal)=>{if(!this.services.meeting)throw new ChatError('Meeting Awareness is unavailable.');return this.services.meeting(meetingIntentSchema.parse(input),options.userText,signal,(options.voiceOnly?'floating:':'chat:')+options.localChat.current().id)} },
+    { id: 'athena.navigate', toolName: 'athena_navigate', description: 'Open a supported Athena page when the user explicitly asks to navigate. Valid pages: companion, online-chat, athena-chat, meetings (My Notes notebook), academy, settings, ai-settings, privacy, conversation-history.', inputSchema: pageSchema, requiredPermission: 'internalNavigation', confirmation: 'explicit-user-command', cancellable: true, resultSchema },
     { id: 'athena.chat.listSessions', toolName: 'athena_chat_list_sessions', description: 'List online conversation ids and titles so the user can open a prior conversation. Requires Conversation management permission.', inputSchema: emptySchema, requiredPermission: 'conversationManagement', confirmation: 'none', cancellable: true, resultSchema },
     { id: 'athena.chat.selectProvider', toolName: 'athena_chat_select_provider', description: 'Select the ChatGPT Subscription provider for online Conversation. This changes only Athena’s online provider setting; local Floating Athena stays on Ollama.', inputSchema: emptySchema, requiredPermission: 'conversationManagement', confirmation: 'explicit-user-command', cancellable: true, resultSchema },
     { id: 'athena.chat.createSession', toolName: 'athena_chat_create_session', description: 'Create a new online conversation using Athena’s existing conversation service only when the user asks to create, start, or open a new conversation.', inputSchema: emptySchema, requiredPermission: 'conversationManagement', confirmation: 'explicit-user-command', cancellable: true, resultSchema },
@@ -108,11 +116,13 @@ export class NativeActionRegistry {
   ]
   constructor(private services: {
     controller: AthenaController
+    meeting?(intent:MeetingIntent,request:string,signal:AbortSignal,owner:string):Promise<{ok:boolean;message:string}>
     complexAutomation?(options:NativeActionOptions,signal:AbortSignal):Promise<import('./AIProvider').DeterministicActionResult>
     beginInteraction?(action:string,input:Record<string,unknown>,signal:AbortSignal,onConflict:()=>void):Promise<{status?:string;finish(verified:boolean):void;recheck?():Promise<void>}>
     contextualPlan?(request:string,signal:AbortSignal):Promise<ReturnType<typeof resolveVoiceActionPlan>>
     authorizedNames?(signal:AbortSignal):Promise<string[]>
     computerLocked?: () => boolean
+    focusedOnlineComposer?(sessionId:string):Promise<boolean>
     onVoiceSubmitted?(messageId:string, requestId:string):void
     onlineChat: ChatController
     localAthenaChat: ChatController
@@ -141,10 +151,15 @@ export class NativeActionRegistry {
     // Keep authorized action definitions registered even when permission is
     // off. Execution asks the user for that category instead of letting a
     // small local model infer an unsupported/refusal answer.
-    const actions = this.actions
+    // Chat tools cannot dispatch a second inference turn or change the host's
+    // provider to fulfill the first one. Floating voice keeps explicit routing.
+    const actions = options.providerBound
+      ? this.actions.filter(action => !['athena.chat.selectProvider', 'athena.chat.selectModel', 'athena.chat.sendMessage', 'athena.localChat.sendMessage'].includes(action.id))
+      : this.actions
     log('automation.tool_registration', { actionCount: actions.length, voiceOnly: options.voiceOnly })
     const state: ActionState = { selectedProvider: services.controller.settings.aiMode === 'subscription', selectedModel: services.onlineChat.current().config.model ?? undefined, sent: false, localSent: false }
     const receipts = new Map<string, Promise<string>>()
+    const verifiedFormClicks = new Set<string>()
     let calls = 0
     // Advertising dynamic tools accompanies ordinary coding turns as well.
     // Keep the previous activity until the first new computer operation starts.
@@ -159,6 +174,7 @@ export class NativeActionRegistry {
         let plan = options.voiceOnly && services.contextualPlan ? await services.contextualPlan(request,signal) : undefined
         plan ??= resolveVoiceActionPlan(request, services.onlineChat.snapshot()) ?? resolveDeterministicPlan(request)
         if(!plan && services.authorizedNames && /^(?:(?:hey )?athena[, ]+)?(?:please )?(?:open|launch|focus|switch to|inspect|click|press) /i.test(request.trim()))plan=installedVoicePlan(request,await services.authorizedNames(signal))
+        if (options.providerBound && (!plan || plan.steps.some(step => !actions.some(action => action.toolName === step.name)))) return { handled: false }
         if (!plan) return services.complexAutomation?.(options,signal) ?? { handled: false }
         log('automation.command_resolved', { actionCount: plan.steps.length, firstAction: plan.steps[0]?.name ?? 'none', commandKind: plan.kind })
         const messages: string[] = []
@@ -176,7 +192,7 @@ export class NativeActionRegistry {
           try { result = JSON.parse(raw) as typeof result } catch { result = {} }
           previousResult = result as Record<string, unknown>
           if (!result.ok) {
-            if(result.visualTarget && services.controller.settings.computerUse.vision && services.complexAutomation)
+            if(result.visualTarget && !options.providerBound && services.controller.settings.computerUse.vision && services.complexAutomation)
               return services.complexAutomation({...options,visualTarget:result.visualTarget},signal)
             return { handled: true, success: false, action: registered.id, text: result.message ?? 'Athena could not verify that action.' }
           }
@@ -220,7 +236,21 @@ export class NativeActionRegistry {
         progress.steps.push({ id: progressStepId, label, status: 'running', startedAt })
         progress.phase = 'running'; progress.updatedAt = Date.now(); delete progress.message
         options.localChat.setAutomationProgress(progress)
-        const operation = this.execute(action, inputValue, options, state, signal, progress, progressStepId)
+        const operation = this.execute(action, inputValue, options, state, signal, progress, progressStepId).then(raw=>{
+          if(action.id==='athena.browser.action'){
+            const result=JSON.parse(raw)
+            if(result.ok && result.verified){
+              if(inputValue.action==='click' && typeof inputValue.label==='string' && !sensitiveComputerControl.test(inputValue.label))verifiedFormClicks.add(key)
+              if(inputValue.action==='type'){
+                // A verified edit changes the form being tested. The user may
+                // invoke the same validation button against the new values.
+                for(const click of verifiedFormClicks)receipts.delete(click)
+                verifiedFormClicks.clear()
+              }
+            }
+          }
+          return raw
+        })
         receipts.set(key, operation)
         // Keep mutation receipts for this request, including uncertain failures.
         // Repeating a completed model tool event must never repeat its side effects.
@@ -234,6 +264,7 @@ export class NativeActionRegistry {
 
   private async execute(action: NativeActionMetadata, input: Record<string, unknown>, options: NativeActionOptions, state: ActionState, signal: AbortSignal, progress: AutomationProgress, progressStepId: string): Promise<string> {
     const { controller, onlineChat, chatGPT, permissions, desktop, audit } = this.services
+    const showPage=(page:string)=>{if(requestsBackgroundOnly(options.userText))controller.windows.showControl(page,true);else controller.windows.showControl(page)}
     const externalSignal=signal, conflict=new AbortController()
     signal=AbortSignal.any([signal,conflict.signal])
     let feedback:Awaited<ReturnType<NonNullable<typeof this.services.beginInteraction>>>|undefined
@@ -283,7 +314,8 @@ export class NativeActionRegistry {
     try {
       if (toolActivity) activity = localChat.activity(action.toolName, label)
       controller.setAutomationActivity(action.toolName, label)
-      if (action.id === 'athena.navigate' && (!/\b(?:open|go to|navigate to|show|switch to|hide|back|forward)\b/i.test(options.userText) || !/\b(?:athena|academy|settings|online chat|conversation|local chat|privacy|home screen|main window|projects?|conversations?)\b/i.test(options.userText))) throw new ChatError('The user did not explicitly request this Athena navigation.')
+      const inspectSettings=input.page==='settings' && /\b(?:check|look at|inspect)\b.{0,48}\b(?:Athena(?:['’]s)? )?settings\b/i.test(options.userText)
+      if (action.id === 'athena.navigate' && (!inspectSettings && !/\b(?:open|go to|navigate to|show|switch to|hide|back|forward)\b/i.test(options.userText) || !/\b(?:athena|academy|meeting awareness|meeting workspace|settings|online chat|conversation|local chat|privacy|home screen|main window|projects?|conversations?)\b/i.test(options.userText))) throw new ChatError('The user did not explicitly request this Athena navigation.')
       if (action.id === 'athena.chat.createSession' && !/\b(?:create|start|open)\b.{0,80}\b(?:new\s+)?(?:(?:ChatGPT|online)\s+)*(?:chat|conversation)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly ask to create a new online conversation.')
       if (action.id === 'athena.chat.openSession' && !/\b(?:open|switch to|go back to|return to|show|send|submit)\b.{0,120}\b(?:conversation|session|chat|history|latest|previous|existing)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly ask to open or switch to an online conversation.')
       if (action.id === 'athena.chat.renameSession' && !/\brename\b/i.test(options.userText)) throw new ChatError('The user did not explicitly ask to rename this conversation.')
@@ -295,7 +327,14 @@ export class NativeActionRegistry {
       if (action.id === 'athena.localChat.sendMessage' && !hasExplicitLocalSendIntent(options.userText)) throw new ChatError('The user did not explicitly ask to send a message to local Athena Chat.')
       if (action.confirmation === 'explicit-user-command' && action.id === 'athena.chat.selectProvider' && !/\b(?:ChatGPT|online provider|provider)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly request an online provider change.')
       if (action.confirmation === 'explicit-user-command' && action.id === 'athena.chat.selectModel' && !/\b(?:model|GPT\s*[- ]?6|GPT|ChatGPT)\b/i.test(options.userText)) throw new ChatError('The user did not request a model selection.')
-      if (action.confirmation === 'explicit-user-command' && action.id === 'athena.chat.sendMessage' && !hasExplicitSubmitIntent(options.userText)) throw new ChatError('The user did not explicitly ask to send or submit a message.')
+      const fieldDictation=options.voiceOnly && ['athena.chat.setComposerText','athena.chat.sendMessage'].includes(action.id)
+        ? focusedComposerDictation(options.userText) ?? resolvedComposerDictation(options.userText,options.dictatedSpan) : undefined
+      const checkComposer=async()=>{
+        if(fieldDictation && !await this.services.focusedOnlineComposer?.(String(input.sessionId)))
+          throw new ChatError('Which conversation should receive that text? The Athena chat field is no longer in front.')
+        signal.throwIfAborted()
+      }
+      if (action.id === 'athena.chat.sendMessage' && !(fieldDictation?fieldDictation.send:hasExplicitSubmitIntent(options.userText))) throw new ChatError('The user did not ask to send this message.')
       const inspection = action.id === 'athena.desktop.inspectAccessibleUI' || action.id === 'athena.installed.inspect'
         || action.id === 'athena.browser.action' && ['tabs', 'read', 'inspect'].includes(String(input.action))
       const informationOnly = /^(?:explain|describe|how (?:do|to|would)|what would)\b/i.test(options.userText.trim())
@@ -326,13 +365,13 @@ export class NativeActionRegistry {
         const external = action.id === 'athena.browser.action' || action.id.startsWith('athena.desktop.') || action.id.startsWith('athena.installed.')
         if (!options.reviewComputerStep || !external || !(error instanceof ChatError)
             || /\b(?:do not|don't|never|stop|cancel)\b/i.test(options.userText)) throw error
-        if (!inspection) {
+        if (!inspection && !options.authorizedRoutineComputerStep?.(action.id,input)) {
           const detail = action.toolName + '\n' + JSON.stringify(input, null, 2) + '\nReview the target, text and effects before approving.'
           if (!await options.reviewComputerStep(detail, signal)) throw new ChatError('The proposed computer action was declined.')
           await assertAllowed()
         }
       }
-      if ((action.id === 'athena.desktop.clickAccessibleElement' && (/delete|remove|erase|send|submit|publish|post|buy|purchase|pay|confirm|approve|transfer|commit|push/i.test(String(input.label)) || input.app!=='calculator')) || (action.id === 'athena.desktop.pressShortcut' && ['enter', 'paste', 'save', 'undo', 'redo'].includes(String(input.shortcut)))) {
+      if ((action.id === 'athena.desktop.clickAccessibleElement' && (/delete|remove|erase|send|submit|publish|post|buy|purchase|pay|confirm|approve|transfer|commit|push/i.test(String(input.label)) || input.app!=='calculator' && !options.authorizedRoutineComputerStep?.(action.id,input))) || (action.id === 'athena.desktop.pressShortcut' && ['enter', 'paste', 'save', 'undo', 'redo'].includes(String(input.shortcut)))) {
         if (!await this.services.confirmDesktopAction?.(`Allow ${String(input.label ?? input.shortcut)} in the selected application? Review its effects before continuing.`, signal)) throw new ChatError('The potentially sensitive desktop action was not approved.')
         await assertAllowed()
       }
@@ -352,8 +391,8 @@ export class NativeActionRegistry {
       else switch (action.id) {
         case 'athena.navigate': {
           const page = input.page as z.infer<typeof pageSchema>['page']
-          const pages = { companion: 'companion', 'online-chat': 'conversation', 'athena-chat': 'my-athena-chat', academy: 'my-athena-academy', settings: 'general', 'ai-settings': 'ai', privacy: 'privacy', 'conversation-history': 'conversation', hide: 'hide', back:'back', forward:'forward', voice:'voice', appearance:'appearance', notifications:'notifications', shortcuts:'shortcuts' } as const
-          result = { ok: true, message: await controller.windows.navigateVoice(pages[page], signal) }
+          const pages = { companion: 'companion', 'online-chat': 'conversation', 'athena-chat': 'my-athena-chat', meetings: 'meetings', academy: 'my-athena-academy', settings: 'general', 'ai-settings': 'ai', privacy: 'privacy', 'conversation-history': 'conversation', hide: 'hide', back:'back', forward:'forward', voice:'voice', appearance:'appearance', notifications:'notifications', shortcuts:'shortcuts' } as const
+          result = { ok: true, message: await controller.windows.navigateVoice(pages[page], signal, requestsBackgroundOnly(options.userText)) }
           break
         }
         case 'athena.chat.listSessions': {
@@ -386,7 +425,7 @@ export class NativeActionRegistry {
             const configured = onlineChat.command({ action: 'configure-model', id: state.selectedOnlineSession, model: state.selectedModel })
             if (!configured.ok) throw new ChatError(configured.message ?? 'The selected model could not be applied to the new conversation.')
           }
-          controller.windows.showControl('conversation')
+          showPage('conversation')
           if (!state.selectedOnlineSession || !onlineChat.getSession(state.selectedOnlineSession) || onlineChat.snapshot().sessionId !== state.selectedOnlineSession) throw new ChatError('The online conversation was not created or selected. Athena did not report success.')
           log('automation.execution', { stage: 'ui-synchronized', actionId: action.id, page: 'conversation', result: 'session-selected' })
           result = { ok: true, sessionId: state.selectedOnlineSession, message: 'Created an online conversation.' }; break
@@ -409,7 +448,9 @@ export class NativeActionRegistry {
           const sessionId = input.sessionId as string
           requireOnlineSession(onlineChat, sessionId, state.selectedOnlineSession)
           const text = input.text as string
-          if (!matchesDictatedText(options.userText, text)) throw new ChatError('The dictated text did not match a quoted phrase in the user’s request. No message was staged.')
+          if (!(fieldDictation?fieldDictation.text===text:matchesDictatedText(options.userText, text))) throw new ChatError('Which words should go into this message?')
+          await checkComposer()
+          requireOnlineSession(onlineChat, sessionId, state.selectedOnlineSession)
           const changed = onlineChat.command({ action: 'draft', id: sessionId, text })
           if (!changed.ok) throw new ChatError(changed.message ?? 'Could not stage the dictated message.')
           state.stagedMessage = text
@@ -420,13 +461,16 @@ export class NativeActionRegistry {
           requireOnlineSession(onlineChat, sessionId, state.selectedOnlineSession)
           const explicitDraft = /^(?:(?:hey )?athena[, ]+)?(?:please )?(?:send|submit) (?:this|the|my) (?:draft|drafted message)[.!]?$/i.test(options.userText.trim())
           if (explicitDraft) state.stagedMessage = onlineChat.current().draft
-          if (!state.stagedMessage || (!explicitDraft && !matchesDictatedText(options.userText, state.stagedMessage)) || onlineChat.current().draft !== state.stagedMessage) throw new ChatError('There is no verified exact dictated text staged. No message was sent.')
+          if (!state.stagedMessage || (!explicitDraft && !(fieldDictation?fieldDictation.text===state.stagedMessage:matchesDictatedText(options.userText, state.stagedMessage))) || onlineChat.current().draft !== state.stagedMessage) throw new ChatError('There is no verified exact dictated text staged. No message was sent.')
           if (state.sentResult) { result = { ...JSON.parse(state.sentResult), duplicate: true }; break }
           if (state.sent) throw new ChatError('This request already attempted submission. Check the online conversation before retrying.')
           state.sent = true
           await assertAllowed()
+          await checkComposer()
+          requireOnlineSession(onlineChat, sessionId, state.selectedOnlineSession)
           if (onlineChat.snapshot().phase !== 'idle') throw new ChatError('The selected online conversation is busy. No message was sent.')
           if (onlineChat.current().draft !== state.stagedMessage) throw new ChatError('The draft changed before submission. Review it and ask again.')
+          if (onlineChat.interactiveAntigravity?.()) throw new ChatError('This Antigravity session requires a human-driven chat. Your dictated text is staged in its composer.')
           const sent = onlineChat.send({ text: state.stagedMessage, sessionId, requestId: userId })
           if (!sent.ok) throw new ChatError(sent.message ?? 'The online message was not submitted.')
           const submitted = onlineChat.getSession(sessionId)?.messages.find(message => message.role === 'user' && message.requestId === userId && message.content === state.stagedMessage)
@@ -439,7 +483,7 @@ export class NativeActionRegistry {
           if (!onlineChat.getSession(sessionId)) throw new ChatError('That online conversation no longer exists.')
           const opened = onlineChat.command({ action: 'switch', id: sessionId })
           if (!opened.ok) throw new ChatError(opened.message ?? 'Could not open that conversation.')
-          state.selectedOnlineSession = sessionId; controller.windows.showControl('conversation')
+          state.selectedOnlineSession = sessionId; showPage('conversation')
           result = { ok: true, sessionId, message: 'Opened the online conversation.' }; break
         }
         case 'athena.chat.renameSession': {
@@ -474,7 +518,7 @@ export class NativeActionRegistry {
           const created = localChat.command({ action: 'create' })
           if (!created.ok) throw new ChatError(created.message ?? 'Could not create a private local conversation.')
           state.selectedLocalSession = localChat.current().id
-          controller.windows.showControl('my-athena-chat')
+          showPage('my-athena-chat')
           result = { ok: true, sessionId: state.selectedLocalSession, message: 'Created a private local Athena Chat conversation.' }; break
         }
         case 'athena.localChat.openSession': {
@@ -484,7 +528,7 @@ export class NativeActionRegistry {
           const opened = localChat.command({ action: 'switch', id: sessionId })
           if (!opened.ok) throw new ChatError(opened.message ?? 'Could not open that local conversation.')
           state.selectedLocalSession = sessionId
-          controller.windows.showControl('my-athena-chat')
+          showPage('my-athena-chat')
           result = { ok: true, sessionId, message: 'Opened the private local Athena Chat conversation.' }; break
         }
         case 'athena.localChat.selectModel': {

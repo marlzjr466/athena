@@ -1,7 +1,9 @@
+import { EmbeddedAutomationPreview } from './EmbeddedAutomationPreview'
 import { MeetingView } from '../features/meetings/MeetingView'
+import { MeetingNotesPage } from '../features/meetings/MeetingNotesPage'
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Bell, BrainCircuit, ChevronRight, CircleHelp, Command, Focus, Info, MessageCircle, Moon, NotebookPen, Orbit, Palette, Settings2, ShieldCheck, Sparkles, Volume2, VolumeX, X } from 'lucide-react'
+import { Bell, BrainCircuit, ChevronRight, CircleHelp, Command, Focus, Info, MessageCircle, NotebookPen, Orbit, Palette, Settings2, ShieldCheck, Sparkles, Volume2, X } from 'lucide-react'
 import { Logo } from '../components/shared/Logo'
 import { CompanionPage } from '../features/athena/CompanionPage'
 import { SettingsPage } from '../features/settings/SettingsPage'
@@ -9,21 +11,33 @@ import { ChatView } from '../features/chat/ChatView'
 import { MyAthenaPage } from '../features/athena-ai/MyAthenaPage'
 import { useAthena } from '../store/athenaStore'
 import { isDesktop } from '../services/desktop'
+import { AppearanceSelect } from '../components/ui/AppearanceSelect'
+import { HandsFreeToggle } from './HandsFreeToggle'
+import { Starfield } from './Starfield'
 
-const mainNav = [{ id: 'companion', label: 'My companion', icon: Orbit }, { id: 'conversation', label: 'Conversation', icon: MessageCircle }, { id: 'my-athena', label: 'My Athena', icon: BrainCircuit }]
-const myAthenaNav = [{ id: 'my-athena-chat', label: 'Athena Chat', icon: MessageCircle }, { id: 'meetings', label: 'Meeting Intelligence', icon: NotebookPen }, { id: 'my-athena-local', label: 'Local AI setup', icon: Settings2 }, { id: 'my-athena-academy', label: 'Athena Academy', icon: Sparkles }]
+const mainNav = [
+  { id: 'companion', label: 'My companion', icon: Orbit },
+  { id: 'conversation', label: 'Conversation', icon: MessageCircle },
+  { id: 'meetings', label: 'My Notes', icon: NotebookPen },
+  { id: 'my-athena', label: 'My Athena', icon: BrainCircuit },
+]
+const myAthenaNav = [{ id: 'my-athena-chat', label: 'Athena Chat', icon: MessageCircle }, { id: 'my-athena-local', label: 'Local AI setup', icon: Settings2 }, { id: 'my-athena-academy', label: 'Athena Academy', icon: Sparkles }]
 const settingsNav = [{ id: 'general', label: 'General', icon: Settings2 }, { id: 'appearance', label: 'Appearance', icon: Palette }, { id: 'floating', label: 'Floating & movement', icon: Focus }, { id: 'ai', label: 'AI', icon: Sparkles }, { id: 'notifications', label: 'Notifications', icon: Bell }, { id: 'voice', label: 'Voice', icon: Volume2 }, { id: 'shortcuts', label: 'Shortcuts', icon: Command }, { id: 'privacy', label: 'Privacy', icon: ShieldCheck }]
 const isMyAthenaPage = (page: string) => page === 'my-athena' || myAthenaNav.some((item) => item.id === page)
 
 export function ControlCenter() {
-  const { page, setPage, snapshot, update, error, dismissError } = useAthena()
+  const { page, setPage, snapshot, error, dismissError } = useAthena()
   useEffect(() => { if (page === 'my-athena-voice') setPage('voice') }, [page, setPage])
   const [myAthenaExpanded, setMyAthenaExpanded] = useState(() => isMyAthenaPage(page))
   useEffect(() => { setMyAthenaExpanded(isMyAthenaPage(page)) }, [page])
   const myAthenaLabel = myAthenaNav.find((item) => item.id === page)?.label ?? (page === 'my-athena' ? 'Athena Chat' : undefined)
-  const label = myAthenaLabel ? `My Athena / ${myAthenaLabel}` : [...mainNav, ...settingsNav, { id: 'about', label: 'About Athena' }].find((item) => item.id === page)?.label ?? 'My companion'
+  const label = myAthenaLabel ? `My Athena / ${myAthenaLabel}` : [...mainNav, ...settingsNav, { id: 'about', label: 'About Athena' }, { id: 'meeting-recorder', label: 'Original meeting recorder' }].find((item) => item.id === page)?.label ?? 'My companion'
   const uiScale = snapshot?.settings.uiScale ?? 1
-  return <div className="control-center" style={{ zoom: uiScale, height: `calc(100vh / ${uiScale})` }}>
+  return <>
+    {snapshot?.settings.appearance === 'starry' && snapshot.controlVisible !== false && <Starfield
+      reducedMotion={snapshot.reducedMotion || snapshot.settings.reducedMotion}
+      economy={snapshot.settings.reduceOnBattery && snapshot.onBattery} />}
+    <div className="control-center" style={{ zoom: uiScale, height: `calc(100vh / ${uiScale})` }}>
     <aside className="sidebar" data-reduce-motion={snapshot?.settings.reducedMotion || undefined}><div className="window-drag-area" /><div className="brand"><Logo /><div><span>ATHENA</span><small>ALWAYS A LITTLE CLOSER</small></div></div>
       <nav aria-label="Main navigation"><div className="nav-group">{mainNav.map(({ id, label: name, icon: Icon }) => {
         const parent = id === 'my-athena'
@@ -50,10 +64,11 @@ export function ControlCenter() {
       </nav>
       <div className="sidebar-bottom"><button className={`nav-item ${page === 'about' ? 'active' : ''}`} onClick={() => setPage('about')}><CircleHelp size={17} /><span>About Athena</span><span className="nav-version">v0.1</span></button><div className="profile"><span className="profile-avatar">Y</span><div><strong>Your personal space</strong><span>Local · Private · Yours</span></div><ShieldCheck size={14} /></div></div>
     </aside>
-    <div className="workspace"><header className="topbar"><div className="breadcrumb">Your workspace <ChevronRight size={13} /><span>{label}</span></div><div className="topbar-actions"><span className="connection-status"><span className="status-dot" />{isDesktop ? 'Companion ready' : 'Browser preview'}</span><span className="topbar-divider" /><button className={`icon-button ${snapshot?.settings.voiceMuted ? 'is-active' : ''}`} aria-label="Mute Athena" aria-pressed={snapshot?.settings.voiceMuted ?? false} title={snapshot?.settings.voiceMuted ? 'Unmute Athena' : 'Mute Athena'} onClick={() => void update({ voiceMuted: !snapshot?.settings.voiceMuted })}>{snapshot?.settings.voiceMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><button className={`icon-button ${snapshot?.settings.doNotDisturb ? 'is-active' : ''}`} aria-label="Do not disturb" aria-pressed={snapshot?.settings.doNotDisturb ?? false} title="Do not disturb" onClick={() => void update({ doNotDisturb: !snapshot?.settings.doNotDisturb })}><Moon size={17} /></button></div></header>
-      <main data-active-page={page} className={`main-content ${page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-content' : ''}`}><AnimatePresence mode="wait"><motion.div className={page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-route' : undefined} key={page} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>{page === 'meetings' ? <div className="settings-page meeting-page-shell"><MeetingView /></div> : page === 'companion' ? <CompanionPage /> : page === 'conversation' ? <div className="conversation-page"><ChatView /></div> : isMyAthenaPage(page) ? <MyAthenaPage tab={page === 'my-athena-academy' ? 'academy' : page === 'my-athena-local' ? 'local' : 'chat'} /> : <SettingsPage page={page} />}</motion.div></AnimatePresence></main>
+    <div className="workspace"><header className="topbar"><div className="breadcrumb">Your workspace <ChevronRight size={13} /><span>{label}</span></div><div className="topbar-actions"><span className="connection-status"><span className="status-dot" />{isDesktop ? 'Companion ready' : 'Browser preview'}</span><span className="topbar-divider" /><HandsFreeToggle /><AppearanceSelect inHeader /></div></header>
+      <main data-active-page={page} className={`main-content ${page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-content' : ''}`}><AnimatePresence mode="wait"><motion.div className={page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-route' : undefined} key={page} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>{page === 'meetings' ? <MeetingNotesPage /> : page === 'meeting-recorder' ? <div className="settings-page meeting-page-shell"><MeetingView /></div> : page === 'companion' ? <CompanionPage /> : page === 'conversation' ? <div className="conversation-page"><ChatView /></div> : isMyAthenaPage(page) ? <MyAthenaPage tab={page === 'my-athena-academy' ? 'academy' : page === 'my-athena-local' ? 'local' : 'chat'} /> : <SettingsPage page={page} />}</motion.div></AnimatePresence></main>
+      <EmbeddedAutomationPreview />
       {(error || snapshot?.error) && <div className="error-toast" role="alert"><Info size={18} /><span>{error || snapshot?.error}</span><button aria-label="Dismiss error" className="icon-button" onClick={dismissError}><X size={15} /></button></div>}
       {!isDesktop && <div className="browser-notice">Design preview · Run the Electron app for desktop floating, dragging, tray, and saved preferences.</div>}
     </div>
-  </div>
+  </div></>
 }
