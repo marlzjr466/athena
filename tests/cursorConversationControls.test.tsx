@@ -43,7 +43,7 @@ describe('Cursor conversation model controls', () => {
     await waitFor(() => expect(api.chatSession).toHaveBeenCalledWith({ action: 'configure-model', id: '11111111-1111-4111-8111-111111111111', model: 'grok-4.7-high' }))
   })
 
-  it('offers only Cursor models with verified tool-calling support', async () => {
+  it('offers models returned by the Cursor catalog even when Athena tool capability is unknown', async () => {
     const status = { ...emptyAIStatus(), provider: 'Cursor Subscription' as const, active: true, model: 'cursor-grok-4.6-medium', modelCatalogAvailable: true,
       models: ['auto', 'cursor-grok-4.6-medium', 'kimi-k2', 'claude-opus-5'],
       modelLabels: { auto: 'Auto', 'cursor-grok-4.6-medium': 'Grok 4.6 Medium', 'kimi-k2': 'Kimi K2', 'claude-opus-5': 'Claude Opus 5' },
@@ -55,8 +55,8 @@ describe('Cursor conversation model controls', () => {
     render(<ConversationControls config={status} />)
     fireEvent.click(screen.getByLabelText('Conversation model'))
     expect(screen.getByRole('option', { name: 'Grok 4.6 · Medium' })).toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'Kimi K2' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('option', { name: 'Claude Opus 5' })).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Kimi K2' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Claude Opus 5' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Auto' })).not.toBeInTheDocument()
   })
 

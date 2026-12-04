@@ -6,6 +6,16 @@ import { sensitivePath } from './workspaceService'
 
 export type ACPFileOperation = 'create' | 'edit' | 'patch' | 'delete' | 'rename' | 'move'
 
+/** Use ACP's display locations. The raw input remains with the provider. */
+export function acpActivityTargets(update: Record<string, unknown>): string[] | undefined {
+  if (!Array.isArray(update.locations)) return undefined
+  const paths = update.locations.flatMap((location) => {
+    const path = location?.path
+    return typeof path === 'string' && path.length <= 2000 && !/[\0\r\n]/.test(path) && !sensitivePath(path) ? [path] : []
+  })
+  return paths.length ? [...new Set(paths)].slice(0, 24) : undefined
+}
+
 export function acpFileOperation(value: unknown): ACPFileOperation | null {
   const kind = typeof value === 'string' ? value.toLowerCase().replaceAll('-', '_') : ''
   if (/^(?:create|create_file|write|write_file)$/.test(kind)) return 'create'

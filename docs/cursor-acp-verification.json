@@ -1,0 +1,152 @@
+{
+  "verifiedOn": "2026-11-28",
+  "platform": "macOS arm64",
+  "source": "https://cursor.com/docs/cli/acp",
+  "route": {
+    "scope": "Normal Athena chat and project conversations owned by the selected Cursor account",
+    "engine": "cursor-acp",
+    "transport": "Official agent acp, JSON-RPC 2.0 over newline-delimited stdio",
+    "authentication": "Existing Cursor CLI sign-in verified by agent status and ACP cursor_login",
+    "cliVersion": "2026.10.01-e373342",
+    "acpProtocolVersion": 1,
+    "cliModelEntries": 284,
+    "parameterizedModels": 49,
+    "nativeModes": [
+      "agent",
+      "ask",
+      "plan"
+    ],
+    "localFrameBytes": 33554432
+  },
+  "audit": [
+    "The existing adapter already launched the official CLI. Normal chat created a fresh native session on each turn, inserted reconstructed Athena history and instructed Cursor to use an Athena command MCP server.",
+    "The composer filtered the Cursor catalog to two Grok families. Native questions were skipped and plans were rejected without presenting them. Responses to legacy permission requests assumed fixed option identifiers.",
+    "The first signed acceptance run exposed a separate reporting error. An end_turn containing only the Cursor upgrade notice was being marked complete even though the requested task never ran."
+  ],
+  "changes": [
+    "Bind a Cursor-owned chat turn directly to the existing ACP service. Keep one native session per Athena conversation, account and authorized project. Restore via session/load and stop on a missing or mismatched session.",
+    "Persist the message ID before sending a prompt. Only new user input and supported attachments enter the native prompt. Historical messages stay visible. Suppress replayed tool events during native loads.",
+    "Use Cursor’s native sandbox in chat, preserve user-approved Cursor MCP configuration, and keep a separate permission decision for host-restricted scopes. Agent, Ask and Plan must be advertised and confirmed. Unrestricted Full Access is unavailable.",
+    "Discover the account catalog and advertised model parameters. Confirm the exact model and thinking configuration before sending. Authenticate with the official CLI without importing credentials or inheriting API keys.",
+    "Connect Cursor’s question, plan, todo, task and image events to Athena’s existing UI. Preserve verified file diffs and artifact ingestion. Stream active tool results, pause deadlines during human input, and send session/cancel on interruption.",
+    "Report verified provider errors and preserve the conversation on failure. Scope cached sessions, cancellation and project authorization to their originating conversation."
+  ],
+  "liveAttempts": [
+    {
+      "athenaId": "f86bba96-f3ce-4851-9851-91b6a8ab5de9",
+      "cursorSessionId": "2859aa22-6d22-47d4-b38a-5b2068c6e60a",
+      "requestedModel": "grok-4.6[effort=high,fast=false]",
+      "acceptedModel": "grok-4.6[effort=high,fast=false]",
+      "nativeAccessMode": "agent",
+      "toolCount": 0,
+      "providerResponse": "Upgrade your plan to continue",
+      "athenaStatusDuringTest": "complete"
+    },
+    {
+      "athenaId": "b72b9929-b5b6-4ebe-ba93-9aab07643f70",
+      "cursorSessionId": "20cc5e20-d1d8-4c27-afd0-96469ff55980",
+      "requestedModel": "composer-2.5[fast=false]",
+      "acceptedModel": "composer-2.5[fast=false]",
+      "nativeAccessMode": "agent",
+      "toolCount": 0,
+      "providerResponse": "Upgrade your plan to continue",
+      "athenaStatusDuringTest": "error"
+    }
+  ],
+  "livePromptCount": 2,
+  "billing": "Only the user-selected Cursor CLI account received the two prompts. Cursor did not report monetary charges. No model prompt went to an alternative provider. The cold follow-up failed before session/prompt.",
+  "acceptance": {
+    "A_runtime_auth": "PASS — signed app and official CLI on macOS, CLI version, status, ACP handshake and account model discovery.",
+    "B_saved_conversation": "PASS — signed app restored the local messages and same mapped native session ID across conversation switching and restart.",
+    "B_native_continuation": "BLOCKED — Cursor returned -32602 Invalid params, with Session not found for the tested native sessions after close. Both contained only the upgrade notice. No prior actions were replayed and no replacement native session was created.",
+    "C_coding": "BLOCKED — neither model performed an edit or issued a terminal command. The test project received no greeter.py or denial-check.txt from Cursor.",
+    "D_configuration": "PASS — real native mode acknowledgments and parameterized Grok switches, including effort and speed controls. Signed app verified the two selected model IDs before sending.",
+    "D_permission_dialogs": "BLOCKED — Cursor emitted no permission requests in the signed account test. Automated fixtures cover actual selected option IDs, denials, workspace boundaries and scoped read grants.",
+    "E_isolation": "PASS for the two observed signed Cursor routes and the automated provider-routing matrix. Live environment checks confirmed the Codex subscription catalog, Antigravity negotiation and local Ollama catalog. Other providers were not exercised live.",
+    "F_project_UI": "PASS — Electron project/VS Code control and real Git branch IPC tests in disposable projects.",
+    "streaming_and_extensions": "NOT VERIFIED live for successful assistant text, terminal output, diffs, approvals, questions, plan review, todos, generated images or subagent notifications. Both tested prompts ended at the provider notice.",
+    "MCP": "NOT VERIFIED live. The disposable project and user scope had no configured Cursor MCP servers. No new servers were attached by Athena.",
+    "Windows": "NOT VERIFIED on a Windows host. Native executable and official command-launcher paths are implemented. The command-launcher argument construction has automated coverage.",
+    "other_regressions": "Attachment, history, notification and voice regression coverage is automated. No live Floating Athena conversation, Claude, Copilot or other paid provider task was run."
+  },
+  "tests": {
+    "vitest": {
+      "passed": 2565,
+      "skipped": 57,
+      "failed": 0,
+      "liveFlags": [
+        "ATHENA_CURSOR_MODEL_LIVE_TEST",
+        "ATHENA_ANTIGRAVITY_LIVE_TEST"
+      ]
+    },
+    "projectDesktopPlaywright": {
+      "passed": 2
+    },
+    "paidSignedPlaywright": {
+      "attempts": 2,
+      "passed": 0,
+      "outcome": "BLOCKED by the provider; the acceptance assertions did not pass."
+    },
+    "signedRestorePlaywright": {
+      "passed": 1,
+      "fixture": "Disposable Composer conversation",
+      "assertions": [
+        "Original Athena conversation and native Cursor session ID recovered",
+        "Current CLI authenticated",
+        "Selected model in actual Cursor catalog",
+        "No fallback recorded"
+      ],
+      "modelPrompts": 0
+    }
+  },
+  "files": {
+    "main": [
+      "electron/main/main.ts",
+      "electron/main/ai/AIProvider.ts",
+      "electron/main/ai/chatController.ts",
+      "electron/main/ai/conversationRepository.ts",
+      "electron/main/ai/cursorACP.ts",
+      "electron/main/ai/cursorGeneralWorkspace.ts",
+      "electron/main/ai/cursorInteractions.ts",
+      "electron/main/ai/acpPrompt.ts",
+      "electron/main/ai/AntigravityProvider.ts",
+      "electron/main/ai/antigravityACP.ts",
+      "electron/main/ai/unifiedAccounts.ts"
+    ],
+    "shared": [
+      "shared/agent.ts",
+      "shared/codex.ts",
+      "shared/conversations.ts",
+      "shared/cursor.ts",
+      "shared/unifiedAccounts.ts"
+    ],
+    "renderer": [
+      "src/components/ApprovalActions.tsx",
+      "src/features/chat/AgentActivity.tsx",
+      "src/features/chat/CodexQuestions.tsx",
+      "src/features/chat/ConversationControls.tsx",
+      "src/features/settings/CursorSettings.tsx"
+    ],
+    "tests": [
+      "tests/cursorConversationControls.test.tsx",
+      "tests/cursorRememberedPermissions.test.ts",
+      "tests/cursorNativeIntegration.test.ts",
+      "tests/providerExecutionRouting.test.ts",
+      "tests/desktop/cursorNativeACP.spec.ts"
+    ],
+    "documentation": [
+      "docs/cursor-model-configuration.md",
+      "docs/cursor-shell-verification.md",
+      "docs/cursor-acp-verification.json"
+    ]
+  },
+  "deployment": {
+    "path": "release/mac-arm64/Athena.app",
+    "architecture": "arm64",
+    "signature": "Verified with codesign --verify --deep --strict. Packager verified Athena and four helper apps using the persistent local signing identity.",
+    "notarized": false,
+    "previousPID": 63016,
+    "restartedPID": 10787,
+    "launchReady": true
+  }
+}

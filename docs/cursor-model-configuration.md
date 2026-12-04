@@ -19,10 +19,12 @@ Selections are stored per conversation as complete parameter strings, for
 example `grok-4.7[context=500k,reasoning_effort=medium,fast=false]`.
 Existing CLI slugs remain accepted; their explicit effort and speed are mapped
 to advertised parameters. Unsupported values fail before sending a prompt.
-Athena creates a separate ACP process/session for each turn and supplies its
-persisted conversation history, so settings are reapplied on reopening.
-Cursor may persist settings itself when using its supported configuration API.
-Athena does not edit Cursor configuration files directly.
+Normal Cursor chat sends each new message to the conversation's native ACP
+session. Athena stores the session ID with its account scope and working directory,
+reuses its connection between turns, and calls `session/load` after a restart.
+Athena verifies the selected model parameters and access mode before each prompt.
+If Cursor cannot load the saved ID, Athena preserves the local conversation and
+shows Cursor's error.
 
 The conversation menu groups each model into one row, with an Edit panel for
 its actual parameter controls. New model choices start with Fast off when

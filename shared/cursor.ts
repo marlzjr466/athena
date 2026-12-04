@@ -1,5 +1,13 @@
 import { z } from 'zod'
 
+export const cursorModeSchema = z.enum(['agent', 'plan', 'ask'])
+export type CursorMode = z.infer<typeof cursorModeSchema>
+export const cursorSessionSchema = z.object({
+  id: z.string().min(1).max(256), cwd: z.string().min(1), accountScope: z.string().length(64),
+  lastMessageId: z.string().max(200).optional(),
+})
+export type CursorSession = z.infer<typeof cursorSessionSchema>
+
 export interface CursorModel {
   /** Exact identifier accepted by the installed Cursor CLI's --model option. */
   id: string
@@ -16,6 +24,7 @@ export interface CursorStatus {
   authenticated: boolean
   /** Unknown means `agent status` could not prove either state; ACP must still authenticate before prompting. */
   authenticationStatus?: 'authenticated' | 'unauthenticated' | 'unknown'
+  identityUnverified?: boolean
   identity: string | null
   version: string | null
   message: string

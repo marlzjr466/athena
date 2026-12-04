@@ -1,5 +1,11 @@
 # Cursor command integration — 2026-10-20
 
+The results below describe the earlier Athena command bridge. Normal chat and
+project conversations now run Cursor's native agent with its sandbox enabled.
+Cursor owns command execution and MCP connections. Athena forwards its native
+permission requests and displays the reported tool results. The earlier bridge
+remains available to its existing non-chat callers.
+
 ## Reproduced failure
 
 Cursor's installed ACP implementation (`2026.10.01-e373342`) uses its native

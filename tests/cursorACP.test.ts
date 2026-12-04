@@ -253,11 +253,11 @@ describe('Cursor ACP JSON-RPC routing', () => {
 
 describe('Cursor ACP activity updates', () => {
   it('keeps one stable activity through start, completion, and failure updates', () => {
-    const started = cursorActivityChunk({ sessionUpdate: 'tool_call', toolCallId: 'call-1', kind: 'read', title: 'Read src/App.tsx', status: 'in_progress' })!
+    const started = cursorActivityChunk({ sessionUpdate: 'tool_call', toolCallId: 'call-1', kind: 'read', title: 'Read src/App.tsx', status: 'in_progress', locations: [{ path: 'src/App.tsx' }, { path: '.env' }] })!
     const completed = cursorActivityChunk({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' }, started)!
     const failed = cursorActivityChunk({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'failed' }, started)!
     expect(started).toMatchObject({ tool: 'read_file', label: 'Read src/App.tsx', status: 'running' })
-    expect(completed).toMatchObject({ id: started.id, tool: 'read_file', label: 'Read src/App.tsx', status: 'complete' })
+    expect(completed).toMatchObject({ id: started.id, tool: 'read_file', label: 'Read src/App.tsx', status: 'complete', targetPaths: ['src/App.tsx'] })
     expect(failed).toMatchObject({ id: started.id, status: 'error' })
     expect(cursorActivityChunk({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'in_progress' }, completed)?.status).toBe('complete')
   })

@@ -28,7 +28,7 @@ function evidence(text: string): string {
 /** Local protocol-preserving compaction at complete batch boundaries only.
  * Original instructions, attachments, tool IDs/arguments, signed thinking and
  * recent results are pinned. Never sends an OpenAI compaction API to gateways. */
-export function fitProtocolContext<T>(entries: T[], protocol: ContextProtocol, fixed: unknown, options: StreamOptions, window: number, output: number): boolean {
+export function fitProtocolContext<T>(entries: T[], protocol: ContextProtocol, fixed: unknown, options: StreamOptions, window: number, output: number, deferNextAttachment?: () => boolean): boolean {
   const control = continuationFor(options), settings = control.settings
   const used = () => protocolTokens(entries) + protocolTokens(fixed)
   const hard = Math.floor(Math.min(window * (1 - settings.contextSafetyMargin) - output, (options.requestContextBudget ?? Infinity) - output))
@@ -72,9 +72,17 @@ export function fitProtocolContext<T>(entries: T[], protocol: ContextProtocol, f
     report(used())
     options.onBudget?.('Conversation context optimized. Older tool results remain available in Activity.')
   }
+  let paged = false
+  if (settings.automaticCompaction && deferNextAttachment) {
+    while (used() > hard && deferNextAttachment()) paged = true
+    if (paged) {
+      report(used())
+      options.onBudget?.('A pasted attachment exceeds the inline context budget. Its full text is available to this conversation through the attachment reader.')
+    }
+  }
   if (used() > hard) {
     if (!settings.automaticCompaction) control.beginCompaction({ protocol, entries, fixed })
     throw new ChatError(`The request needs approximately ${used()} input tokens. The safe input limit is ${hard} after reserving ${output} for output in a ${window}-token window. Essential instructions, attachments and recent tool batches were retained. Reduce mandatory inputs or select an integration with a larger verified window.`)
   }
-  return replacements.size > 0
+  return paged || replacements.size > 0
 }

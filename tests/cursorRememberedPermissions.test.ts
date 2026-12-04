@@ -17,7 +17,7 @@ describe('Cursor host-created remembered permission scopes', () => {
     const service = new CursorACPService(async (_command, args) => args[0] === 'status'
       ? { stdout: 'Logged in as athena@example.test', stderr: '' }
       : args[0] === 'models' ? { stdout: 'auto - Auto', stderr: '' } : { stdout: '1.0.0', stderr: '' }, async () => '/mock/cursor')
-    type Message = { id?: number; method?: string; params?: Record<string, unknown> }
+    type Message = { id?: number | string; method?: string; params?: Record<string, unknown> }
     let notification: ((message: Message) => void) | undefined
     let finish!: (value: Record<string, unknown>) => void
     const prompt = new Promise<Record<string, unknown>>(resolve => { finish = resolve })

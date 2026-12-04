@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { createServer, type Server } from 'node:http'
+import { SessionToolServer } from './chatToolServer'
 import { ChatError } from './AIProvider'
 import type { CursorTerminalBridge } from './cursorTerminal'
 
@@ -18,13 +18,9 @@ const tools = [
 
 /** Per-execution, authenticated loopback MCP transport. Never exposes a native shell. */
 export class CursorCommandServer {
-  readonly name = `athena_commands_${randomBytes(8).toString('hex')}`
-  private readonly token = randomBytes(32).toString('hex')
-  private server?: Server
-  private queue: Promise<unknown> = Promise.resolve()
-  private requests = new Map<string, Promise<unknown>>()
+  private readonly transport = new SessionToolServer('athena_commands', tools, params => this.call(params))
+  get name() { return this.transport.name }
   private readonly session = randomBytes(16).toString('hex')
-
   constructor(private readonly terminals: CursorTerminalBridge, private readonly root: string) {}
 
   ownsPermission(tool: Record<string, unknown>): boolean {
@@ -34,51 +30,7 @@ export class CursorCommandServer {
     return tool.kind === 'other' && tools.some(({ name }) => tool.title === `${this.name}-${name}: ${name}` || tool.title === `${this.name}: ${name}`)
   }
 
-  async start(): Promise<{ type: 'http'; name: string; url: string; headers: { name: string; value: string }[] }> {
-    const server = createServer((req, res) => {
-      const reply = (status: number, value?: unknown) => {
-        if (res.destroyed) return
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-        res.end(value === undefined ? undefined : JSON.stringify(value))
-      }
-      if (req.headers.authorization !== `Bearer ${this.token}` || req.headers.origin || req.url !== '/mcp' || req.headers.host !== `127.0.0.1:${(server.address() as { port: number }).port}`) { reply(403); return }
-      if (req.method !== 'POST') { reply(405); return }
-      let body = '', size = 0
-      req.setEncoding('utf8')
-      req.on('data', (chunk: string) => { size += Buffer.byteLength(chunk); if (size > 32_768) { reply(413); req.destroy() } else body += chunk })
-      req.on('error', () => {})
-      req.on('end', () => {
-        void (async () => {
-          let message: { jsonrpc?: string; id?: string | number; method?: string; params?: Record<string, unknown> }
-          try { message = JSON.parse(body) } catch { reply(400); return }
-          if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string' || (message.id !== undefined && typeof message.id !== 'string' && typeof message.id !== 'number')) { reply(400); return }
-          if (message.id === undefined) { reply(202); return }
-          const { id, method, params = {} } = message
-          let result: unknown
-          if (method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'Athena authorized project commands', version: '1.0.0' } }
-          else if (method === 'ping') result = {}
-          else if (method === 'tools/list') result = { tools }
-          else if (method === 'tools/call') {
-            const key = `${typeof id}:${id}`
-            let pending = this.requests.get(key)
-            if (!pending) {
-              if (this.requests.size >= 512) { reply(429); return }
-              pending = this.queue.then(() => this.call(params))
-              this.queue = pending.catch(() => {})
-              this.requests.set(key, pending)
-            }
-            result = await pending
-          } else { reply(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Unsupported method' } }); return }
-          reply(200, { jsonrpc: '2.0', id, result })
-        })().catch(() => reply(500))
-      })
-    })
-    this.server = server
-    server.requestTimeout = 30_000
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-    const address = server.address() as { port: number }
-    return { type: 'http', name: this.name, url: `http://127.0.0.1:${address.port}/mcp`, headers: [{ name: 'Authorization', value: `Bearer ${this.token}` }] }
-  }
+  start() { return this.transport.start() }
 
   private async call(params: Record<string, unknown>): Promise<unknown> {
     try {
@@ -106,8 +58,6 @@ export class CursorCommandServer {
 
   close(): void {
     this.terminals.dispose()
-    this.server?.close()
-    this.server?.closeAllConnections()
-    this.requests.clear()
+    this.transport.close()
   }
 }

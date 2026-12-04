@@ -1,5 +1,7 @@
-import { Check, ChevronDown } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+
+import { SelectTrigger } from '../../components/ui/CustomSelect'
 
 export interface CursorChoice { id: string; label: string; family: string }
 
@@ -39,9 +41,9 @@ export function CursorModelSelect({ value, models, disabled, onChange, pending, 
     } else if (event.key === 'Enter' && open && filtered[active]) { event.preventDefault(); choose(filtered[active].id) }
   }
   return <div ref={root} className={`custom-select conversation-model-selector cursor-model-select opens-up ${open ? 'is-open' : ''}`} onKeyDown={keyDown}>
-    <button type="button" role="combobox" className="custom-select-trigger" aria-label="Conversation model" aria-haspopup="listbox" aria-expanded={open} disabled={disabled} title={pending ? 'Applies after the current task' : legacyAuto ? 'Previous default model' : selected?.id ?? value} onClick={() => open ? setOpen(false) : show()}>
-      <span>{pending ? 'Next: ' : ''}{selected?.label ?? (legacyAuto ? 'Previous default · select model' : value ? `${catalogAvailable ? 'Unavailable' : 'Catalog unavailable'}: ${value}` : 'Select Cursor model')}</span><ChevronDown size={15} aria-hidden="true" />
-    </button>
+    <SelectTrigger aria-label="Conversation model" aria-expanded={open} disabled={disabled} title={pending ? 'Applies after the current task' : legacyAuto ? 'Previous default model' : selected?.id ?? value} onClick={() => open ? setOpen(false) : show()}>
+      {pending ? 'Next: ' : ''}{selected?.label ?? (legacyAuto ? 'Previous default · select model' : value ? `${catalogAvailable ? 'Unavailable' : 'Catalog unavailable'}: ${value}` : 'Select Cursor model')}
+    </SelectTrigger>
     {open && <div className="custom-select-menu cursor-model-menu">
       <input ref={search} type="search" role="searchbox" aria-label="Search Cursor models" placeholder="Search models…" value={query} onChange={(event) => { setQuery(event.target.value); setActive(0) }} />
       <div role="listbox" aria-label="Conversation model options">

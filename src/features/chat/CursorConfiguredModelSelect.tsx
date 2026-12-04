@@ -1,6 +1,7 @@
-import { Check, ChevronDown, ChevronLeft, SlidersHorizontal } from 'lucide-react'
+import { Check, ChevronLeft, SlidersHorizontal } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { SelectTrigger } from '../../components/ui/CustomSelect'
 import { cursorConfigurationId, cursorConfigurationLabel, cursorSelection, type CursorModel, type CursorModelConfiguration, type CursorSelection } from '../../../shared/cursor'
 
 export function CursorConfiguredModelSelect({ value, models, configurations, disabled, pending, onChange }: {
@@ -71,10 +72,10 @@ export function CursorConfiguredModelSelect({ value, models, configurations, dis
     if (dismiss) close()
   }
   return <div className="custom-select conversation-model-selector cursor-configured-select">
-    <button ref={trigger} type="button" role="combobox" aria-label="Conversation model" aria-haspopup="dialog" aria-expanded={open} disabled={disabled}
-      className="custom-select-trigger" title={value} onClick={() => { setOpen(!open); setQuery(''); setActive(0); setEditing(null) }}>
-      <span>{pending ? 'Next: ' : ''}{selected ? cursorConfigurationLabel(selected) : models.find((model) => model.id === value)?.label ?? 'Select Cursor model'}</span><ChevronDown size={15} />
-    </button>
+    <SelectTrigger ref={trigger} aria-label="Conversation model" aria-haspopup="dialog" aria-expanded={open} disabled={disabled}
+      title={value} onClick={() => { setOpen(!open); setQuery(''); setActive(0); setEditing(null) }}>
+      {pending ? 'Next: ' : ''}{selected ? cursorConfigurationLabel(selected) : models.find((model) => model.id === value)?.label ?? 'Select Cursor model'}
+    </SelectTrigger>
     {open && createPortal(<div ref={popup} role="dialog" aria-label="Cursor model settings" className={`cursor-picker-popover ${position.narrow ? 'narrow' : ''}`}
       style={{ left: position.left, bottom: position.bottom, maxHeight: position.height }}
       onKeyDown={(event) => {
