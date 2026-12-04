@@ -52,3 +52,25 @@ it('keeps edits made to a temporary floating meeting in memory',async()=>{
   await expect(readFile(join(path,meeting.id+'.json'))).rejects.toMatchObject({code:'ENOENT'})
   expect((await reopen().list())[0].body).toBe('Private material.')
 })
+it('deletes the selected manual note and rejects late edits', async () => {
+  const {path,store,reopen} = await fixture()
+  const deleted = await store.create()
+  const kept = await store.create()
+  await store.delete(deleted.id)
+  await expect(store.edit(deleted.id,{title:'Late edit'})).rejects.toThrow('no longer available')
+  await expect(readFile(join(path,deleted.id+'.json'))).rejects.toMatchObject({code:'ENOENT'})
+  expect((await reopen().list()).map(note => note.id)).toEqual([kept.id])
+})
+it('keeps a meeting note deleted after reopening and receiving new meeting material', async () => {
+  const {store,reopen,meetings} = await fixture()
+  const meeting = {id:randomUUID(),title:'Stand-up',notes:'Original meeting notes.',entries:[],createdAt:25}
+  meetings.push(meeting)
+  const [note] = await store.list()
+  await store.edit(note.id,{body:'Private rewrite.',basis:note.basis})
+  await store.delete(note.id)
+  meeting.notes = 'New meeting notes.'
+  const restarted = reopen()
+  expect(await restarted.list()).toEqual([])
+  await expect(restarted.edit(note.id,{pinned:true})).rejects.toThrow('no longer available')
+  expect(meetings).toEqual([meeting])
+})

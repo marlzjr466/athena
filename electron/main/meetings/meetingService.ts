@@ -193,14 +193,14 @@ export class MeetingService {
       if(event.sender.id===w.panel?.webContents.id && !privateCommand)return {ok:false,message:'Unavailable in the floating conversation.'}
       if(privateCommand && event.sender.id!==w.panel?.webContents.id)return {ok:false,message:'Private reply belongs to the floating conversation.'}
       if(event.sender.id===w.floating?.webContents.id && parsed.data.action!=='activity')return {ok:false,message:'Meeting content is available in the main window.'}
-      const noteCommand = ['my-notes','new-note','edit-note','export-note','live-notes'].includes(parsed.data.action)
+      const noteCommand = ['my-notes','new-note','edit-note','delete-note','export-note','live-notes'].includes(parsed.data.action)
       if(noteCommand && event.sender.id !== w.control?.webContents.id)return {ok:false,message:'Open My Notes in the main Athena window.'}
       const owner=this.current?.awareness?w.control:this.panel
       if(parsed.data.action==='audio' && this.current?.awareness)return {ok:false,message:'Meeting PCM must come from the authorized source.'}
       if (['audio','capture-state','source-error','microphone-frame'].includes(parsed.data.action) && event.sender.id !== owner?.webContents.id) return { ok: false, message: 'Only the meeting capture window may submit audio' }
       const execute = async (): Promise<MeetingResult> => { try { return await this.command(parsed.data) } catch(e) { this.error = e instanceof Error ? e.message : 'Meeting operation failed'; this.publish(); return {ok:false,message:this.error} } }
       // Native dialogs and provider catalogs must not block Stop or audio storage.
-      if (privateCommand || (noteCommand && parsed.data.action!=='live-notes') || ['export','models','sources','get','attach-source','activity','targets','microphone-frame'].includes(parsed.data.action)) return execute()
+      if (privateCommand || ['my-notes','new-note','edit-note','export-note','export','models','sources','get','attach-source','activity','targets','microphone-frame'].includes(parsed.data.action)) return execute()
       return new Promise<MeetingResult>(resolve => { this.commandQueue = this.commandQueue.then(async () => { resolve(await execute()) }) })
     })
     session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
@@ -458,6 +458,12 @@ export class MeetingService {
     if(c.action==='new-note'||c.action==='edit-note'){
       const note=c.action==='new-note'?await this.myNotes.create():await this.myNotes.edit(c.id,c.patch)
       return {ok:true,note}
+    }
+    if(c.action==='delete-note'){
+      if(this.current?.id===c.id)this.assertIdle()
+      await this.myNotes.delete(c.id)
+      this.notesChanged()
+      return {ok:true}
     }
     if(c.action==='export-note'){
       await this.myNotes.drain()

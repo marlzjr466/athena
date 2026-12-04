@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Download, Ellipsis, FileText, Pencil, Pin, PinOff, SquarePen } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Download, Ellipsis, FileText, Pencil, Pin, PinOff, SquarePen, Trash2 } from 'lucide-react'
 import { NoteMarkdown } from '../../../shared/NoteMarkdown'
 import { noteTitle, type MyNote, type NotePatch, type LiveNotesPreference } from '../../../shared/myNotes'
 import { desktop } from '../../services/desktop'
@@ -42,6 +42,7 @@ export function MeetingNotesPage() {
   const [error, setError] = useState(''), [saving, setSaving] = useState(false), [menu, setMenu] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const actions = useRef<HTMLDivElement>(null), title = useRef<HTMLInputElement>(null), body = useRef<HTMLTextAreaElement>(null)
+  const newNote = useRef<HTMLButtonElement>(null)
   const pending = useRef(new Map<string,NotePatch>()), running = useRef<Promise<boolean> | null>(null)
   const generation = useRef(0), mounted = useRef(true)
   const selectedNote = notes.find(n => n.id === selected) || notes[0]
@@ -109,10 +110,13 @@ export function MeetingNotesPage() {
     return () => {mounted.current = false; version++; off?.(); window.removeEventListener('beforeunload', flush)}
   }, [])
   useEffect(() => {
-    if (!selectedNote) return
-    setSelected(selectedNote.id)
-    try {localStorage.setItem(selectionKey, selectedNote.id)} catch { /* optional selection memory */ }
-  }, [selectedNote?.id])
+    if (loading) return
+    setSelected(selectedNote?.id ?? '')
+    try {
+      if (selectedNote) localStorage.setItem(selectionKey, selectedNote.id)
+      else localStorage.removeItem(selectionKey)
+    } catch { /* optional selection memory */ }
+  }, [loading, selectedNote?.id])
   useEffect(() => {
     if (!menu) return
     const outside = (e:PointerEvent) => {if (!actions.current?.contains(e.target as Node)) setMenu(false)}
@@ -153,6 +157,35 @@ export function MeetingNotesPage() {
       setError('')
     } catch (e) {setError(message(e))} finally {setBusy(false)}
   }
+  async function deleteNote(note: MyNote) {
+    const name = noteTitle(draft?.id === note.id ? draft : note)
+    const detail = note.basis ? ' The underlying meeting record will be kept.' : ''
+    setMenu(false)
+    if (!window.confirm(`Delete “${name}”?${detail}`)) {
+      actions.current?.querySelector('button')?.focus()
+      return
+    }
+    setBusy(true)
+    try {
+      if (!await save()) return
+      const result = await window.meetings?.command({action:'delete-note', id:note.id})
+      if (!result?.ok) throw Error(result?.message || 'This note could not be deleted.')
+      generation.current++
+      const next = sorted.find(item => item.id !== note.id)
+      setNotes(list => list.filter(item => item.id !== note.id))
+      setSelected(next?.id ?? '')
+      setDraft(undefined)
+      if (next) setCollapsed(old => {
+        const updated = new Set(old)
+        updated.delete(noteGroup(next, new Date()))
+        return updated
+      })
+      setError('')
+    } catch (e) {setError(message(e))} finally {
+      setBusy(false)
+      requestAnimationFrame(() => (actions.current?.querySelector('button') ?? newNote.current)?.focus())
+    }
+  }
   async function toggleLive() {
     setBusy(true)
     try {
@@ -164,14 +197,14 @@ export function MeetingNotesPage() {
   const hint = live.listening ? 'Athena is taking notes. Turn off to finish.' : live.enabled ? 'Floating Athena will offer to take notes when it detects a meeting.' : 'Let floating Athena offer to take notes during a meeting.'
   return <section className="my-notes" aria-label="My Notes">
     <aside className="my-notes-list" aria-label="Saved notes">
-      <div className="notes-toolbar" role="toolbar" aria-label="Saved note actions"><h1>My Notes</h1><button type="button" className="note-icon" title="New note" aria-label="New note" disabled={busy} onClick={() => void create()}><SquarePen size={18}/></button></div>
+      <div className="notes-toolbar" role="toolbar" aria-label="Saved note actions"><h1>My Notes</h1><button ref={newNote} type="button" className="note-icon" title="New note" aria-label="New note" disabled={busy} onClick={() => void create()}><SquarePen size={18}/></button></div>
       <div className="note-groups">
         {loading ? <p className="notes-list-empty" role="status">Loading notes…</p> : !sorted.length && <p className="notes-list-empty">No notes yet</p>}
         {[...groups].map(([name,items]) => <section key={name} className="note-group" aria-label={name}>
           <h2><button type="button" aria-expanded={!collapsed.has(name)} onClick={() => setCollapsed(previous => {
             const next = new Set(previous); if (next.has(name)) next.delete(name); else next.add(name); return next
           })}>{name}{collapsed.has(name) ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}</button></h2>
-          {!collapsed.has(name) && items.map(n => <button type="button" key={n.id} className="note-row" aria-current={n.id === selectedNote?.id ? 'true' : undefined} onClick={() => void select(n.id)}>
+          {!collapsed.has(name) && items.map(n => <button type="button" key={n.id} className="note-row" aria-current={n.id === selectedNote?.id ? 'true' : undefined} disabled={busy} onClick={() => void select(n.id)}>
             <strong>{noteTitle(n)}</strong><span><time dateTime={new Date(n.updatedAt).toISOString()}>{rowDate(n.updatedAt,now)}</time> {snippet(n.body)}</span>
           </button>)}
         </section>)}
@@ -182,7 +215,7 @@ export function MeetingNotesPage() {
         <button type="button" className="note-live" role="switch" aria-checked={live.enabled || live.listening} title={hint} aria-description={hint} disabled={busy} onClick={() => void toggleLive()}><span className="note-switch" aria-hidden="true"/><span>Live meeting notes</span></button>
         {selectedNote && <div className="note-tools">
           {saving && <small role="status">Saving…</small>}
-          <button type="button" className="note-icon" title={editing ? 'Done editing' : 'Edit note'} aria-label={editing ? 'Done editing' : 'Edit note'} onClick={() => editing ? void finish() : edit(selectedNote)}>{editing ? <Check size={17}/> : <Pencil size={16}/>}</button>
+          <button type="button" className="note-icon" title={editing ? 'Done editing' : 'Edit note'} aria-label={editing ? 'Done editing' : 'Edit note'} disabled={busy} onClick={() => editing ? void finish() : edit(selectedNote)}>{editing ? <Check size={17}/> : <Pencil size={16}/>}</button>
           <div ref={actions} className="note-actions"><button type="button" className="note-icon" title="Note actions" aria-label="Note actions" aria-haspopup="menu" aria-expanded={menu} disabled={busy} onClick={() => setMenu(!menu)}><Ellipsis size={19}/></button>
           {menu && <div role="menu" aria-label="Note actions" className="note-menu" onKeyDown={e=>{
             if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -193,6 +226,7 @@ export function MeetingNotesPage() {
             <button type="button" role="menuitem" onClick={() => void noteAction('pin')}>{selectedNote.pinned ? <PinOff/> : <Pin/>}{selectedNote.pinned ? 'Unpin note' : 'Pin note'}</button>
             <button type="button" role="menuitem" onClick={() => void noteAction('md')}><Download/>Download Markdown</button>
             <button type="button" role="menuitem" onClick={() => void noteAction('pdf')}><Download/>Download PDF</button>
+            <button type="button" role="menuitem" className="note-delete" onClick={() => void deleteNote(selectedNote)}><Trash2/>Delete note</button>
           </div>}</div>
         </div>}
       </div>
@@ -202,9 +236,9 @@ export function MeetingNotesPage() {
         {editing && draft ? <div className="note-editor" onKeyDown={event => {
           if (event.key === 'Escape' || (event.metaKey || event.ctrlKey) && event.key === 'Enter') {event.preventDefault(); void finish()}
         }}>
-          <input ref={title} aria-label="Note title" maxLength={240} value={draft.title} placeholder="Title" onChange={e => change(draft,{title:e.target.value})} onKeyDown={e => {if (e.key==='Enter' && !e.metaKey && !e.ctrlKey) {e.preventDefault(); body.current?.focus()}}}/>
-          <textarea ref={body} aria-label="Note text in Markdown" maxLength={2000000} value={draft.body} placeholder="Write a note…" onChange={e => change(draft,{body:e.target.value,basis:draft.basis})}/>
-        </div> : <article className="note-markdown" aria-label="Note content" onDoubleClick={() => edit(selectedNote)}>
+          <input ref={title} aria-label="Note title" maxLength={240} value={draft.title} placeholder="Title" readOnly={busy} onChange={e => change(draft,{title:e.target.value})} onKeyDown={e => {if (e.key==='Enter' && !e.metaKey && !e.ctrlKey) {e.preventDefault(); body.current?.focus()}}}/>
+          <textarea ref={body} aria-label="Note text in Markdown" maxLength={2000000} value={draft.body} placeholder="Write a note…" readOnly={busy} onChange={e => change(draft,{body:e.target.value,basis:draft.basis})}/>
+        </div> : <article className="note-markdown" aria-label="Note content" onDoubleClick={() => {if (!busy) edit(selectedNote)}}>
           <h2>{noteTitle(selectedNote)}</h2><NoteMarkdown body={selectedNote.body} openLink={url => {void desktop.openExternalLink({url})}}/>
         </article>}
       </div> : !loading && <div className="note-empty"><FileText size={28} strokeWidth={1.25}/><p>Create a note to start writing.</p></div>}

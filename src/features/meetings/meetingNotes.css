@@ -11,7 +11,7 @@ main[data-active-page="meetings"] > div { height: 100%; }
 .note-groups { overflow-y: auto; padding: 4px 8px 28px; }
 .note-group + .note-group { margin-top: 17px; }
 .note-group h2 { margin: 0 5px; font-size: 15px; letter-spacing: -.015em; }
-.note-group h2 button { display: flex; width: 100%; min-height: 35px; align-items: center; justify-content: space-between; font-weight: 650; border-bottom: 1px solid var(--border); }
+.note-group h2 button { display: flex; width: 100%; min-height: 35px; align-items: center; justify-content: space-between; font-weight: 650; border-bottom: 0; }
 .note-group h2 svg { color: var(--muted); }
 .note-row { display: block; position: relative; width: 100%; text-align: left; padding: 11px 13px 12px; border-radius: 7px; }
 .note-row:not([aria-current])::after { position: absolute; content: ''; bottom: 0; left: 13px; right: 5px; height: 1px; background: var(--border); }
@@ -36,6 +36,7 @@ main[data-active-page="meetings"] > div { height: 100%; }
 .note-menu button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px; border-radius: 5px; text-align: left; font-size: 12px; }
 .note-menu button:hover, .note-menu button:focus-visible { background: color-mix(in srgb, var(--accent) 15%, var(--raised)); }
 .note-menu svg { width: 15px; height: 15px; }
+.note-menu .note-delete { color: light-dark(var(--theme-danger), #ff9caa); }
 .note-paper { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: auto; padding: 12px clamp(16px, 2.6vw, 44px) 24px; }
 .note-dateline { text-align: center; line-height: 1.5; margin: 0 0 12px; }
 .note-markdown { font-size: 14px; line-height: 1.58; overflow-wrap: anywhere; user-select: text; }

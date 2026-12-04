@@ -81,6 +81,7 @@ export const meetingCommandSchema = z.discriminatedUnion('action', [
   z.object({action:z.literal('my-notes')}),
   z.object({action:z.literal('new-note')}),
   z.object({action:z.literal('edit-note'),id:z.string().uuid(),patch:notePatchSchema}),
+  z.object({action:z.literal('delete-note'),id:z.string().uuid()}),
   z.object({action:z.literal('export-note'),id:z.string().uuid(),format:z.enum(['md','pdf'])}),
   z.object({action:z.literal('live-notes'),enabled:z.boolean()}),
   z.object({action:z.literal('notebook')}), z.object({action:z.literal('private-reply')}), z.object({action:z.literal('meeting-start-decision'),id:z.string().uuid(),allow:z.boolean()}),

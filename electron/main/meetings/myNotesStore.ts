@@ -5,7 +5,9 @@ import type { MeetingNotebook } from '../../../shared/meetings'
 import type { MeetingNoteBasis, MyNote, NotePatch } from '../../../shared/myNotes'
 import type { MeetingRepository } from './meetingRepository'
 
-type NoteRecord = Omit<MyNote, 'body'|'temporary'> & { body?: string; meeting: boolean }
+type NoteRecord = Omit<MyNote, 'body'|'temporary'> & { body?: string; meeting: boolean; deleted?: false }
+type DeletedMeetingNote = { id: string; meeting: true; deleted: true }
+type StoredNote = NoteRecord | DeletedMeetingNote
 type Cipher = ConstructorParameters<typeof MeetingRepository>[1]
 
 function materialize(meeting: MeetingNotebook, record?: NoteRecord): MyNote {
@@ -29,13 +31,13 @@ function materialize(meeting: MeetingNotebook, record?: NoteRecord): MyNote {
 // User edits live alongside the generated meeting, so a later minute or answer
 // can be appended without overwriting the text the user has already edited.
 export class MyNotesStore {
-  private records?: Promise<Map<string, NoteRecord>>
+  private records?: Promise<Map<string, StoredNote>>
   private writes: Promise<unknown> = Promise.resolve()
   constructor(private directory: string, private cipher: Cipher, private meetings: () => Promise<MeetingNotebook[]>) {}
 
   private load() {
     this.records ??= (async () => {
-      const records = new Map<string, NoteRecord>()
+      const records = new Map<string, StoredNote>()
       const files = await readdir(this.directory).catch((e: NodeJS.ErrnoException) => {
         if (e.code === 'ENOENT') return []
         throw e
@@ -54,7 +56,7 @@ export class MyNotesStore {
     })().catch(error => { this.records = undefined; throw error })
     return this.records
   }
-  private async persist(record: NoteRecord, temporary?: boolean) {
+  private async persist(record: StoredNote, temporary?: boolean) {
     if (!temporary) {
       const path = join(this.directory, record.id + '.json')
       let value = JSON.stringify(record)
@@ -76,8 +78,12 @@ export class MyNotesStore {
   }
   async list(): Promise<MyNote[]> {
     const [records, meetings] = await Promise.all([this.load(), this.meetings()])
-    const manual = [...records.values()].filter(r => !r.meeting).map(r => ({...r, body:r.body ?? ''}))
-    return [...manual, ...meetings.map(m => materialize(m, records.get(m.id)))].sort((a,b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+    const manual = [...records.values()].flatMap(r => r.meeting ? [] : [{...r, body:r.body ?? ''}])
+    const generated = meetings.flatMap(meeting => {
+      const record = records.get(meeting.id)
+      return record?.deleted ? [] : [materialize(meeting, record)]
+    })
+    return [...manual, ...generated].sort((a,b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
   }
   create() {
     return this.write(async () => {
@@ -92,6 +98,7 @@ export class MyNotesStore {
     return this.write(async () => {
       const records = await this.load()
       const previous = records.get(id)
+      if (previous?.deleted) throw Error('This note is no longer available.')
       const meeting = previous && !previous.meeting ? undefined : (await this.meetings()).find(m => m.id === id)
       if (!previous && !meeting || previous?.meeting && !meeting) throw Error('This note is no longer available.')
       const record: NoteRecord = previous ? {...previous} : {
@@ -107,6 +114,22 @@ export class MyNotesStore {
       if (patch.body !== undefined || patch.title !== undefined) record.updatedAt = Date.now()
       await this.persist(record, meeting?.temporary)
       return meeting ? materialize(meeting, record) : {...record, body:record.body ?? ''}
+    })
+  }
+  delete(id: string) {
+    return this.write(async () => {
+      const records = await this.load()
+      const record = records.get(id)
+      if (record?.deleted) return
+      if (record && !record.meeting) {
+        await rm(join(this.directory, id + '.json'), {force:true})
+        records.delete(id)
+        return
+      }
+      const meeting = (await this.meetings()).find(note => note.id === id)
+      if (!meeting) return
+      // Keep only the marker so regenerated meeting notes cannot reappear.
+      await this.persist({id, meeting:true, deleted:true}, meeting.temporary)
     })
   }
   removeMeeting(id: string) {

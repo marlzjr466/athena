@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach,describe,it,expect,vi } from 'vitest'
-import { mkdtemp,readFile,writeFile } from 'node:fs/promises'
+import { mkdtemp,readFile,rm,writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -28,6 +28,20 @@ async function fixture(screenDelayMs=0) {
   return {service,command,snapshot,root,provider,panel,mini,transcriber,event,invoke,captureScreen,navigateVoice}
 }
 describe('meeting permission and lifecycle boundary',()=>{
+  it('allows only the main My Notes window to delete a note',async()=>{
+    const f=await fixture()
+    try {
+      const {note}=await f.command({action:'new-note'})
+      const deletion={action:'delete-note',id:note.id}
+      expect((await f.invoke({...f.event,sender:f.mini.webContents},deletion)).ok).toBe(false)
+      expect((await f.command({action:'my-notes'})).myNotes).toEqual([expect.objectContaining({id:note.id})])
+      expect((await f.command(deletion)).ok).toBe(true)
+      expect((await f.command({action:'my-notes'})).myNotes).toEqual([])
+    } finally {
+      await f.service.dispose()
+      await rm(f.root,{recursive:true,force:true})
+    }
+  })
   it('opens the standalone workspace by voice without replacing the session or starting capture',async()=>{
     const f=await fixture()
     try {
