@@ -26,8 +26,8 @@ export function ClaudeAPISettings() {
   const disabled = Boolean(busy)
   const observed = observedConversationUsage(chat.snapshot.messages, ['claude-api'])
   return <>
-  <Section title="Claude API" description="This provider uses an Anthropic API key and separate API billing. It does not use your Claude Pro or Max subscription allowance.">
-    <p className="card-description claude-subscription-policy" role="note">Anthropic’s current Claude Agent SDK policy allows third-party apps to offer claude.ai login or subscription rate limits only with prior Anthropic approval. Athena has no approved subscription integration, so Claude subscription sign-in is unavailable here. Use the Anthropic API key below for separately billed API access.</p>
+  <Section title="Claude API" description="This connection uses your Anthropic API key and is billed to your API account.">
+    <p className="card-description claude-subscription-policy" role="note">You can sign in to Claude Code directly with an eligible subscription. Anthropic’s terms restrict routing Athena conversations through personal plan credentials, and Athena has no separate agreement for subscription sign-in.</p>
     <SettingRow title="Connection status" description={status.lastVerifiedAt ? `Last verified ${new Date(status.lastVerifiedAt).toLocaleString()}. API usage limits and billing are controlled by Anthropic.` : 'No API key is active. Athena will not fall back to another provider.'}>
       <span className={`ai-status ${status.active ? 'ai-active' : ''}`}>{status.active ? '● Active' : '○ Not configured'}</span>
     </SettingRow>

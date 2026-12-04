@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { UnifiedAccounts } from '../electron/main/ai/unifiedAccounts'
 import { accountPreferenceKey } from '../shared/unifiedAccounts'
+import { emptyCodexCLIStatus } from '../shared/codex'
 
 function fixture() {
   const chatGPT = { status: vi.fn(async () => ({ accounts: [{ id: 'chatgpt-1', active: true, connected: true, planEnabled: true, enabled: true, email: 'user@example.test', message: 'Connected', models: [{ slug: 'same-model', displayName: 'Shared' }] }] })) }
@@ -13,6 +14,32 @@ function fixture() {
 }
 
 describe('unified account catalog', () => {
+  it('keeps saved Codex route bindings without listing an independent provider or leaking another identity’s models', async () => {
+    const { services } = fixture()
+    const matching = { ...emptyCodexCLIStatus(), installed: true, authenticated: true, identity: 'user@example.test', modelCatalog: 'verified' as const,
+      models: [{ id: 'gpt-6-astra', displayName: 'GPT-6 Astra', efforts: ['high' as const], defaultEffort: null, isDefault: true }] }
+    const status = vi.fn(async () => matching)
+    const registry = new UnifiedAccounts({ ...services, codex: { status } } as never)
+    const first = await registry.list()
+    expect(first.accounts.filter(account => account.route.provider === 'subscription' && !account.legacyCodexRoute)).toHaveLength(1)
+    expect(registry.model({ provider: 'subscription', accountId: 'chatgpt-1' }, 'gpt-6-astra')).toMatchObject({ available: true })
+    status.mockResolvedValueOnce({ ...matching, identity: 'different@example.test' })
+    const switched = await registry.list(true)
+    expect(switched.accounts.find(account => account.route.accountId === 'chatgpt-1')).toMatchObject({ legacyCodexRoute: true, state: 'unavailable', models: [] })
+  })
+  it('applies the Codex switch to saved subscription aliases without touching another provider', async () => {
+    const { services } = fixture()
+    const canonical = { provider: 'subscription' as const, accountId: 'codex-local' }
+    const alias = { provider: 'subscription' as const, accountId: 'chatgpt-1' }
+    const status = vi.fn(async () => emptyCodexCLIStatus())
+    const registry = new UnifiedAccounts({ ...services, codex: { status } } as never, () => ({ [accountPreferenceKey(canonical)]: false }))
+    const catalog = await registry.listForProvider('third-party')
+    expect(status).not.toHaveBeenCalled()
+    expect(catalog.accounts.some(account => account.route.provider === 'subscription')).toBe(false)
+    expect(registry.isEnabled(canonical)).toBe(false)
+    expect(registry.isEnabled(alias)).toBe(false)
+    expect(registry.isEnabled({ provider: 'third-party', accountId: 'gateway-1' })).toBe(true)
+  })
   it('keeps same model identifiers in separate account groups and caches provider lookups', async () => {
     const { registry, chatGPT, thirdParty } = fixture()
     const first = await registry.list()

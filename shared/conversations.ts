@@ -1,24 +1,27 @@
 import { z } from 'zod'
+import { questionAnswersSchema } from './codex'
 import { modelIdSchema } from './ai'
 import { agentModeSchema } from './agent'
 import { contextSettingsSchema } from './context'
-import { cursorModelIdSchema } from './cursor'
-import { accountRouteSchema } from './unifiedAccounts'
+import { cursorModeSchema, cursorModelIdSchema } from './cursor'
+import { accountRouteSchema, claudeSubscriptionUnavailable } from './unifiedAccounts'
 import { knownReasoningEfforts } from './modelCapabilities'
 
 export const effortSchema = z.enum(['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 export type ReasoningEffort = z.infer<typeof effortSchema>
 const conversationModelIdSchema = z.union([modelIdSchema, cursorModelIdSchema])
-export const conversationConfigSchema = z.object({ mediaMode: z.enum(['image','video']).nullable().optional(), mediaParentId: z.string().uuid().optional(), mediaOperation: z.enum(['edit-image','animate','edit-video','extend-video','gif']).optional(), provider: z.literal('OpenAI').default('OpenAI'), model: conversationModelIdSchema.nullable().default(null), accountRoute: accountRouteSchema.optional(), cursorModel: cursorModelIdSchema.nullable().optional(), cursorPendingModel: cursorModelIdSchema.optional(), effort: effortSchema.default('auto'), thirdPartyEfforts: z.record(z.string().max(500), effortSchema).optional(), agentMode: agentModeSchema.optional(), fullAccessWorkspaceId: z.string().uuid().optional(), codexFullAccessConfirmed: z.literal(true).optional(), contextSettings: contextSettingsSchema.optional() })
+export const conversationConfigSchema = z.object({ mediaMode: z.enum(['image','video']).nullable().optional(), mediaParentId: z.string().uuid().optional(), mediaOperation: z.enum(['edit-image','animate','edit-video','extend-video','gif']).optional(), provider: z.literal('OpenAI').default('OpenAI'), model: conversationModelIdSchema.nullable().default(null), accountRoute: accountRouteSchema.optional(), cursorModel: cursorModelIdSchema.nullable().optional(), cursorPendingModel: cursorModelIdSchema.optional(), cursorMode: cursorModeSchema.optional(), effort: effortSchema.default('auto'), thirdPartyEfforts: z.record(z.string().max(500), effortSchema).optional(), agentMode: agentModeSchema.optional(), fullAccessWorkspaceId: z.string().uuid().optional(), codexFullAccessConfirmed: z.literal(true).optional(), contextSettings: contextSettingsSchema.optional() })
 export type ConversationConfig = z.infer<typeof conversationConfigSchema>
 export const defaultConversationConfig = (): ConversationConfig => ({ provider: 'OpenAI', model: null, effort: 'auto' })
 export const attachmentSchema = z.object({ id: z.string().uuid(), name: z.string().max(255), mime: z.string().max(100), size: z.number().int().nonnegative(), kind: z.enum(['image', 'video', 'pdf', 'text']), characters: z.number().int().nonnegative().default(0), origin: z.enum(['file', 'paste']).optional() })
 export type Attachment = z.infer<typeof attachmentSchema>
 export const workspaceSchema = z.object({ id: z.string().uuid(), name: z.string().max(255), fingerprint: z.string().length(64).regex(/^[a-f0-9]+$/).optional() })
 export type WorkspaceReference = z.infer<typeof workspaceSchema>
-export interface ConversationSummary { id: string; title: string; updatedAt: number; createdAt: number; config: ConversationConfig; project?: WorkspaceReference; executionStatus?: 'running' | 'queued' | 'recovering' | 'paused' | 'waiting-approval'; unreadCompletion?: 'complete' | 'failed'; pendingApprovalId?: string }
+export interface ConversationSummary { id: string; title: string; updatedAt: number; createdAt: number; config: ConversationConfig; project?: WorkspaceReference; executionStatus?: 'running' | 'waiting-input' | 'queued' | 'recovering' | 'paused' | 'waiting-approval'; unreadCompletion?: 'complete' | 'failed'; pendingApprovalId?: string }
 export const sessionCommandSchema = z.discriminatedUnion('action', [
-  z.object({action:z.literal('codex-answer'),id:z.string().uuid(),requestId:z.string().max(200),answers:z.record(z.string().max(200),z.object({answers:z.array(z.string().max(12000)).max(8)}))}).strict(),
+  z.object({ action: z.literal('cursor-mode'), id: z.string().uuid(), mode: cursorModeSchema }).strict(),
+  z.object({action:z.literal('turn-input'),id:z.string().uuid(),executionId:z.string().uuid(),inputId:z.string().uuid(),text:z.string().trim().min(1).max(12000),choicePrompt:z.string().max(48000).optional()}).strict(),
+  z.object({action:z.literal('codex-answer'),id:z.string().uuid(),requestId:z.string().max(200),eventId:z.string().uuid(),answers:questionAnswersSchema}).strict(),
   z.object({ action: z.literal('cancel-subagent'), id: z.string().uuid(), subagentId: z.string().uuid().optional() }).strict(),
   z.object({ action: z.literal('configure-context'), id: z.string().uuid(), settings: contextSettingsSchema }).strict(),
   z.object({ action: z.literal('agent-mode'), id: z.string().uuid(), mode: agentModeSchema, confirmed: z.literal(true).optional() }).strict(),
@@ -37,6 +40,17 @@ export const sessionCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('more'), id: z.string().uuid() }).strict(),
 ])
 export type SessionCommand = z.infer<typeof sessionCommandSchema>
+
+const claudeSubscriptionRoute = z.object({ provider: z.literal('claude-subscription') })
+const claudeSubscriptionSelection = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('select-account-model'), route: claudeSubscriptionRoute }),
+  z.object({ action: z.literal('configure'), config: z.object({ accountRoute: claudeSubscriptionRoute }) }),
+])
+
+export function invalidSessionCommandMessage(input: unknown): string {
+  return claudeSubscriptionSelection.safeParse(input).success ? claudeSubscriptionUnavailable : 'Invalid conversation operation.'
+}
+
 export const contextCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('project-status'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
   z.object({ action: z.literal('revert-change'), sessionId: z.string().uuid(), id: z.string().uuid(), confirmed: z.literal(true) }).strict(),
@@ -82,4 +96,4 @@ export const MAX_TEXT_ATTACHMENT_CHARACTERS = 1_000_000
 export const MAX_DRAFT_LENGTH = MAX_TEXT_ATTACHMENT_CHARACTERS
 /** Pasting at or above this size creates a managed text attachment. */
 export const LONG_TEXT_PASTE_THRESHOLD = 12_000
-export const MAX_ATTACHMENTS = 8
+export const MAX_ATTACHMENTS = 25

@@ -20,11 +20,11 @@ describe('Claude subscription eligibility notice', () => {
     api.getClaudeStatus.mockResolvedValue({ ok: true, status: emptyAIStatus(), message: '' })
   })
 
-  it('explains prior-approval restriction and keeps the separate API-key option available', async () => {
+  it('distinguishes direct CLI sign-in from Athena’s API-key connection', async () => {
     render(<ClaudeAPISettings />)
 
-    expect(await screen.findByText(/third-party apps to offer claude\.ai login or subscription rate limits only with prior Anthropic approval/i)).toBeInTheDocument()
-    expect(screen.getByText(/Athena has no approved subscription integration, so Claude subscription sign-in is unavailable here/i)).toBeInTheDocument()
+    expect(await screen.findByText(/sign in to Claude Code directly with an eligible subscription/i)).toBeInTheDocument()
+    expect(screen.getByText(/Anthropic’s terms restrict routing Athena conversations through personal plan credentials/i)).toBeInTheDocument()
     expect(screen.getByLabelText('Anthropic API key')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /sign in with claude|claude subscription/i })).not.toBeInTheDocument()
   })

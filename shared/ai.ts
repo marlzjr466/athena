@@ -9,6 +9,7 @@ export const aiKeyInputSchema = z.object({ apiKey: apiKeySchema }).strict()
 export const aiModelInputSchema = z.object({ model: modelIdSchema }).strict()
 export type AIConnectionState = 'not-tested' | 'successful' | 'invalid-key' | 'failed'
 export interface AIStatus {
+  antigravityAccessModes?: import('./agent').AgentMode[]
   provider: 'OpenAI' | 'ChatGPT Subscription' | 'Codex CLI' | 'Claude API' | 'Cursor Subscription' | 'GitHub Copilot Subscription' | 'Google Antigravity Subscription' | 'Third-Party Inference'
   active: boolean
   hasKey: boolean

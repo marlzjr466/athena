@@ -156,14 +156,15 @@ describe('AI IPC authority', () => {
     const previousModels = controller.avatarModels, previousUpdate = controller.updateSettings, previousSettings = controller.settings
     const id = 'imported-00000000-0000-4000-8000-000000000001'
     const calls: string[] = []
-    controller.settings = { ...previousSettings, avatarVariant: id }
+    controller.settings = { ...previousSettings, avatarVariant: id, vroidAvatarsEnabled: true }
     controller.avatarModels = { get: vi.fn(() => ({ importStatus: 'ready' })), delete: vi.fn(() => calls.push('delete')) } as unknown as typeof controller.avatarModels
     controller.updateSettings = vi.fn(() => { calls.push('switch'); return {} as ReturnType<typeof controller.updateSettings> })
     try {
       expect(await handlers.get(IPC.avatarModel)!(event(), { action: 'delete', id })).toEqual({ ok: true })
-      expect(controller.updateSettings).toHaveBeenCalledWith({ avatarVariant: 'vroid-athena' })
+      expect(controller.updateSettings).toHaveBeenCalledWith({ avatarVariant: 'classic' })
       expect(calls).toEqual(['switch', 'delete'])
       expect(await handlers.get(IPC.avatarModel)!(event(), { action: 'delete', id: 'vroid-athena' })).toMatchObject({ ok: false })
+      expect(await handlers.get(IPC.avatarModel)!(event(), { action: 'delete', id: 'classic' })).toMatchObject({ ok: false })
       expect(controller.avatarModels.delete).toHaveBeenCalledOnce()
     } finally { controller.avatarModels = previousModels; controller.updateSettings = previousUpdate; controller.settings = previousSettings }
   })
@@ -278,7 +279,7 @@ describe('AI IPC authority', () => {
       expect(chat.current().config.model).toBe('kimi-k2')
     } finally { chat.dispose(); controller.settings = previous }
   })
-  it('synchronizes third-party conversations to the active profile and validates model changes against its catalog', async () => {
+  it('keeps an unavailable legacy model visible until the user selects a model from the third-party catalog', async () => {
     const previous = controller.settings, connectionId = crypto.randomUUID(), profileModel = 'claude-opus-5-5'
     controller.settings = { ...structuredClone(defaultSettings), aiMode: 'third-party', thirdPartyConnectionId: connectionId }
     const chat = new ChatController({ provider: async () => ({ testConnection: async () => true, async *streamMessage() {} }), changed: vi.fn(), phase: vi.fn() })
@@ -290,11 +291,39 @@ describe('AI IPC authority', () => {
     try {
       const sessionId = chat.current().id
       await handlers.get(IPC.chatGet)!(event())
-      expect(chat.current().config.model).toBe(profileModel)
+      expect(chat.current().config.model).toBe('model-from-another-provider')
       expect(await handlers.get(IPC.chatSession)!(event(), { action: 'configure-model', id: sessionId, model: profileModel })).toEqual({ ok: true })
+      expect(chat.current().config.model).toBe(profileModel)
       expect(await handlers.get(IPC.chatSession)!(event(), { action: 'configure-model', id: sessionId, model: 'not-enabled' })).toMatchObject({ ok: false })
       expect(thirdParty.status).toHaveBeenCalledWith(connectionId)
     } finally { chat.dispose(); controller.settings = previous }
+  })
+  it('rejects personal Claude subscription selections before catalog lookup or execution', async () => {
+    const provider = vi.fn()
+    const chat = new ChatController({ provider, changed: vi.fn(), phase: vi.fn() })
+    const list = vi.fn()
+    const args: Parameters<typeof registerIPC> = [controller, methods as unknown as AIConfiguration, chat, {} as PermissionService]
+    args[29] = { list } as never
+    registerIPC(...args)
+    try {
+      const { id, config } = chat.current()
+      const route = { provider: 'claude-subscription', accountId: 'personal' }
+      const model = 'test-model'
+      for (const command of [
+        { action: 'select-account-model', id, route, model },
+        { action: 'configure', id, config: { ...config, accountRoute: route, model } },
+      ]) {
+        const result = await handlers.get(IPC.chatSession)!(event(), command)
+        expect(result).toMatchObject({ ok: false, message: expect.stringContaining('Claude Code ACP') })
+        expect(chat.command(command)).toEqual(result)
+      }
+      const unknown = { action: 'select-account-model', id, route: { ...route, provider: 'unknown' }, model }
+      expect(await handlers.get(IPC.chatSession)!(event(), unknown)).toEqual({ ok: false, message: 'Invalid conversation operation.' })
+      expect(chat.current().config).toEqual(config)
+      expect(chat.current().messages).toHaveLength(0)
+      expect(list).not.toHaveBeenCalled()
+      expect(provider).not.toHaveBeenCalled()
+    } finally { chat.dispose() }
   })
   it('selects identical model IDs under distinct accounts and restores each conversation route', async () => {
     const previous = controller.settings

@@ -1,3 +1,5 @@
+import { cursorSessionSchema } from '../../../shared/cursor'
+import { antigravitySessionSchema } from '../../../shared/antigravity'
 import { nativeCodexThreadSchema, nativeCodexQuestionSchema, codexAccessStatusSchema } from '../../../shared/codex'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -5,7 +7,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { executionSchema } from '../../../shared/agent'
 import { contextCheckpointSchema } from '../../../shared/context'
-import { attachmentSchema, conversationConfigSchema, defaultConversationConfig, MAX_DRAFT_LENGTH, workspaceSchema, type ConversationConfig } from '../../../shared/conversations'
+import { attachmentSchema, conversationConfigSchema, defaultConversationConfig, MAX_ATTACHMENTS, MAX_DRAFT_LENGTH, workspaceSchema, type ConversationConfig } from '../../../shared/conversations'
 import { slashCommandMetaSchema } from '../../../shared/slashCommands'
 import { aiOwnershipSchema } from '../../../shared/aiOwnership'
 import { choiceInteractionSchema } from '../../../shared/chatInteraction'
@@ -13,8 +15,8 @@ import { choiceInteractionSchema } from '../../../shared/chatInteraction'
 import { mediaJobSchema } from '../../../shared/mediaGeneration'
 const storedArtifact = z.object({ duration:z.number().positive().optional(), parentId:z.string().uuid().optional(), id: z.string().uuid(), name: z.string().max(255), mimeType: z.string().max(160), size: z.number().int().nonnegative(), createdAt: z.number(), storageKey: z.string().max(500), status: z.enum(['generated', 'saving', 'ready', 'failed', 'cancelled']).optional(), width: z.number().int().positive().optional(), height: z.number().int().positive().optional(), provider: z.string().max(80).optional(), error: z.string().max(500).optional() })
 const artifactSchema = storedArtifact.extend({thumbnail:storedArtifact.optional()})
-const messageSchema = z.object({ nativeCodexQuestion: nativeCodexQuestionSchema.optional(), nativeTurnId: z.string().optional(), mediaJob: mediaJobSchema.optional(),mediaPreview:artifactSchema.optional(), ownership: aiOwnershipSchema.optional(), id: z.string().uuid(), role: z.enum(['user', 'assistant']), content: z.string().max(48_000), status: z.enum(['complete', 'streaming', 'stopped', 'error']), createdAt: z.number(), error: z.string().optional(), requestId: z.string().uuid().optional(), execution: executionSchema.optional(), interaction: choiceInteractionSchema.optional(), attachments: z.array(attachmentSchema).max(8).optional(), artifacts: z.array(artifactSchema).max(32).optional(), sources: z.array(z.object({ workspace: z.string(), path: z.string(), start: z.number(), end: z.number() })).optional(), command: slashCommandMetaSchema.optional() })
-export const sessionSchema = z.object({ codexAccess: codexAccessStatusSchema.optional(), nativeCodex: nativeCodexThreadSchema.optional(), id: z.string().uuid(), title: z.string().max(120), createdAt: z.number(), updatedAt: z.number(), config: conversationConfigSchema, messages: z.array(messageSchema).max(10_000), draft: z.string().max(MAX_DRAFT_LENGTH).default(''), attachments: z.array(attachmentSchema).max(8).default([]), workspaces: z.array(workspaceSchema).max(8).default([]), contextCheckpoint: contextCheckpointSchema.optional().catch(undefined), unreadCompletion: z.enum(['complete', 'failed']).optional() })
+const messageSchema = z.object({ queuedFrom:z.string().uuid().optional(), nativeCodexQuestion: nativeCodexQuestionSchema.optional(), nativeTurnId: z.string().optional(), mediaJob: mediaJobSchema.optional(),mediaPreview:artifactSchema.optional(), ownership: aiOwnershipSchema.optional(), id: z.string().uuid(), role: z.enum(['user', 'assistant']), content: z.string().max(48_000), status: z.enum(['complete', 'streaming', 'stopped', 'error']), createdAt: z.number(), error: z.string().optional(), requestId: z.string().uuid().optional(), execution: executionSchema.optional(), interaction: choiceInteractionSchema.optional(), attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(), artifacts: z.array(artifactSchema).max(32).optional(), sources: z.array(z.object({ workspace: z.string(), path: z.string(), start: z.number(), end: z.number() })).optional(), command: slashCommandMetaSchema.optional() })
+export const sessionSchema = z.object({ nativeCursor: cursorSessionSchema.optional(), nativeAntigravity: antigravitySessionSchema.optional(), codexAccess: codexAccessStatusSchema.optional(), nativeCodex: nativeCodexThreadSchema.optional(), previousCodexThreads: z.record(z.string(), nativeCodexThreadSchema).optional(), id: z.string().uuid(), title: z.string().max(120), createdAt: z.number(), updatedAt: z.number(), config: conversationConfigSchema, messages: z.array(messageSchema).max(10_000), draft: z.string().max(MAX_DRAFT_LENGTH).default(''), attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).default([]), workspaces: z.array(workspaceSchema).max(8).default([]), contextCheckpoint: contextCheckpointSchema.optional().catch(undefined), unreadCompletion: z.enum(['complete', 'failed']).optional() })
 export type Conversation = z.infer<typeof sessionSchema>
 export const librarySchema = z.object({ version: z.literal(1), activeId: z.string().uuid(), sessions: z.array(sessionSchema).min(1).max(500) })
 export type ConversationLibrary = z.infer<typeof librarySchema>
@@ -32,6 +34,20 @@ export class ConversationRepository implements ConversationStorage {
     // Do not silently overwrite damaged history. Startup can report a recovery error.
     const data = librarySchema.parse(JSON.parse(readFileSync(this.file, 'utf8')))
     for (const session of data.sessions) for (const message of session.messages) {
+      if (message.nativeCodexQuestion && message.execution) {
+        const events = message.execution.timeline ??= []
+        if (events.length < 1100 && !events.some(event => event.question?.request.requestId === message.nativeCodexQuestion?.requestId)) {
+          events.push({id:randomUUID(),kind:'question',createdAt:message.execution.updatedAt,question:{request:message.nativeCodexQuestion,status:'closed',resolvedAt:message.execution.updatedAt}})
+        }
+      }
+      for (const event of message.execution?.timeline ?? []) {
+        if (event.delivery === 'queued') event.delivery = 'unsent'
+        if (event.delivery === 'sending') event.delivery = 'unconfirmed'
+        if (event.question && ['pending','submitted'].includes(event.question.status)) {
+          event.question.status = 'closed'
+          event.question.resolvedAt ??= message.execution?.updatedAt
+        }
+      }
       message.nativeCodexQuestion = undefined
       if (message.execution?.approval) {
         message.execution.approval = undefined

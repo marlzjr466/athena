@@ -14,21 +14,22 @@ import { MyAthenaPage } from '../src/features/athena-ai/MyAthenaPage'
 const active = { ...emptyAIStatus(), active: true, hasKey: true, models: ['model-a'], lastVerifiedAt: 1 }
 beforeEach(() => { vi.resetAllMocks(); useAthena.setState({ snapshot: { settings: { ...defaultSettings }, state: 'idle' } as Snapshot }); api.getAIStatus.mockResolvedValue({ ok: true, status: emptyAIStatus(), message: '' }); api.getOpenAIAccountStatus.mockResolvedValue({ ok: true, status: emptyAIStatus(), message: '' }); api.getUnifiedAccounts.mockResolvedValue({ accounts: [], refreshedAt: Date.now() }); api.getWebSearchStatus.mockResolvedValue({ hasKey: false, provider: 'Brave Search API', active: false, model: null, availableModels: [], validated: false, strictOffline: false, note: '' }); api.testWebSearch.mockResolvedValue({ ok: false, message: 'No key.' }); api.saveWebSearchKey.mockResolvedValue({ ok: false, message: 'No key.' }); api.removeWebSearchKey.mockResolvedValue({ ok: true, message: '' }); api.getChat.mockResolvedValue(emptyChatSnapshot()); api.onChat.mockReturnValue(() => {}); api.getLocalStatus.mockResolvedValue({ connected: false, message: 'Unavailable', models: [], arch: 'arm64', totalMemoryBytes: 0, freeMemoryBytes: 0, whisperInstalled: false, macSpeechAvailable: false, macVoices: [] }); api.onLocalProgress.mockReturnValue(() => {}); api.getAcademy.mockResolvedValue({ profiles: [], sources: [], evaluations: [] }) })
 describe('AI settings controls', () => {
-  it('renders quota groups and refreshes them through the Antigravity usage action', async () => {
+  it.each([true, false])('renders and refreshes Antigravity quotas with initial usage cached: %s', async (cached) => {
     const connected = { installed: true, version: '1.5.5', authState: 'authenticated', identity: null, models: [{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }], modelEfforts: {}, modelEffortDefaults: {}, modelCatalogAvailable: true, usageError: null, message: 'Connected.', usage: { fetchedAt: Date.now(), groups: [
       { id: 'gemini', name: 'Gemini Models', buckets: [{ id: 'weekly', name: 'Weekly Limit', window: 'weekly', remainingFraction: 0.8, resetAt: '2026-11-18T14:07:38Z' }] },
       { id: 'gemini-4-argon', name: 'Gemini 4 Argon', buckets: [{ id: 'argon', name: 'Weekly Limit', window: 'weekly', remainingFraction: 1, resetAt: null }] },
     ], creditsRemaining: 0, useG1Credits: false } }
-    api.antigravity.mockResolvedValue(connected)
+    api.antigravity.mockImplementation(async ({ action }) => action === 'status' && !cached ? { ...connected, usage: null } : connected)
     render(<AntigravitySettings selectedModel="gemini-4-argon" />)
+    if (!cached) await waitFor(() => expect(api.antigravity).toHaveBeenCalledWith({ action: 'usage' }))
     expect(await screen.findByText('80% remaining')).toBeVisible()
     expect(api.antigravity).toHaveBeenCalledWith({ action: 'status' })
-    expect(api.antigravity).not.toHaveBeenCalledWith({ action: 'usage' })
+    expect(api.antigravity.mock.calls.filter(([input]) => input.action === 'usage')).toHaveLength(cached ? 0 : 1)
     expect(screen.getByRole('heading', { name: 'Gemini 4 Argon' })).toBeVisible()
     expect(screen.getByText('AI credit balance')).toBeVisible()
     expect(screen.getByText(/Overages: Never/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Refresh Usage' }))
-    await waitFor(() => expect(api.antigravity).toHaveBeenCalledWith({ action: 'usage' }))
+    await waitFor(() => expect(api.antigravity.mock.calls.filter(([input]) => input.action === 'usage')).toHaveLength(cached ? 1 : 2))
   })
   it.each(['copilot', 'antigravity'] as const)('does not run the generic provider check when %s settings mount', async (aiMode) => {
     useAthena.setState({ snapshot: { settings: { ...defaultSettings, aiMode }, state: 'idle' } as Snapshot })
@@ -66,6 +67,18 @@ describe('AI settings controls', () => {
     fireEvent.click(await screen.findByRole('option', { name: 'qwen2.5:3b · Ollama' }))
     await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith({ localAI: { ...defaultSettings.localAI, model: 'qwen2.5:3b' } }))
     expect(screen.queryByRole('tablist', { name: 'My Athena sections' })).not.toBeInTheDocument()
+  })
+  it('opens the official Claude usage page only on request and keeps subscription sign-in unavailable', async () => {
+    api.openExternalLink.mockResolvedValue({ ok: false, message: 'Browser unavailable.' })
+    render(<AISettings />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Add Account' }))
+    expect(api.openExternalLink).not.toHaveBeenCalled()
+    expect(screen.getByText(/personal Claude plans through Claude Code ACP in Athena.*choose another connected account/i)).toBeVisible()
+    expect(screen.queryByRole('button', { name: /sign in with claude/i })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open Claude Usage' }))
+    expect(api.openExternalLink).toHaveBeenCalledExactlyOnceWith({ url: 'https://claude.ai/settings/usage' })
+    expect(await screen.findByText('Browser unavailable.')).toBeVisible()
+    expect(api.activateAI).not.toHaveBeenCalled()
   })
   it('offers account management without changing the global provider', async () => {
     render(<AISettings />)

@@ -1,3 +1,4 @@
+import { chatComputerInstruction } from '../../../shared/applicationAutomation'
 import { createSearchRecovery, searchRecoveryGuidance } from './searchRecovery'
 import { ProjectGitService } from './projectGitService'
 import { ProjectEditorService } from './projectEditorService'
@@ -5,7 +6,7 @@ import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { createHash } from 'node:crypto'
-import { contextCommandSchema, MAX_ATTACHMENT_BYTES, modelCapabilities, type ContextResult } from '../../../shared/conversations'
+import { contextCommandSchema, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, modelCapabilities, type ContextResult } from '../../../shared/conversations'
 import type { ChatMessage } from '../../../shared/chat'
 import type { Conversation } from './conversationRepository'
 import type { ChatController } from './chatController'
@@ -146,6 +147,11 @@ export class ChatContextService {
   get git(): ProjectGitService { return this.gitService ??= new ProjectGitService(this.chat, this.workspaces, this.settings) }
   dispose(): void { this.gitService?.dispose() }
   private intelligence?: { service: ProjectIntelligence; scope: (model: string) => Promise<ProjectIndexScope> }
+  private chatComputer?: {
+    matches(session: Conversation, request: string): boolean
+    create(session: Conversation, request: string, id: string, signal: AbortSignal): ProjectTools | undefined
+  }
+  setChatComputerTools(adapter: NonNullable<ChatContextService['chatComputer']>) { this.chatComputer = adapter }
   private nativeActions?: (session: Conversation, userText: string, requestId: string, voiceOnly: boolean) => ProjectTools | undefined
   setNativeActions(factory: (session: Conversation, userText: string, requestId: string, voiceOnly: boolean) => ProjectTools | undefined): void { this.nativeActions = factory }
   voiceRegistryTools(request: string, requestId: string): ProjectTools | undefined {
@@ -308,7 +314,7 @@ export class ChatContextService {
     }
     const paths = await this.pickers.files()
     if (!this.allowed() || !this.chat.getSession(session.id)) throw new ChatError('File selection stopped: permission was disabled or the conversation was closed.')
-    if (paths.length + session.attachments.length > 8) throw new ChatError('Attach up to 8 files per message.')
+    if (paths.length + session.attachments.length > MAX_ATTACHMENTS) throw new ChatError(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
     const imported = []
     for (const path of paths) {
       if (!this.allowed()) throw new ChatError('Personal File Access was disabled. No file was read.')
@@ -340,8 +346,10 @@ export class ChatContextService {
     let effectiveModel = session.config.model
     const baseSettings = this.settings?.()
     if (voiceOnly && baseSettings && (!baseSettings.computerUse.enabled || !baseSettings.computerUse.voice)) return context
-    const requestSettings = baseSettings && session.config.accountRoute ? { ...baseSettings, aiMode: session.config.accountRoute.provider } : baseSettings
+    const boundProvider = session.config.accountRoute?.provider ?? (!voiceOnly ? this.chat.activeExecution()?.execution?.routing?.provider : undefined)
+    const requestSettings = baseSettings && boundProvider ? { ...baseSettings, aiMode: boundProvider } : baseSettings
     const thirdPartyCapabilities = requestSettings?.aiMode === 'third-party' ? await this.inferenceCapabilities?.(effectiveModel, session) : undefined
+    const thirdPartyReadOnly = requestSettings?.aiMode === 'third-party' && session.config.agentMode === 'read-only'
     const latestUser = [...messages].reverse().find((message) => message.role === 'user')
     const userText = latestUser?.content ?? ''
     // Direct CRUD is provider-independent. Keep the context lean for both
@@ -352,7 +360,9 @@ export class ChatContextService {
     // or the synthetic Resume Task handoff (which describes the 'current' state).
     const routingUser = voiceOnly ? latestUser : [...session.messages].reverse().find(message => message.role === 'user') ?? latestUser
     const routingText = routingUser?.content ?? userText
-    const searchRequested = !routingUser?.command && requiresWebSearch(routingText, requestSettings?.webAccess.automaticSearch ?? false)
+    const scopedDesktop = !voiceOnly && this.chatComputer?.matches(session, routingText)
+    const desktopRequest = !voiceOnly && (chatComputerInstruction(routingText) || scopedDesktop)
+    const searchRequested = !desktopRequest && !routingUser?.command && requiresWebSearch(routingText, requestSettings?.webAccess.automaticSearch ?? false)
     const requestIndex = session.messages.findIndex(message => message.id === routingUser?.id)
     const searchAttempts = session.messages.slice(Math.max(0, requestIndex + 1)).flatMap(message => message.execution?.taskCheckpoint?.searchAttempts ?? [])
     const uniqueAttempts = [...new Map(searchAttempts.map(attempt => [attempt.queryId, attempt])).values()]
@@ -364,7 +374,7 @@ export class ChatContextService {
     let openAISearchEvidenceText = ''
     let initialSearch: OpenAIWebSearchEvidence | undefined
     let voiceRealtimeTools: PreparedContext['projectTools']
-    if (!local?.active && requestSettings?.aiMode !== 'copilot' && requestSettings?.aiMode !== 'antigravity' && requestSettings?.webAccess.searchProvider === 'openai-built-in' && requestSettings.webAccess.webSearchEnabled && !requestSettings.strictOffline && this.resolveOpenAIWebSearch) {
+    if (!desktopRequest && !local?.active && requestSettings?.aiMode !== 'copilot' && requestSettings?.aiMode !== 'antigravity' && requestSettings?.webAccess.searchProvider === 'openai-built-in' && requestSettings.webAccess.webSearchEnabled && !requestSettings.strictOffline && this.resolveOpenAIWebSearch) {
       try {
         // Search identity and model come from the saved OpenAI API connection,
         // never from the chat provider's subscription/local model selection.
@@ -381,7 +391,8 @@ export class ChatContextService {
     // Compaction may omit older messages from the provider input, but must not
     // drop their capabilities or bypass file consent through a saved checkpoint.
     const approvedFiles = [...session.messages.filter((message) => message.role === 'user'), ...messages.filter((message) => message.role === 'user')].flatMap((message) => message.attachments ?? [])
-    if (approvedFiles.some((attachment) => attachment.origin !== 'paste') && !this.allowed()) throw new ChatError('Personal File Access is disabled. Enable it to reuse this conversation’s approved file context, or start a conversation without attachments.')
+    const attachmentsNeedFileAccess = approvedFiles.some(file => file.origin !== 'paste')
+    if (attachmentsNeedFileAccess && !this.allowed()) throw new ChatError('Personal File Access is disabled. Enable it to reuse this conversation’s approved file context, or start a conversation without attachments.')
     let remaining = transport === 'antigravity-acp' ? 120_000 : Math.min(capabilities.contextCharacters / 2, 32_000), imageBytes = 0
     const attachmentHashes = new Map<string, string>()
     const notices: string[] = []
@@ -432,14 +443,14 @@ export class ChatContextService {
         sessionId: session.id,
         searchRecovery: recoverSearch,
         model: effectiveModel,
-        openAISearch: openAIWebSearch?.apiKey && openAIWebSearch.model ? { apiKey: openAIWebSearch.apiKey, model: openAIWebSearch.model } : undefined,
+        openAISearch: !desktopRequest && openAIWebSearch?.apiKey && openAIWebSearch.model ? { apiKey: openAIWebSearch.apiKey, model: openAIWebSearch.model } : undefined,
         initialSearch,
         openAISearchPerformed,
         quietUnavailable: local?.active,
         localOnly: local?.active,
         openAIWebSearchNote: local?.active && requestSettings?.aiMode !== 'copilot' && requestSettings?.webAccess.searchProvider === 'openai-built-in' ? 'Local Athena does not send search requests through OpenAI. Select Brave Search for local web search, or use public page reading.' : undefined,
         allowBrowserAccess: !local?.active || Boolean(requestSettings?.automationPermissions.browserAccess),
-        settings: () => ({ webAccess: this.settings!().webAccess, strictOffline: this.settings!().strictOffline, aiMode: session.config.accountRoute?.provider ?? this.settings!().aiMode }),
+        settings: () => ({ webAccess: this.settings!().webAccess, strictOffline: this.settings!().strictOffline, aiMode: boundProvider ?? this.settings!().aiMode }),
         search: this.webSearch,
         webSources: context.webSources,
         active: () => this.chat.current().id === session.id && Boolean(this.chat.getSession(session.id)),
@@ -454,7 +465,7 @@ export class ChatContextService {
       else if (requestSettings?.aiMode !== 'antigravity' && !canUseTools && this.settings().webAccess.webSearchEnabled && !openAISearchEvidenceText) notices.push('The selected model does not have verified tool-calling support. Athena can retrieve search evidence before inference when you explicitly request a web search.')
     }
     const skippedImages: string[] = []
-    for (const attachment of files.slice(-8)) {
+    for (const attachment of files.slice(-MAX_ATTACHMENTS)) {
       if (signal.aborted) throw new ChatError('Cancelled.')
       // A model such as Copilot Auto may not advertise vision. An older image,
       // or one attached to this turn, must not block the text request in a
@@ -495,7 +506,7 @@ export class ChatContextService {
       const kept = skippedImages.length === 1 ? `Image “${skippedImages[0]}” was kept` : `${skippedImages.length} images were kept`
       notices.push(`${kept} in the conversation and not sent. ${model} has no verified vision support through the active transport. The text request continues.`)
     }
-    if (files.length > 8) notices.push('Only the most recent 8 attachments are included in this request.')
+    if (files.length > MAX_ATTACHMENTS) notices.push(`Only the most recent ${MAX_ATTACHMENTS} attachments are included in this request.`)
     // A conversation's first project is its active workspace. Never make tools
     // available for another chat's project or legacy secondary associations.
     const authorizedWorkspaces = session.workspaces.slice(0, 1).filter((entry) => this.workspaces.authorized(entry.id))
@@ -549,12 +560,23 @@ export class ChatContextService {
       if (!found.sources.length) notices.push('No matching project excerpts found. Search the project and attach specific files for more context.')
       notices.push('This model uses retrieval-only project context because function-calling support is not verified. Choose a tool-capable model for interactive exploration.')
     } else if (authorizedWorkspaces.length && local?.active) notices.push('Project files are not added to local model context because File Reading is disabled in Settings → AI → Automation Permissions.')
-    if (!voiceOnly && canUseTools && latestUser && /\b(?:image|picture|photo|paint|poster|illustrat|video|animate|gif|waterfall|artwork)/i.test(userText)) context.projectTools = combineTools(context.projectTools, this.chat.mediaTools(session, latestUser))
-    if (!voiceOnly && canUseTools && this.artifacts) context.projectTools = combineTools(context.projectTools, createArtifactTools(this.artifacts, () => this.allowed() && this.chat.current().id === session.id && Boolean(this.chat.getSession(session.id)), (name, input, requestSignal) => this.chat.beforeAction(name, input, requestSignal)))
+    if (!voiceOnly && !thirdPartyReadOnly && canUseTools && latestUser && /\b(?:image|picture|photo|paint|poster|illustrat|video|animate|gif|waterfall|artwork)/i.test(userText)) context.projectTools = combineTools(context.projectTools, this.chat.mediaTools(session, latestUser))
+    if (!voiceOnly && !thirdPartyReadOnly && canUseTools && this.artifacts) context.projectTools = combineTools(context.projectTools, createArtifactTools(this.artifacts, () => this.allowed() && this.chat.current().id === session.id && Boolean(this.chat.getSession(session.id)), (name, input, requestSignal) => this.chat.beforeAction(name, input, requestSignal)))
     if (files.some((file) => file.origin !== 'paste') || authorizedWorkspaces.length) { if (!this.allowed()) throw new ChatError('Personal File Access was disabled. No context was sent.'); if (signal.aborted) throw new ChatError('Cancelled.') }
     if (approvedFiles.some((file) => file.kind !== 'image') && canUseTools) {
-      context.projectTools = combineTools(context.projectTools, createApprovedFileTools(this.attachments, session.id, approvedFiles,
-        () => (this.allowed() || approvedFiles.every((file) => file.origin === 'paste')) && this.chat.current().id === session.id && this.chat.getSession(session.id) === session,
+      const attachmentIds = new Set(approvedFiles.map(file => file.id))
+      const assertAttachmentAccess = () => {
+        if (signal.aborted) throw new ChatError('Attachment reading was cancelled.')
+        // current() follows the executing turn, including when another chat is visible.
+        const owner = this.chat.current()
+        if (owner?.id !== session.id) throw new ChatError('The conversation that owns these attachments is no longer active for this task.')
+        if (attachmentsNeedFileAccess && !this.allowed()) throw new ChatError('Personal File Access was disabled. Enable it in Settings → Privacy to resume reading attached files.')
+        const sent = new Set(owner.messages.flatMap(message => message.role === 'user' ? (message.attachments ?? []).map(file => file.id) : []))
+        for (const id of attachmentIds) {
+          if (!sent.has(id)) throw new ChatError('An attachment is no longer in this conversation. Attach it again before resuming the task.')
+        }
+      }
+      context.projectTools = combineTools(context.projectTools, createApprovedFileTools(this.attachments, session.id, approvedFiles, assertAttachmentAccess,
         context.sources, session.config.contextSettings, (name, input, signal) => this.chat.beforeAction(name, input, signal)))
       notices.push('Approved attachment snapshots can be read on demand. Their original files and other folders are not accessible.')
     }
@@ -562,12 +584,12 @@ export class ChatContextService {
       const applicationTools = createApplicationTools(this.applications, () => this.chat.current().id === session.id, (name, input, signal) => this.chat.beforeAction(name, input, signal))
       context.projectTools = combineTools(context.projectTools, applicationTools)
     }
-    if (this.desktopActions?.isAllowed() && session.config.agentMode !== 'read-only' && canUseTools) {
+    if (!scopedDesktop && this.desktopActions?.isAllowed() && session.config.agentMode !== 'read-only' && canUseTools) {
       const project = authorizedWorkspaces[0]
       context.projectTools = combineTools(context.projectTools, this.desktopActions.create(this.chat, session.id,
         project ? { id: project.id, name: project.name, service: this.workspaces } : undefined))
     }
-    if (this.screenCapture?.isEnabled()) {
+    if (!scopedDesktop && this.screenCapture?.isEnabled()) {
       if (capabilities.vision && canUseTools) context.projectTools = combineTools(context.projectTools, this.screenCapture.create(this.chat, session.id))
       else if (!local?.active || /\b(?:my screen|the screen|screenshot|screen capture|what (?:do you|can you) see on (?:my|the) screen)\b/i.test(userText)) notices.push('Screen awareness requires a model with verified vision and function-calling support. No screen is captured with this model.')
     }
@@ -594,12 +616,18 @@ export class ChatContextService {
         context.projectTools = combineTools(context.projectTools, project.tools)
       }
     }
-    if (local?.active && this.nativeActions) {
+    if (scopedDesktop && !thirdPartyReadOnly) {
+      if (canUseTools) {
+        const scoped = this.chatComputer!.create(session, routingText, routingUser?.id ?? session.id, signal)
+        context.projectTools = combineTools(context.projectTools, scoped)
+      } else notices.push('The selected model has no verified computer-tool support.')
+    } else if ((local?.active || desktopRequest) && this.nativeActions && !thirdPartyReadOnly) {
       const request = [...messages].reverse().find(message => message.role === 'user')
       const native = this.nativeActions(session, userText, request?.id ?? session.id, voiceOnly)
-      if (native?.resolveDeterministicAction) context.resolveDeterministicAction = native.resolveDeterministicAction
-      if (native) log('automation.tool_registration', { stage: canUseTools ? 'advertised-to-local-model' : 'deterministic-only-model-tools-unsupported', actionCount: native.definitions.length, voiceOnly })
+      if (native?.resolveDeterministicAction && local?.active) context.resolveDeterministicAction = native.resolveDeterministicAction
+      if (native) log('automation.tool_registration', { stage: canUseTools ? 'advertised-to-selected-model' : 'deterministic-only-model-tools-unsupported', actionCount: native.definitions.length, voiceOnly })
       if (canUseTools && native) context.projectTools = combineTools(context.projectTools, native)
+      else if (desktopRequest) notices.push('This model does not have verified Athena computer-use tool support. It can only run deterministic computer actions Athena already recognizes.')
     }
     if (local?.active && context.projectTools) {
       context.projectTools = gateLocalTools(context.projectTools, () => this.settings?.()?.automationPermissions ?? { internalNavigation: true, conversationManagement: true, browserAccess: false, desktopApplicationControl: false, fileReading: false, fileModification: false, terminalExecution: false, externalMessageSubmission: false, destructiveOperations: false, projectManagement: false, gitOperations: false, browserInteraction: false, desktopUIInteraction: false, screenObservation: false })

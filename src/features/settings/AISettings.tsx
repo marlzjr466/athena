@@ -19,7 +19,7 @@ import { AutomationPermissionsSettings } from './AutomationPermissionsSettings'
 import { AntigravitySettings } from './AntigravitySettings'
 import { ProviderUsageDashboard } from './ProviderUsageDashboard'
 import { ThirdPartyInferenceSettings } from './ThirdPartyInferenceSettings'
-import { accountPreferenceKey, type AccountProvider, type UnifiedAccountCatalog } from '../../../shared/unifiedAccounts'
+import { accountPreferenceKey, claudeSubscriptionUnavailable, type AccountProvider, type UnifiedAccountCatalog } from '../../../shared/unifiedAccounts'
 
 const providers = [
   { mode: 'copilot', label: 'GitHub Copilot Subscription', detail: 'Use your eligible GitHub Copilot subscription.' },
@@ -40,7 +40,7 @@ async function loadAccountCatalog(refresh: boolean): Promise<UnifiedAccountCatal
   for (let attempt = 0; result.incomplete && attempt < 2; attempt += 1) {
     result = await desktop.getUnifiedAccounts({ refresh: true })
   }
-  savedAccountCatalog = result
+  if (!savedAccountCatalog || result.refreshedAt >= savedAccountCatalog.refreshedAt) savedAccountCatalog = result
   return result
 }
 
@@ -62,17 +62,20 @@ export function AISettings() {
   const [showAdd, setShowAdd] = useState(false)
   const [catalog, setCatalog] = useState<UnifiedAccountCatalog>(() => savedAccountCatalog ?? { accounts: [], refreshedAt: 0 })
   const [catalogLoading, setCatalogLoading] = useState(() => !savedAccountCatalog)
+  const [checkingCodex, setCheckingCodex] = useState(false)
   const [accountsRefreshing, setAccountsRefreshing] = useState(false)
   const accountRefreshCount = useRef(0)
+  const newestAccountRefresh = useRef(0)
   const catalogMounted = useRef(true)
   const [accountToggleBusy, setAccountToggleBusy] = useState<string | null>(null)
   const [accountToggleNotice, setAccountToggleNotice] = useState('')
   const refreshAccounts = async (refresh = false, firstVisit = false) => {
+    const request = ++newestAccountRefresh.current
     accountRefreshCount.current += 1
     setAccountsRefreshing(true)
     try {
       const result = firstVisit ? await loadAccountCatalogOnce() : await loadAccountCatalog(refresh)
-      if (catalogMounted.current) setCatalog(result)
+      if (catalogMounted.current && request === newestAccountRefresh.current) setCatalog(result)
     }
     catch { /* Existing account panels remain available. */ }
     finally {
@@ -80,6 +83,13 @@ export function AISettings() {
       accountRefreshCount.current -= 1
       if (catalogMounted.current) setAccountsRefreshing(accountRefreshCount.current > 0)
     }
+  }
+  const openClaudeUsage = async () => {
+    setAccountToggleNotice('')
+    try {
+      const result = await desktop.openExternalLink({ url: 'https://claude.ai/settings/usage' })
+      if (!result.ok) setAccountToggleNotice(result.message || 'Could not open Claude Usage in your browser.')
+    } catch { setAccountToggleNotice('Could not open Claude Usage in your browser.') }
   }
   const toggleAccount = async (account: UnifiedAccountCatalog['accounts'][number], enabled: boolean) => {
     const key = accountPreferenceKey(account.route)
@@ -104,8 +114,15 @@ export function AISettings() {
   }
   useEffect(() => {
     catalogMounted.current = true
-    if (!savedAccountCatalog) void refreshAccounts(true, true)
-    return () => { catalogMounted.current = false }
+    let lastCodexState = ''
+    const off = desktop.onCodexStatus?.(status => {
+      setCheckingCodex(status.phase === 'checking')
+      if (status.phase === 'checking') return
+      const state = JSON.stringify([status.phase, status.identity, status.version, status.models])
+      if (lastCodexState !== state) { lastCodexState = state; void refreshAccounts() }
+    })
+    void refreshAccounts(false, !savedAccountCatalog)
+    return () => { catalogMounted.current = false; off?.() }
   }, [])
   const [status, setStatus] = useState(emptyAIStatus)
   // Draft secrets are component-local, never part of Zustand or persisted renderer state.
@@ -140,17 +157,22 @@ export function AISettings() {
     } finally { if (live.current) setBusy(null) }
   }
   const editing = !status.hasKey || replacing
+  const visibleAccounts = catalog.accounts.filter(account => !account.legacyCodexRoute)
   const disabled = Boolean(busy) || !isDesktop
   return <div className="settings-page ai-settings">
     <div className="page-heading"><div><div className="eyebrow">YOUR WORKSPACE / ONLINE AI</div><h1>Connected AI accounts.</h1><p>Connect an account here, then choose any available model directly in the conversation composer. Floating Athena uses the model configured in My Athena.</p></div><span className="subtle-badge">ONLINE AI</span></div>
     <Section title="Connected Accounts" description="Models from connected accounts appear together in Chat Conversation. Subscription plan names appear only when an integration verifies them.">
       <div className="ai-actions"><button className="button primary" onClick={() => setShowAdd(value => !value)}>{showAdd ? 'Close account options' : 'Add Account'}</button><button className="button secondary" disabled={accountsRefreshing} onClick={() => void refreshAccounts(true)}><RefreshCw size={15}/> {accountsRefreshing ? 'Refreshing accounts…' : 'Refresh accounts and models'}</button></div>
-      {catalog.accounts.length ? <div className="connected-account-list">{catalog.accounts.map(account => { const key = accountPreferenceKey(account.route); const openAIAPI = account.route.provider === 'cloud' && account.route.accountId === 'openai-api'; const availableModels = account.models.filter(model => model.available).length; const modelCount = openAIAPI ? `${availableModels} GPT model${availableModels === 1 ? '' : 's'} available` : `${availableModels} available models`; return <div key={key} className={`connected-account-card ${account.enabled ? '' : 'is-disabled'}`}><button type="button" className="connected-account-details" onClick={() => setSelectedPanel(account.route.provider)} aria-label={`Manage ${account.name}`}><span className="connected-account-icon">{account.route.provider === 'copilot' ? <Github size={19}/> : account.route.provider === 'cloud' || account.route.provider === 'third-party' ? <Cloud size={19}/> : <Bot size={19}/>}</span><span><strong>{account.name}{account.plan ? ` (${account.plan})` : ''}</strong><small>{[account.identity, modelCount, account.lastVerifiedAt ? `Verified ${new Date(account.lastVerifiedAt).toLocaleString()}` : ''].filter(Boolean).join(' · ')}</small></span></button><div className="connected-account-actions"><span className={`ai-status ${account.state === 'connected' ? 'ai-active' : ''}`}>{account.state}</span><div className="connected-account-toggle"><Toggle checked={account.enabled} label={`Enable ${account.name}`} disabled={accountToggleBusy === key || !isDesktop} onChange={enabled => void toggleAccount(account, enabled)}/><small>{account.enabled ? 'ON' : 'OFF'}</small></div></div></div> })}</div> : <p className="card-description">{catalogLoading ? 'Loading connected accounts…' : 'No connected AI accounts found. Add one below to make its models available in chat.'}</p>}
+      {visibleAccounts.length ? <div className="connected-account-list">{visibleAccounts.map(account => { const key = accountPreferenceKey(account.route); const openAIAPI = account.route.provider === 'cloud' && account.route.accountId === 'openai-api'; const availableModels = account.models.filter(model => model.available).length; const modelCount = account.state === 'checking' ? 'Checking models…' : account.modelCatalog === 'stale' ? `${account.models.length} cached models · unverified` : account.modelCatalog === 'unavailable' ? 'Model catalog unavailable' : openAIAPI ? `${availableModels} GPT model${availableModels === 1 ? '' : 's'} available` : `${availableModels} available models`; return <div key={key} className={`connected-account-card ${account.enabled ? '' : 'is-disabled'}`}><button type="button" className="connected-account-details" onClick={() => setSelectedPanel(account.route.provider)} aria-label={`Manage ${account.name}`}><span className="connected-account-icon">{account.route.provider === 'copilot' ? <Github size={19}/> : account.route.provider === 'cloud' || account.route.provider === 'third-party' ? <Cloud size={19}/> : <Bot size={19}/>}</span><span><strong>{account.name}{account.plan ? ` (${account.plan})` : ''}</strong><small>{[account.identity, modelCount, account.modelCatalog && account.state !== 'connected' ? account.message : '', account.lastVerifiedAt ? `Verified ${new Date(account.lastVerifiedAt).toLocaleString()}` : ''].filter(Boolean).join(' · ')}</small></span></button><div className="connected-account-actions"><span className={`ai-status ${account.state === 'connected' ? 'ai-active' : ''}`}>{account.route.provider === 'subscription' && checkingCodex ? 'checking' : account.state}</span><div className="connected-account-toggle"><Toggle checked={account.enabled} label={`Enable ${account.name}`} disabled={accountToggleBusy === key || !isDesktop} onChange={enabled => void toggleAccount(account, enabled)}/><small>{account.enabled ? 'ON' : 'OFF'}</small></div></div></div> })}</div> : <p className="card-description">{catalogLoading ? 'Loading connected accounts…' : 'No connected AI accounts found. Add one below to make its models available in chat.'}</p>}
       {catalogLoading && catalog.accounts.length > 0 && <p className="connected-account-notice" role="status">Checking remaining accounts…</p>}
       {!catalogLoading && catalog.incomplete && <p className="connected-account-notice" role="status">Some account checks are still unavailable. Refresh accounts and models to try again.</p>}
       {!catalogLoading && !catalog.incomplete && !catalog.accounts.some(account => account.route.provider === 'subscription') && <p className="connected-account-notice" role="status">No ChatGPT Subscription account is saved in Athena. Choose Add Account → ChatGPT Subscription and finish sign-in; refreshing only reloads accounts already connected here.</p>}
       {accountToggleNotice && <p className="connected-account-notice" role="status">{accountToggleNotice}</p>}
-      {showAdd && <div className="ai-provider-cards" role="group" aria-label="Add AI account">{providers.map(provider => <button key={provider.mode} type="button" className={`ai-provider-card ${selectedPanel === provider.mode ? 'is-selected' : ''}`} onClick={() => { setSelectedPanel(provider.mode); setShowAdd(false) }}><strong>{provider.label}</strong><span>{provider.detail}</span></button>)}<div className="ai-provider-card" role="note"><strong>Claude Subscription</strong><span>Subscription sign-in is unavailable because Athena does not have Anthropic approval for third-party Claude plan access. Claude API remains available separately.</span></div></div>}
+      {showAdd && <div className="ai-provider-cards" role="group" aria-label="Add AI account">{providers.map(provider => <button key={provider.mode} type="button" className={`ai-provider-card ${selectedPanel === provider.mode ? 'is-selected' : ''}`} onClick={() => { setSelectedPanel(provider.mode); setShowAdd(false) }}><strong>{provider.label}</strong><span>{provider.detail}</span></button>)}<div className="ai-provider-card" role="note">
+        <strong>Claude Subscription</strong>
+        <span>{claudeSubscriptionUnavailable}</span>
+        <button type="button" className="button secondary" disabled={!isDesktop} onClick={() => void openClaudeUsage()}>Open Claude Usage</button>
+      </div></div>}
       <p className="card-description">Manage the selected account below. Existing conversations retain their history if an account is disconnected.</p>
     </Section>
     {selectedPanel === 'third-party' && <ThirdPartyInferenceSettings active />}

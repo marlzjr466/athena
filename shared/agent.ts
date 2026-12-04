@@ -1,3 +1,5 @@
+import { questionRecordSchema } from './codex'
+import { executionProviderSchema } from './unifiedAccounts'
 import { rememberedScopeSchema } from './permissions'
 import { z } from 'zod'
 import { contextUsageSchema, promptBudgetSchema } from './context'
@@ -12,17 +14,29 @@ export const reviewChunkSchema = z.object({ fileHash: z.string().regex(/^[a-f0-9
 export const changePreviewSchema = z.object({
   id: z.string(), path: z.string(), diff: z.string().max(60_000), status: z.enum(['proposed', 'applied', 'reverted', 'conflict']),
   operation: z.enum(['create', 'edit', 'patch', 'delete', 'rename', 'move', 'terminal']).optional(),
+  previousPath: z.string().max(2000).optional(),
   operationId: z.string().max(500).optional(), beforeHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), afterHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   conversationId: z.string().max(180).optional(), executionId: z.string().max(180).optional(), providerId: z.string().max(80).optional(),
   fileIdentity: z.string().max(512).optional(), completedAt: z.number().optional(), verified: z.boolean().optional(), revertible: z.boolean().optional(),
   reviewChunk: reviewChunkSchema.optional(),
 })
 export type ChangePreview = z.infer<typeof changePreviewSchema>
-export const activitySchema = z.object({ id: z.string(), tool: z.string(), label: z.string(), startedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['running', 'complete', 'error', 'cancelled']), summary: z.string().max(8000).optional(), fullOutput: z.string().max(70000).optional(), changes: z.array(changePreviewSchema).optional(), parentActivityId: z.string().optional(), subagent: subagentRunSchema.optional() })
+const commandActionSchema = z.enum(['read', 'listFiles', 'search', 'unknown'])
+export type CommandActionKind = z.infer<typeof commandActionSchema>
+const commandPartSchema = z.object({ kind: commandActionSchema, path: z.string().max(2000).optional(), query: z.string().max(500).optional() })
+export const activitySchema = z.object({
+  id: z.string(), tool: z.string(), label: z.string(), startedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['running', 'complete', 'error', 'cancelled']),
+  summary: z.string().max(8000).optional(), fullOutput: z.string().max(70000).optional(), changes: z.array(changePreviewSchema).optional(),
+  commandActions: z.array(commandActionSchema).max(4).optional(), commandParts: z.array(commandPartSchema).max(64).optional(),
+  targetPaths: z.array(z.string().max(2000)).max(24).optional(), rawCommand: z.string().max(16_000).optional(),
+  artifactId: z.string().optional(),
+  exitCode: z.number().int().nullable().optional(), durationMs: z.number().nonnegative().optional(),
+  parentActivityId: z.string().optional(), subagent: subagentRunSchema.optional(),
+})
 export type AgentActivity = z.infer<typeof activitySchema>
-export const timelineEventSchema = z.object({ id: z.string(), kind: z.enum(['started', 'text', 'activity', 'status']), createdAt: z.number(), text: z.string().max(48_000).optional(), activityId: z.string().optional() })
+export const timelineEventSchema = z.object({ id: z.string(), kind: z.enum(['started', 'text', 'activity', 'status', 'question', 'user-input']), question: questionRecordSchema.optional(), delivery: z.enum(['sending', 'accepted', 'queued', 'continued', 'unsent', 'unconfirmed']).optional(), choicePrompt: z.string().optional(), createdAt: z.number(), text: z.string().max(48_000).optional(), activityId: z.string().optional(), textItemId: z.string().optional() })
 export type TimelineEvent = z.infer<typeof timelineEventSchema>
-export const approvalSchema = z.object({ id: z.string(), title: z.string(), description: z.string(), changes: z.array(changePreviewSchema).optional(), rememberScope: rememberedScopeSchema.optional(), fullAccessEligible: z.boolean().optional() })
+export const approvalSchema = z.object({ id: z.string(), title: z.string(), description: z.string(), changes: z.array(changePreviewSchema).optional(), rememberScope: rememberedScopeSchema.optional(), nativeRememberLabel: z.string().max(300).optional(), fullAccessEligible: z.boolean().optional() })
 export type AgentApproval = z.infer<typeof approvalSchema>
 export const providerUsageSchema = z.object({ inputTokens: z.number().nonnegative(), cachedInputTokens: z.number().nonnegative().optional(), cacheCreationInputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative(), reasoningTokens: z.number().nonnegative().optional(), requestCount: z.number().int().nonnegative(), incompleteRequests: z.number().int().nonnegative().optional(), estimated: z.boolean(), updatedAt: z.number() })
 export type ProviderUsage = z.infer<typeof providerUsageSchema>
@@ -31,7 +45,22 @@ export const agentBudgetSummarySchema = z.object({ iterations: z.number().int().
 /** ChatGPT accounts are UUIDs. Copilot and Codex store a prefixed account key. Either form must load, or one saved turn hides the whole history. */
 export const executionAccountIdSchema = z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9:._@-]{0,179}$/)
 export const permissionDecisionSchema = z.object({ id: z.string().uuid(), title: z.string().max(300), decision: z.enum(['automatic', 'manual', 'rejected']), at: z.number(), workspaceId: z.string().uuid().optional() })
-export const executionSchema = z.object({ startedAt: z.number(), updatedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['working', 'waiting-auth', 'complete', 'error', 'cancelled']), accountId: executionAccountIdSchema.optional(), providerId: z.string().max(80).optional(), modelId: z.string().max(200).optional(), providerUsage: providerUsageSchema.optional(), activities: z.array(activitySchema).max(500), permissionDecisions: z.array(permissionDecisionSchema).max(1000).optional(), timeline: z.array(timelineEventSchema).max(1100).optional(), budgetNotice: z.string().max(2000).optional(), budgetSummary: agentBudgetSummarySchema.optional(), approval: approvalSchema.optional(), contextUsage: contextUsageSchema.optional(), promptBudget: promptBudgetSchema.optional(), recovery: recoveryStateSchema.optional(), streamPhase: streamPhaseSchema.optional(), streamDiagnostics: z.array(streamDiagnosticSchema).max(20).optional(), taskCheckpoint: taskCheckpointSchema.optional(), subagentRequirements: z.array(subagentRequirementSchema).max(12).optional() })
+const executionRoutingSchema = z.object({
+  conversationId: z.string().uuid(), provider: executionProviderSchema,
+  accountId: z.string().max(200).optional(), requestedModel: z.string().max(300).nullable(),
+  engine: z.enum(['codex-app-server', 'antigravity-acp', 'cursor-acp', 'athena-sandbox']),
+  effort: z.enum(['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+  access: agentModeSchema, workingDirectory: z.string().optional(),
+  toolPath: z.enum(['codex-native', 'antigravity-native', 'cursor-native', 'athena-tools']),
+  inferenceConfiguration: z.object({
+    name: z.string().max(80).optional(),
+    toolCalling: z.enum(['unverified', 'checking', 'verified', 'disabled', 'failed']),
+  }).optional(),
+  nativeSessionId: z.string().max(256).optional(), nativeMode: z.string().max(100).optional(),
+  cliVersion: z.string().max(100).optional(), effectiveModel: z.string().max(350).optional(), nativeEffort: z.string().max(120).optional(), sessionOperation: z.enum(['new', 'load','reuse']).optional(),
+  fallback: z.literal('none'),
+})
+export const executionSchema = z.object({ routing: executionRoutingSchema.optional(), startedAt: z.number(), updatedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['working', 'waiting-auth', 'complete', 'error', 'cancelled']), accountId: executionAccountIdSchema.optional(), providerId: z.string().max(80).optional(), modelId: z.string().max(200).optional(), providerUsage: providerUsageSchema.optional(), activities: z.array(activitySchema).max(500), permissionDecisions: z.array(permissionDecisionSchema).max(1000).optional(), timeline: z.array(timelineEventSchema).max(1100).optional(), budgetNotice: z.string().max(2000).optional(), budgetSummary: agentBudgetSummarySchema.optional(), approval: approvalSchema.optional(), contextUsage: contextUsageSchema.optional(), promptBudget: promptBudgetSchema.optional(), recovery: recoveryStateSchema.optional(), streamPhase: streamPhaseSchema.optional(), streamDiagnostics: z.array(streamDiagnosticSchema).max(20).optional(), taskCheckpoint: taskCheckpointSchema.optional(), subagentRequirements: z.array(subagentRequirementSchema).max(12).optional() })
 export type AgentExecution = z.infer<typeof executionSchema>
 export function elapsedLabel(start: number, end: number, live = false): string {
   const seconds = Math.max(0, Math.floor((end - start) / 1000)), minutes = Math.floor(seconds / 60)

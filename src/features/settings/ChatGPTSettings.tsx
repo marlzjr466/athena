@@ -20,7 +20,14 @@ export function ChatGPTSettings({ onAccountsChanged }: { onAccountsChanged?: () 
   const [checkingCodex, setCheckingCodex] = useState(false)
   const [notice, setNotice] = useState('')
   const [pendingLabel, setPendingLabel] = useState('')
-  useEffect(() => { let live = true; void Promise.all([desktop.getChatGPTStatus(), desktop.getCodexCLIStatus({ refresh: true })]).then(([value, codex]) => { if (live) { setStatus(value); setPendingLabel(value.pendingAccount?.label ?? ''); setCodexStatus(codex) } }).catch(() => { if (live) setNotice('Could not read ChatGPT or Codex connection status.') }); return () => { live = false } }, [])
+  const receiveCodex = (status: CodexCLIStatus) => setCodexStatus(previous => (previous.revision ?? 0) > (status.revision ?? 0) ? previous : status)
+  useEffect(() => {
+    let live = true
+    const off = desktop.onCodexStatus?.(receiveCodex)
+    void desktop.getChatGPTStatus().then(value => { if (live) { setStatus(value); setPendingLabel(value.pendingAccount?.label ?? '') } }).catch(() => { if (live) setNotice('Could not read the saved ChatGPT registrations.') })
+    void desktop.getCodexCLIStatus().then(value => { if (live) receiveCodex(value) }).catch(() => { if (live) setNotice('Could not read Codex connection status.') })
+    return () => { live = false; off?.() }
+  }, [])
   const run = async (operation: () => Promise<ChatGPTStatus>) => {
     if (busy) return
     setBusy(true); setNotice('')
@@ -48,20 +55,20 @@ export function ChatGPTSettings({ onAccountsChanged }: { onAccountsChanged?: () 
   const refreshCodex = async () => {
     if (checkingCodex) return
     setCheckingCodex(true)
-    try { const result = await desktop.getCodexCLIStatus({ refresh: true }); setCodexStatus(result); setNotice(result.message) }
+    try { receiveCodex(await desktop.getCodexCLIStatus({ refresh: true })) }
     catch { setNotice('Codex CLI status could not be refreshed.') }
     finally { setCheckingCodex(false) }
   }
   return <>
   <Section title="ChatGPT Subscription" description="Connect one ChatGPT account. Sign-in uses OpenAI’s official browser flow; Athena verifies the returned identity before saving the account. OAuth credentials remain in macOS Keychain and are never exposed to the renderer.">
-    <SettingRow title="Active account" description={active ? `${active.label}${active.email ? ` · ${active.email}` : ''}` : 'No ChatGPT account is selected. Choose an enabled, authorized account below.'}>
-      <span className={`ai-status ${active?.planEnabled && active.connected ? 'ai-active' : ''}`}>{active && !active.connected ? '○ Reconnect required' : active?.planEnabled ? '● In use' : '○ Not selected'}</span>
+    <SettingRow title="Saved active account" description={active ? `${active.label}${active.email ? ` · ${active.email}` : ''}` : 'No Athena ChatGPT registration is selected. The runtime sign-in is shown below.'}>
+      <span className="ai-status">{active && !active.connected ? '○ Reconnect required' : active ? 'Selected' : 'Not selected'}</span>
     </SettingRow>
     {active && <p className="card-description">Request account reference: {active.id.slice(0, 8)}. Conversation model: {chat.snapshot.config?.model ?? 'account default'}; account default: {active.model ?? 'not selected'}. An existing conversation keeps its own model. Workspace access is bound to this OAuth registration; Athena does not infer a workspace from your email or report a remaining-quota percentage.</p>}
 
     <SettingRow title="Execution engine" description="All ChatGPT subscription conversations use native Codex threads, tools, sandboxing, approvals, and context management. Historical Athena messages are preserved without replaying old tasks."><span>Codex App Server</span></SettingRow>
-    <SettingRow title="Codex CLI status" description={codexStatus.authenticated ? `${codexStatus.version ?? 'Version unknown'} · ${codexStatus.identity ?? 'Account identity unavailable'} · ${codexStatus.models.length} models. This is a separate signed-in Codex connection; Athena never reads or copies its credential files.` : codexStatus.message}>
-      <button className="button secondary" disabled={checkingCodex || chatBusy} onClick={() => void desktop.codexCommand({action:'login'}).then(r=>setNotice(r.message ?? 'Sign-in opened.')).catch(()=>setNotice('Could not start Codex sign-in.'))}>Sign in to Codex</button><button className="button secondary" disabled={checkingCodex} onClick={() => void refreshCodex()}>{checkingCodex ? 'Checking…' : 'Refresh Codex status'}</button>
+    <SettingRow title="Codex CLI status" description={codexStatus.modelCatalog === 'verified' ? `${codexStatus.version} · ${codexStatus.identity} · ${codexStatus.models.length} verified models. ${codexStatus.message}` : codexStatus.message}>
+      <button className="button secondary" disabled={checkingCodex || chatBusy || codexStatus.phase === 'checking'} onClick={() => void desktop.codexCommand({action:'login'}).then(r=>setNotice(r.message ?? 'Sign-in opened.')).catch(error=>setNotice(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : 'Could not start Codex sign-in.'))}>Sign in to Codex</button><button className="button secondary" disabled={checkingCodex || codexStatus.phase === 'checking'} onClick={() => void refreshCodex()}>{checkingCodex || codexStatus.phase === 'checking' ? 'Checking…' : 'Refresh Codex status'}</button>
     </SettingRow>
     {codingBackend === 'codex-cli' && <p className="card-description">Codex usage is enforced by OpenAI. Athena displays the CLI model catalog, not a guaranteed entitlement or fabricated remaining-usage estimate. Provider limits may still apply. Codex owns native tools and sub-agents. Local CLI configuration, project instructions, and skills apply. Athena forwards approval requests without overriding your decision. No API-key fallback is used.</p>}
 

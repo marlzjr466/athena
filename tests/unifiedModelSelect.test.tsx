@@ -37,7 +37,8 @@ describe('unified model selector', () => {
   it('supports keyboard selection, Escape, disabled models, and an empty search state', () => {
     const choose = vi.fn()
     render(<UnifiedModelSelect catalog={catalog} onChange={choose} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation model' }))
+    const trigger = screen.getByRole('button', { name: 'Conversation model' })
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
     const search = screen.getByRole('textbox', { name: 'Search models' })
     expect(search).toHaveFocus()
     fireEvent.change(search, { target: { value: 'qwen' } })
@@ -50,6 +51,7 @@ describe('unified model selector', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Conversation model' }))
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search models' }), { key: 'Escape' })
     expect(screen.queryByRole('textbox', { name: 'Search models' })).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
   })
   it('omits disabled accounts from provider groups and search without affecting other profiles', () => {
     const choose = vi.fn()

@@ -47,12 +47,32 @@ describe('Copilot authentication boundaries',()=>{
 describe('Copilot provider uses Athena tools',()=>{
   const fixture=()=>{
     let listener: (event: {type:string;data:Record<string,unknown>})=>void=()=>{}
-    const session={on:vi.fn(fn=>{listener=fn;return ()=>{}}),sendAndWait:vi.fn(async(_prompt?:string,_timeout?:number)=>{listener({type:'assistant.message_delta',data:{deltaContent:'Hello'}})}),abort:vi.fn(async()=>{}),disconnect:vi.fn(async()=>{})}
+    const session={send:vi.fn(async () => 'steering-receipt'),on:vi.fn(fn=>{listener=fn;return ()=>{}}),sendAndWait:vi.fn(async(_prompt?:string,_timeout?:number)=>{listener({type:'assistant.message_delta',data:{deltaContent:'Hello'}})}),abort:vi.fn(async()=>{}),disconnect:vi.fn(async()=>{})}
     const createSession=vi.fn(async(_config:Record<string,unknown>)=>session)
     const service={beginRequest:()=>()=>{},active:async()=>({client:{createSession},account:{id:'oauth:alice'},models:[mock.model]} )} as unknown as CopilotService
-    return {provider:new CopilotProvider(service,'official-model','oauth:alice'),session,createSession}
+    return {provider:new CopilotProvider(service,'official-model','oauth:alice'),session,createSession,emit:(type:string,data:Record<string,unknown>) => listener({type,data})}
   }
   it('streams once, disables native/MCP tools, and disposes session',async()=>{const f=fixture();const chunks=[];for await(const c of f.provider.streamMessage([]))chunks.push(c);expect(chunks).toEqual([{type:'text',text:'Hello'},{type:'done'}]);expect(f.createSession.mock.calls[0][0]).toMatchObject({availableTools:[],excludedTools:['builtin:*','mcp:*'],enableSkills:false,enableFileHooks:false,enableConfigDiscovery:false,includedBuiltinSkills:[]});expect(f.session.disconnect).toHaveBeenCalledOnce()})
+  it('answers Copilot ask_user and steers the existing SDK session with its own input API',async()=>{
+    const f=fixture()
+    let finish!: () => void
+    f.session.sendAndWait.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const host = {ready:vi.fn(),question:vi.fn(async () => ({answer:{answers:['Amber']}})),resolved:vi.fn()}
+    const run = (async () => { for await (const _ of f.provider.streamMessage([],{turnInput:host})) {} })()
+    await vi.waitFor(() => expect(host.ready).toHaveBeenCalledOnce())
+    const config = f.createSession.mock.calls[0][0]
+    expect(config.availableTools).toEqual(['builtin:ask_user'])
+    const ask = config.onUserInputRequest as (params: {question:string;choices:string[]}) => Promise<unknown>
+    f.emit('user_input.requested',{question:'Which label?',requestId:'sdk-question'})
+    expect(await ask({question:'Which label?',choices:['Amber','Indigo']})).toEqual({answer:'Amber',wasFreeform:false})
+    f.emit('user_input.completed',{requestId:'sdk-question'})
+    expect(host.resolved).toHaveBeenCalledOnce()
+    await host.ready.mock.calls[0][0]('Also use cobalt')
+    expect(f.session.send).toHaveBeenCalledWith({prompt:'Also use cobalt',mode:'immediate'})
+    expect(f.session.sendAndWait).toHaveBeenCalledOnce()
+    expect(f.session.abort).not.toHaveBeenCalled()
+    finish(); await run
+  })
   it('keeps tool access in existing executor',async()=>{const f=fixture();const execute=vi.fn(async()=> 'authorized result');const assertAccess=vi.fn();for await(const _ of f.provider.streamMessage([],{context:{attachments:[],repositoryText:'',sources:[],projectTools:{definitions:[{name:'read_file',description:'read',parameters:{type:'object'}}],assertAccess,execute}}})){};const config=f.createSession.mock.calls[0][0] as {tools:{handler:(a:unknown)=>Promise<unknown>}[];onPermissionRequest:()=>unknown};await config.tools[0].handler({path:'file'});expect(assertAccess).toHaveBeenCalledOnce();expect(execute).toHaveBeenCalledWith('read_file',{path:'file'},expect.any(AbortSignal));expect(config.onPermissionRequest()).toEqual({kind:'denied-interactively-by-user'})})
   it('rejects unsupported effort before sending',async()=>{const f=fixture();await expect(async()=>{for await(const _ of f.provider.streamMessage([],{effort:'xhigh'})){} }).rejects.toThrow('reasoning effort');expect(f.createSession).not.toHaveBeenCalled()})
   it('cancellation never sends a prompt',async()=>{const f=fixture();const abort=new AbortController();abort.abort();await expect(async()=>{for await(const _ of f.provider.streamMessage([],{signal:abort.signal})){} }).rejects.toThrow();expect(f.session.sendAndWait).not.toHaveBeenCalled()})

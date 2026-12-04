@@ -1,11 +1,12 @@
 import type { ReasoningEffort } from '../../../shared/conversations'
+import { antigravityModes } from '../../../shared/antigravity'
 import { resolveReasoningEfforts } from '../../../shared/modelCapabilities'
 import type { AIStatus } from '../../../shared/ai'
 import { openAIAPIGptModels, isAvailableOpenAIAPIGptModel } from '../../../shared/modelCatalog'
 import { useChat } from '../../store/chatStore'
 import { CustomSelect } from '../../components/ui/CustomSelect'
 import { agentModes, type AgentMode } from '../../../shared/agent'
-import { cursorModelDisplayLabel, cursorModelVariant, cursorSelectableModels } from '../../../shared/cursor'
+import { cursorModelDisplayLabel, cursorSelectableModels } from '../../../shared/cursor'
 import { CursorModelSelect } from './CursorModelSelect'
 import { CursorConfiguredModelSelect } from './CursorConfiguredModelSelect'
 import { desktop } from '../../services/desktop'
@@ -18,26 +19,12 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
   const [changingMode, setChangingMode] = useState(false)
   const settings = snapshot.config
   const nativeCodex = settings?.accountRoute ? settings.accountRoute.provider === 'subscription' : config.provider === 'Codex CLI'
+  const nativeCursor = settings?.accountRoute ? settings.accountRoute.provider === 'cursor' : config.provider === 'Cursor Subscription'
   const allCursorModels = config.provider === 'Cursor Subscription'
     ? cursorSelectableModels(config.models.map((id) => ({ id, label: config.modelLabels?.[id] ?? id })), config.modelCatalogAvailable !== false)
     : []
-  // The CLI catalog can contain models that ACP exposes for text-only use. The
-  // composer is an agent surface, so only models whose complete Athena path
-  // verifies tool calling are offered here. Keep the full catalog in status for
-  // diagnostics and provider refreshes; this is presentation/execution gating.
-  const cursorModels = allCursorModels.filter((model) => {
-    const capabilities = config.modelCapabilities?.[model.id]
-    return !config.modelCapabilities || capabilities?.includes('tool-calling') === true || model.id === 'cursor-managed'
-  })
-  const supportedCursorConfigurations = config.cursorModelConfigurations?.filter((configuration) => {
-    if (!config.modelCapabilities) return true
-    const configurationBase = configuration.id.replace(/^cursor-/i, '').toLowerCase()
-    return allCursorModels.some((model) => {
-      const variant = cursorModelVariant(model.id)
-      const base = (variant?.baseId ?? model.id).replace(/^cursor-/i, '').toLowerCase()
-      return base === configurationBase && (config.modelCapabilities?.[model.id]?.includes('tool-calling') === true)
-    })
-  }) ?? []
+  const cursorModels = allCursorModels
+  const supportedCursorConfigurations = config.cursorModelConfigurations ?? []
   // Routed conversations retain the legacy `provider: OpenAI` conversation
   // field. The selected account route is authoritative for provider-specific
   // catalog rules, so GPT-only filtering must apply only to the OpenAI API
@@ -61,8 +48,13 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
     const model = config.model && models.includes(config.model) ? config.model : models[0]
     if (model && settings?.model !== model) void command({ action: 'configure-model', id: snapshot.sessionId, model })
   }, [command, config.active, config.inferenceProfile, config.model, executionStatus, models, pending, settings?.accountRoute, settings?.model, snapshot.phase, snapshot.sessionId])
+  const antigravity = settings?.accountRoute ? settings.accountRoute.provider === 'antigravity' : config.provider === 'Google Antigravity Subscription'
   const changeMode = async (mode: AgentMode) => {
     if (!snapshot.sessionId) return
+    if (antigravity) {
+      if (antigravityModes[mode]) await command({ action: 'agent-mode', id: snapshot.sessionId, mode })
+      return
+    }
     if (nativeCodex) {
       if (mode === settings?.agentMode && (mode !== 'full-access' || settings.codexFullAccessConfirmed)) return
       const confirm = mode === 'full-access' && !settings?.codexFullAccessConfirmed
@@ -84,7 +76,7 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
       if (!access) throw new Error('Could not verify the current filesystem scope. Open Permissions and try again.')
       const switchToProjectOnly = access.active && access.mode !== 'project-only'
       const needsConfirmation = settings?.fullAccessWorkspaceId !== workspaceId
-      if ((needsConfirmation || switchToProjectOnly) && !window.confirm(`Enable Full Access for this conversation and project? ${config.provider === 'Google Antigravity Subscription' ? 'Athena will automatically approve every native Antigravity ACP tool request, including commands that may use host resources or network access. Antigravity starts with its terminal sandbox enabled, but an approved request may run outside that sandbox. Operating-system restrictions still apply.' : 'Athena may automatically modify or overwrite files, delete files, execute terminal commands, install dependencies, change project configuration, and perform other authorized operations. Project boundaries and system permissions still apply.'}${switchToProjectOnly ? ' This will switch the current provider from Full Mac Access to Project Only, including its other conversations. You can restore Full Mac Access in Settings → Permissions.' : ''}`)) return
+      if ((needsConfirmation || switchToProjectOnly) && !window.confirm(`Enable Full Access for this conversation and project? Athena may automatically modify or overwrite files, delete files, execute terminal commands, install dependencies, change project configuration, and perform other authorized operations. Project boundaries and system permissions still apply.${switchToProjectOnly ? ' This will switch the current provider from Full Mac Access to Project Only, including its other conversations. You can restore Full Mac Access in Settings → Permissions.' : ''}`)) return
       if (switchToProjectOnly) {
         const result = await desktop.setFilesystemAccess({ mode: 'project-only' })
         if (!result.ok) { useChat.setState({ issue: result.message || 'Could not switch to Project Only.' }); return }
@@ -94,7 +86,6 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
     finally { setChangingMode(false) }
   }
   const names: Record<ReasoningEffort, string> = { auto: 'Auto', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' }
-  const antigravity = config.provider === 'Google Antigravity Subscription'
   const modelOptions = [...(settings?.model && !models.includes(settings.model) && config.provider !== 'Cursor Subscription' ? [{ value: settings.model, label: antigravity || openAIAPI ? `${settings.model} · unavailable; choose a model` : `${settings.model} · saved`, disabled: true }] : []), ...models.map((model) => ({ value: model, label: config.modelLabels?.[model] ?? model }))]
   // ACP validates the persisted conversation model. Never display another
   // model as selected until the user has actually changed the conversation.
@@ -103,13 +94,14 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
     ? settings?.model ?? ''
     : settings?.model && models.includes(settings.model) ? settings.model : config.model && models.includes(config.model) ? config.model : models[0] ?? ''
   const routedModel = routedAccount?.models.find(model => model.id === settings?.model || Object.values(model.effortModelIds ?? {}).includes(settings?.model ?? '') || Object.values(model.fastModelIds ?? {}).some(pair => pair.enabled === settings?.model || pair.disabled === settings?.model))
-  const discoveredEfforts = routedModel?.efforts ?? (settings?.accountRoute ? undefined : config.modelEfforts?.[selectedModel])
+  const discoveredEfforts = routedModel?.efforts ?? (!settings?.accountRoute || antigravity && config.provider === 'Google Antigravity Subscription' ? config.modelEfforts?.[selectedModel] : undefined)
   const capabilityProvider = settings?.accountRoute?.provider ?? (config.provider === 'OpenAI' ? 'cloud' : config.provider === 'ChatGPT Subscription' ? 'subscription' : config.provider === 'Claude API' ? 'claude-api' : undefined)
-  const resolvedEfforts = (settings?.accountRoute ? settings.accountRoute.provider === 'third-party' : Boolean(config.inferenceProfile))
+  const resolvedEfforts = nativeCursor || antigravity || (settings?.accountRoute ? settings.accountRoute.provider === 'third-party' : Boolean(config.inferenceProfile))
     ? discoveredEfforts
     : resolveReasoningEfforts(capabilityProvider, settings?.model ?? selectedModel, discoveredEfforts)
-  const supportedEfforts = resolvedEfforts ?? []
-  const supportsReasoning = !unavailableOpenAIAPIModel && supportedEfforts.some(effort => effort !== 'auto')
+  const supportedEfforts: ReasoningEffort[] = resolvedEfforts ?? (antigravity ? ['auto'] : [])
+  const missingAcpEffort = antigravity && !!settings?.effort && !supportedEfforts.includes(settings.effort)
+  const supportsReasoning = !unavailableOpenAIAPIModel && (supportedEfforts.some(effort => effort !== 'auto') || missingAcpEffort)
   const configuredEffortDefault = routedModel?.effortDefault ?? (settings?.accountRoute ? undefined : config.modelEffortDefaults?.[selectedModel])
   const effortLabel = (effort: ReasoningEffort) => effort === 'auto' && configuredEffortDefault
     ? `Auto · ${names[configuredEffortDefault]} ${config.inferenceProfile ? 'configured' : 'runtime'} default`
@@ -122,13 +114,23 @@ export function ConversationControls({ config, catalog }: { config: AIStatus; ca
   const cursorFastVariants = settings?.accountRoute?.provider === 'cursor' ? routedModel?.fastModelIds?.[selectedEffort] : undefined
   const cursorFastEnabled = Boolean(cursorFastVariants && settings?.model === cursorFastVariants.enabled)
   const effortOptions = [
-    ...(config.provider === 'Google Antigravity Subscription' && !supportedEfforts.includes(selectedEffort)
+    ...(missingAcpEffort
       ? [{ value: selectedEffort, label: `${names[selectedEffort]} · unavailable for this model`, disabled: true }]
       : []),
     ...supportedEfforts.map((effort) => ({ value: effort, label: effortLabel(effort) })),
   ]
+  const supportedAccess = routedAccount?.antigravityAccessModes ?? config.antigravityAccessModes
+  const acpAccess = Object.entries(agentModes).map(([value, label]) => {
+    const mode = value as AgentMode
+    const supported = Boolean(antigravityModes[mode] && (supportedAccess?.includes(mode) ?? mode === 'ask'))
+    return { value, label: supported ? label : label + ' · unavailable', disabled: !supported,
+      description: supported ? 'Antigravity session mode ' + antigravityModes[mode] : 'Unavailable in this Antigravity session' }
+  })
   return <div className="conversation-access-controls"><div className="conversation-selectors">
-    {(!!snapshot.workspaces?.length || nativeCodex) && <CustomSelect ariaLabel="Coding agent permissions" value={settings?.agentMode ?? 'ask'} disabled={permissionsDisabled} options={Object.entries(agentModes).filter(([value]) => value !== 'full-access' || workspaceId || nativeCodex).map(([value, label]) => ({ value, label: nativeCodex && value === 'full-access' && settings?.agentMode === value ? !settings.codexFullAccessConfirmed ? `${label} · confirmation required` : snapshot.codexAccess?.status === 'rejected' && snapshot.codexAccess.mode === value ? `${label} · blocked` : snapshot.codexAccess?.status !== 'verified' || snapshot.codexAccess.mode !== value ? `${label} · next turn` : label : label, ...(value === 'full-access' ? { description: nativeCodex ? 'Codex unrestricted execution without approval prompts. OS and organization restrictions still apply.' : config.provider === 'Google Antigravity Subscription' ? 'Automatically approve Antigravity tool requests for this conversation.' : 'Automatically allow permission-controlled operations without asking for confirmation.' } : {}) }))} onChange={(mode) => void changeMode(mode as AgentMode)} menuPlacement="up" className={`conversation-access-selector ${settings?.agentMode === 'full-access' && (!nativeCodex || (snapshot.codexAccess?.status === 'verified' && snapshot.codexAccess.mode === 'full-access')) ? 'full-access-active' : ''}`} />}
+     {nativeCursor && <CustomSelect ariaLabel="Coding agent permissions" value={settings?.cursorMode ?? (settings?.agentMode === 'read-only' ? 'ask' : !settings?.agentMode || settings.agentMode === 'ask' ? 'agent' : '')}
+      disabled={permissionsDisabled} options={[{value:'agent',label:'Agent · ask before changes'},{value:'plan',label:'Plan'},{value:'ask',label:'Ask · read only'}]}
+      onChange={mode => { if (snapshot.sessionId && (mode === 'agent' || mode === 'plan' || mode === 'ask')) void command({action:'cursor-mode',id:snapshot.sessionId,mode}) }} menuPlacement="up" className="conversation-access-selector" />}
+    {!nativeCursor && (!!snapshot.workspaces?.length || nativeCodex || antigravity) && <CustomSelect ariaLabel="Coding agent permissions" value={settings?.agentMode ?? 'ask'} disabled={permissionsDisabled} options={antigravity ? acpAccess : Object.entries(agentModes).filter(([value]) => value !== 'full-access' || workspaceId || nativeCodex).map(([value, label]) => ({ value, label: nativeCodex && value === 'full-access' && settings?.agentMode === value ? !settings.codexFullAccessConfirmed ? `${label} · confirmation required` : snapshot.codexAccess?.status === 'rejected' && snapshot.codexAccess.mode === value ? `${label} · blocked` : snapshot.codexAccess?.status !== 'verified' || snapshot.codexAccess.mode !== value ? `${label} · next turn` : label : label, ...(value === 'full-access' ? { description: nativeCodex ? 'Codex unrestricted execution without approval prompts. OS and organization restrictions still apply.' : 'Automatically allow permission-controlled operations without asking for confirmation.' } : {}) }))} onChange={(mode) => void changeMode(mode as AgentMode)} menuPlacement="up" className={`conversation-access-selector ${settings?.agentMode === 'full-access' && !antigravity && (!nativeCodex || (snapshot.codexAccess?.status === 'verified' && snapshot.codexAccess.mode === 'full-access')) ? 'full-access-active' : ''}`} />}
     {catalog ? <UnifiedModelSelect catalog={catalog} value={settings?.accountRoute && settings.model ? { ...settings.accountRoute, model: settings.model } : undefined} disabled={disabled} onChange={selection => { if (snapshot.sessionId) void command({ action: 'select-account-model', id: snapshot.sessionId, route: { provider: selection.provider, accountId: selection.accountId }, model: selection.model }) }} /> : config.provider === 'Cursor Subscription'
       ? supportedCursorConfigurations.length ? <CursorConfiguredModelSelect value={cursorModelId} models={cursorModels} configurations={supportedCursorConfigurations}
         pending={Boolean(settings?.cursorPendingModel)} disabled={disabled}

@@ -339,6 +339,7 @@ describe('isolated child executions through the shared agent', () => {
       await call(tools, signal, 'wait_subagents', { ids: [worker.id] })
     }, { settings: { coldReadSelection: selection, coldReadEffort: 'max', contextTokens: 512000 }, childProvider: config => ({
       modelId: config.model!, contextLimits: { contextWindow: 1050000, source: 'reported' }, testConnection: async () => true,
+      inferenceConfiguration: { name:'Explicit gateway', toolCalling:'verified' }, verifyProjectTools:async () => {},
       async *streamMessage(messages, options = {}) {
         expect(config.accountRoute).toEqual({ provider: 'third-party', accountId: 'explicit-gateway' })
         expect(config.effort).toBe('max'); expect(options.requestContextBudget).toBe(512000)
