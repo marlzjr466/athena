@@ -12,10 +12,10 @@ export function internalTarget(action:string,input:Record<string,unknown>):strin
   }
   return selector[action]
 }
-export async function internalBounds(window:BrowserWindow,selector:string):Promise<DesktopRect|undefined> {
-  if(window.isDestroyed() || !window.isFocused() || !window.isVisible() || window.isMinimized())return
+export async function internalBounds(window:BrowserWindow,selector:string,covered=false):Promise<DesktopRect|undefined> {
+  if(window.isDestroyed() || !covered && !window.isFocused() || !window.isVisible() || window.isMinimized())return
   const rect=await window.webContents.executeJavaScript('('+visibleRect.toString()+')('+JSON.stringify(selector)+')')
-  if(!rect || window.isDestroyed() || !window.isFocused())return
+  if(!rect || window.isDestroyed() || !covered && !window.isFocused() || !window.isVisible() || window.isMinimized())return
   const origin=window.getContentBounds(),z=window.webContents.getZoomFactor()
   return {x:origin.x+rect.x*z,y:origin.y+rect.y*z,width:rect.width*z,height:rect.height*z}
 }

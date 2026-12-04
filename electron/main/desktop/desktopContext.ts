@@ -78,8 +78,9 @@ export class DesktopContext {
     if(available.length>1)throw new ChatError('Which browser window should I use? Say Chrome, Edge, Safari, or Firefox.')
     return available[0]
   }
-  async observe(app:BrowserApp, signal:AbortSignal) {
-    return workspaceStateSchema.parse(await this.invoke(app,{operation:'observe',tabs:true,details:true},signal))
+  async observe(app:BrowserApp, signal:AbortSignal, target?:{pid:number;window:string;tab:string}) {
+    const pin=target && {pid:target.pid,window:target.window,tab:target.tab}
+    return workspaceStateSchema.parse(await this.invoke(app,{operation:'observe',tabs:true,details:true,...pin},signal))
   }
   remember(app:BrowserApp){this.lastBrowser={app,at:Date.now()}}
   clear(){this.lastBrowser=undefined}

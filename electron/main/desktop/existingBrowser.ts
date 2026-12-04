@@ -1,9 +1,15 @@
+import { normalizeMediaIntent, sensitiveComputerControl } from '../../../shared/desktopIntent'
 import { chromium, type Browser, type Page, type CDPSession } from 'playwright-core'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { APPLICATIONS, type AccessibleElement, type DesktopRect } from '../../../shared/desktopActions'
 import type { NativePageRequest, NativePageResult } from './desktopPlatform'
 import type { VoiceBrowserAction } from '../../../shared/voiceBrowser'
+import { realtimeTools } from '../../../shared/realtimeVoice'
+import { realtimeBrowserIntent, requestsBackgroundOnly } from '../../../shared/realtimeBrowserIntent'
+import type { ChromiumTabRequest } from './chromiumTabEvents'
+import type { CoveredAuthorize } from './coveredWindow'
+import type { AutomationPreview } from './automationPreview'
 import { ChatError } from '../ai/AIProvider'
 import { ObservationRequired } from './observationRequired'
 import { browserActionScript, uniqueObservedButton } from './voiceBrowserDOM'
@@ -12,9 +18,12 @@ import { BrowserFocusRequired,chooseWindow, windowRequest, workspaceResultSchema
 
 type Settings = { reuseBrowserWindows:boolean; browserDebugPort:number; pauseOnConflict:boolean }
 type BackgroundScope={app:BrowserApp;pid:number;window:string;capture:string;tab:string;url:string;document?:string}
+export type ProjectBrowserTab=Pick<BackgroundScope,'app'|'pid'|'window'|'tab'|'url'> & {capture?:string;historyURL?:string;allowed:()=>boolean}
 type BackgroundPin=BackgroundScope & {pending?:boolean;cdp?:{page:Page;target:string;window:number;port:number}}
 interface BrowserServices {
+  chromeTab?(request:ChromiumTabRequest,signal:AbortSignal):Promise<{window:string;tab:string;url:string;issued:boolean}>
   backgroundOwner?():string|undefined
+  requireBackground?():boolean
   expectedSelection?():{app:BrowserApp;pid:number;window:string;tab:string}|undefined
   allowBackground?(scope:BackgroundScope):boolean
   handsFreeSearch?():boolean
@@ -24,6 +33,7 @@ interface BrowserServices {
   mark?(target:import('./interactionOverlay').InteractionTarget,signal:AbortSignal):Promise<import('./interactionOverlay').InteractionHandle>
   feedback?():import('./voiceBrowserDOM').BrowserFeedback
   settings():Settings
+  canSelectFile?():boolean
   canDiscover?():boolean
   requireExisting?():boolean
   defaultBrowser():BrowserApp|undefined
@@ -31,14 +41,46 @@ interface BrowserServices {
   launch(app:BrowserApp,signal:AbortSignal):Promise<{ok:boolean;message:string}>
   onOtherDisplay(current:WorkspaceWindow, candidate:WorkspaceWindow):boolean
   confirm(message:string):Promise<boolean>
-  publicURL(url:string):Promise<boolean>
+  publicURL(url:string, selected?:Pick<BackgroundScope,'app'|'pid'|'window'|'tab'|'url'>):Promise<boolean>
   nativePage?(app:BrowserApp,request:NativePageRequest,signal:AbortSignal):Promise<NativePageResult>
+  routineControl?(target:Pick<BackgroundScope,'app'|'pid'|'window'|'tab'|'url'>):boolean
+  nativeScopedVideo?():boolean
+  allowSelectedPage?(scope:{app:BrowserApp;pid:number;window:string;tab:string;url:string}):boolean
   allowSearch?(scope:{app:BrowserApp;pid:number;window:string;tab:string;url:string},text:string):boolean
 }
 function sameAddress(href:string,display:string) {
   const value=new URL(href)
   return display===href || display===value.host+value.pathname+value.search+value.hash ||
     value.pathname==='/' && !value.search && !value.hash && (display===value.host || display+'/'===href)
+}
+function selectedProjectWindow(state:WorkspaceState,target:ProjectBrowserTab) {
+  const win=state.windows.find(w=>w.id===target.window && !w.hidden && !w.minimized)
+  const selected=win?.tabs?.filter(t=>t.selected)
+  if(!target.allowed() || !state.running || state.pid!==target.pid || !win || target.capture && win.captureId!==target.capture ||
+    selected?.length!==1 || selected[0].id!==target.tab || !win.address || !sameAddress(target.url,win.address))
+    throw new ChatError('The selected project window, tab, page or its authorization changed. Inspect the current project tab again.')
+  return win
+}
+/** Pick unique video destinations from the visible result links, not arbitrary
+ * recommendation text or changing model-generated coordinates. */
+function youtubeVideoLinks(page:string,elements:readonly (AccessibleElement & {linkURL?:string})[],window:DesktopRect,suggested=false){
+  const current=new URL(page)
+  const hosts=['www.youtube.com','youtube.com']
+  if(current.protocol!=='https:' || !hosts.includes(current.hostname) || current.pathname!==(suggested?'/watch':'/results'))return []
+  const ordered=elements.flatMap(link=>{
+    if(!link.enabled || link.role!=='AXLink' || !link.linkURL || !URL.canParse(link.linkURL) || !link.bounds)return []
+    const url=new URL(link.linkURL),b=link.bounds,id=url.searchParams.get('v')
+    if(url.origin!==current.origin || url.username || url.password || url.pathname!=='/watch' || !id || !/^[A-Za-z0-9_-]{11}$/.test(id) ||
+       b.width<=0 || b.height<=0 || b.x<window.x || b.y<window.y ||
+       b.x>=window.x+window.width || b.y>=window.y+window.height)return []
+    return [{id,url:current.origin+'/watch?v='+id,bounds:b,label:link.label}]
+  }).sort((a,b)=>a.bounds.y-b.bounds.y || a.bounds.x-b.bounds.x)
+  const currentId=current.searchParams.get('v')
+  return ordered.filter((link,i)=>link.id!==currentId && ordered.findIndex(other=>other.id===link.id)===i)
+    .map(link=>({...link,label:ordered.find(item=>item.id===link.id && !/^(?:video result|link|thumbnail|image)$/i.test(item.label) && item.label.trim())?.label??link.label}))
+}
+export function youtubeVideoResult(page:string,elements:readonly (AccessibleElement & {linkURL?:string})[],index:number,window:DesktopRect){
+  return index>0?youtubeVideoLinks(page,elements,window).at(index-1):undefined
 }
 type PageControl=DesktopRect & {viewWidth:number;viewHeight:number;key:string}
 /** Keep browser chrome, page zoom and per-monitor scaling out of CSS guesses.
@@ -53,6 +95,8 @@ export function pageControlBounds(page:DesktopRect,win:DesktopRect,control:PageC
   return {x:page.x+x*scale,y:page.y+y*scale,width:width*scale,height:height*scale}
 }
 export class ExistingBrowser {
+  private youtubeTabs=new Map<string,{pid:number;window:string;capture:string;axTab?:string;chrome:{window:string;tab:string;url:string};results?:string;resultIndex?:number;at:number}>()
+  private browserBusy=new Set<string>()
   private pins=new Map<string,BackgroundPin>()
   private attached?:Browser
   private port=0
@@ -67,6 +111,241 @@ export class ExistingBrowser {
   private searchEdits=new Map<string,{scope:string;digest:string;token:string;at:number}>()
   private searchFields=new Map<string,{app:BrowserApp;pid:number;window:string;tab:string;document:string;stamps:Map<string,string>;at:number}>()
   constructor(private service:BrowserServices){}
+  forgetYouTube(owner?:string){if(owner)this.youtubeTabs.delete(owner);else this.youtubeTabs.clear()}
+  hasYouTube(owner:string){const saved=this.youtubeTabs.get(owner);return !!saved && Date.now()-saved.at<5*60_000}
+  async operateYouTube(owner:string,raw:unknown,speech:string,signal:AbortSignal,authorize:CoveredAuthorize,preview:AutomationPreview,stop:()=>void,checkpoint?:()=>Promise<void>){
+    const cmd=realtimeTools.youtube_window.schema.parse(raw),s=this.service
+    if(!s.chromeTab || !s.nativePage || !s.settings().reuseBrowserWindows || s.canDiscover?.()===false)throw new ChatError('Window-targeted Chrome control is unavailable.')
+    const remembered=this.hasYouTube(owner)?this.youtubeTabs.get(owner):undefined
+    const intent=normalizeMediaIntent(cmd,speech,!!remembered)
+    if('error' in intent && intent.error)throw new ChatError(intent.error)
+    const namesSite=intent.selectSite,input=!['inspect','suggestions'].includes(cmd.action),topic=intent.command!.topic
+    const rank=realtimeBrowserIntent(speech).index
+    const ordinal=cmd.index??(typeof rank==='number'?rank:undefined)
+    this.check('chrome',input,signal)
+    let state=await s.context.observe('chrome',signal)
+    const windows=state.windows.filter(w=>w.bounds && w.captureId && !w.hidden && !w.minimized && w.tabs?.length)
+    const win=remembered?windows.find(w=>w.id===remembered.window && w.captureId===remembered.capture && state.pid===remembered.pid):
+      windows.length===1?windows[0]:windows.find(w=>w.focused)
+    if(!win?.bounds || !win.captureId || !state.foreground)throw new ChatError('Chrome has no identifiable available window for this request.')
+    const pin={pid:state.pid,window:win.id,capture:win.captureId,foreground:state.foreground,scopedTab:true}
+    const busy=pin.pid+':'+pin.capture
+    if(this.browserBusy.has(busy))throw new ChatError('Another action is in progress in this Chrome window.')
+    this.browserBusy.add(busy)
+    try{
+      const fresh=async()=>{
+        await checkpoint?.()
+        this.check('chrome',input,signal)
+        const now=await s.context.observe('chrome',signal)
+        const w=now.windows.find(w=>w.id===pin.window && !w.hidden && !w.minimized && w.captureId===pin.capture)
+        if(now.foreground!==pin.foreground || now.pid!==pin.pid || !w?.bounds)throw new ChatError('Chrome or the foreground window changed. No further input was sent.')
+        return w
+      }
+      const grant={app:'chrome' as const,pid:pin.pid,window:win.id}
+      await authorize(grant,input?['structured','control']:['structured'],async()=>!!await fresh())
+      // Chrome can activate itself when its scripting dictionary selects or
+      // creates tabs. Ask before that transition, then verify the exact window.
+      const selected=win.tabs?.find(t=>t.selected)
+      const youtubeChoices=win.tabs?.filter(t=>/\byoutube\b/i.test(t.title))??[]
+      if(!state.focused && input && namesSite && !requestsBackgroundOnly(speech) && !s.requireBackground?.() &&
+          (cmd.newTab || !youtubeChoices.length && (!selected || !/\byoutube\b/i.test(selected.title)))){
+        if(!await s.confirm('The selected Chrome tab cannot handle this request in the background. Bring this Chrome window forward to use YouTube?'))
+          throw new ChatError('Chrome stayed in the background.')
+        this.check('chrome',true,signal)
+        const now=await s.context.observe('chrome',signal),same=now.windows.find(w=>w.id===win.id && w.captureId===win.captureId && !w.minimized && !w.hidden)
+        if(!same || now.pid!==pin.pid || now.foreground!==pin.foreground && now.foreground!==s.athenaPid ||
+            same.tabs?.find(t=>t.selected)?.id!==selected?.id)throw new ChatError('Chrome or the foreground changed while asking to switch.')
+        const raised=workspaceResultSchema.parse(await s.context.invoke('chrome',{operation:'activate',...windowRequest(now,same)},signal))
+        state=await s.context.observe('chrome',signal)
+        if(!raised.ok || !state.focused || state.foreground!==pin.pid || !state.windows.some(w=>w.focused && w.id===win.id && w.captureId===pin.capture))
+          throw new ChatError('Chrome did not confirm the authorized foreground window.')
+        pin.foreground=state.foreground
+      }
+      const target={application:APPLICATIONS.chrome.name,pid:pin.pid,captureId:pin.capture,bounds:win.bounds,background:!state.focused}
+      preview.target(target,'Locating YouTube in Chrome',stop)
+      let chrome=remembered?.chrome,results=remembered?.results,resultIndex=remembered?.resultIndex,axTab=remembered?.axTab
+      let current:{window:string;tab:string;url:string}|undefined
+      const remember=(address:string)=>{
+        if(!chrome)return
+        current=chrome={...chrome,url:address}
+        this.youtubeTabs.set(owner,{pid:pin.pid,window:pin.window,capture:pin.capture,chrome,axTab,results,resultIndex,at:Date.now()})
+      }
+      const tab=async(destination:string,newTab=false)=>{
+        let w=await fresh()
+        if(!current && remembered && !namesSite && w.tabs?.find(t=>t.selected)?.id!==remembered.axTab)
+          throw new ChatError('The selected tab changed since the previous YouTube request.')
+        if(!state.focused){
+          if(newTab)throw new ChatError('Chrome can raise its window when creating a tab. I can use an existing YouTube tab in the background.')
+          let selected=w.tabs?.filter(t=>t.selected)
+          if(selected?.length!==1)throw new ChatError('Chrome did not expose one selected background tab.')
+          let chosenURL:string|undefined
+          if(namesSite && input && !/\byoutube\b/i.test(selected[0].title)){
+            const candidates=w.tabs?.filter(t=>/\byoutube\b/i.test(t.title))??[]
+            if(candidates.length===1){
+              const candidate=candidates[0],mark=preview.mark(candidate.bounds,'Select YouTube tab',true)
+              try{
+                const result=await s.chromeTab!({pid:pin.pid,foreground:pin.foreground,bounds:w.bounds!,destination:'',newTab:false},signal)
+                w=await fresh();selected=w.tabs?.filter(t=>t.selected)
+                if(selected?.length!==1 || selected[0].id!==candidate.id)throw new ChatError('The selected YouTube tab changed.')
+                chosenURL=result.url;mark?.(true)
+              }catch(error){mark?.(false);throw error}
+            }
+          }
+          const bound=await s.nativePage!('chrome',{action:'background-bind',token:JSON.stringify({...pin,tab:selected[0].id})},signal)
+          const address=bound.pageURL && URL.canParse(bound.pageURL)?new URL(bound.pageURL):undefined
+          if(!bound.verified || !address || chosenURL && address.href!==chosenURL || !['https://www.youtube.com','https://youtube.com'].includes(address.origin))
+            throw new ChatError('This background Chrome window needs a selected YouTube tab. Opening a different site requires foreground navigation.')
+          const nativeId='ax:'+selected[0].id
+          if(!current && remembered && !namesSite && remembered.chrome.url!==address.href)throw new ChatError('The YouTube page changed since the preceding request.')
+          axTab=selected[0].id
+          current=chrome={window:'ax:'+pin.window,tab:nativeId,url:address.href};remember(address.href)
+          return chrome
+        }
+        if(!current && remembered && !namesSite && w.address!==remembered.chrome.url)throw new ChatError('The YouTube page changed since the preceding request.')
+        if(chrome?.window.startsWith('ax:'))chrome=undefined
+        const verified=await s.chromeTab!({pid:pin.pid,foreground:pin.foreground,bounds:w.bounds!,destination,newTab,previous:newTab?undefined:chrome},signal)
+        axTab=(await fresh()).tabs?.find(t=>t.selected)?.id
+        current=chrome={window:verified.window,tab:verified.tab,url:verified.url}
+        remember(verified.url)
+        return chrome
+      }
+      let destination=''
+      if(cmd.action==='search' || cmd.action==='play-topic'){const url=new URL('https://www.youtube.com/results');url.searchParams.set('search_query',topic!);destination=url.href}
+      if(cmd.action==='open')destination='https://www.youtube.com/'
+      if(cmd.action==='back' || cmd.action==='result' && results && chrome && new URL(chrome.url).pathname!=='/results'){
+        if(!results)throw new ChatError('There are no verified search results for this tab yet.')
+        destination=results
+      }
+      preview.target(target,destination?'Opening the requested YouTube page':'Inspecting YouTube',stop)
+      let opened=await tab(destination,cmd.newTab)
+      // Bind the same committed URL to a fresh AX tab and document. Window
+      // IDs from Chrome's dictionary and Accessibility are distinct.
+      const native=async(action:NativePageRequest['action'],label?:string,text?:string)=>{
+        let selected:WorkspaceWindow|undefined,bound:NativePageResult|undefined,selectedTab:string|undefined
+        for(let i=0;i<8;i++){
+          selected=await fresh();selectedTab=selected.tabs?.find(t=>t.selected)?.id
+          if(selectedTab){
+            try{bound=await s.nativePage!('chrome',{action:'background-bind',token:JSON.stringify({...pin,tab:selectedTab})},signal)}
+            catch(e){if(signal.aborted || !(e instanceof ChatError) || !/document/i.test(e.userMessage))throw e}
+            if(bound?.verified && bound.pageURL===current?.url && bound.pageReference)break
+          }
+          await delay(150,undefined,{signal})
+        }
+        if(!bound?.pageReference || bound.pageURL!==current?.url || !selectedTab)throw new ChatError('Chrome has not exposed the selected YouTube document to Accessibility.')
+        return s.nativePage!('chrome',{action,label,text,token:JSON.stringify({...pin,tab:selectedTab,url:bound.pageURL,document:bound.pageReference})},signal)
+      }
+      const query=destination && new URL(destination).searchParams.get('search_query')
+      if(!state.focused && query && (new URL(opened.url).pathname!=='/results' || new URL(opened.url).searchParams.get('search_query')!==query)){
+        const page=await native('background-inspect'),fields=page.elements?.filter(e=>e.enabled && e.searchField)??[]
+        if(fields.length!==1)throw new ChatError('The selected YouTube page did not expose a unique search field.')
+        const field=fields[0],markEdit=preview.mark(field.bounds,'Enter search text',false)
+        try{
+          const edit=await native('background-set-text',field.label,query)
+          if(!edit.verified)throw new ChatError(edit.message)
+          markEdit?.(true)
+        }catch(error){markEdit?.(false);throw error}
+        const form=await native('background-search-button',field.label,query)
+        if(!form.verified || form.elements?.length!==1)throw new ChatError(form.message)
+        const submit=preview.mark(form.elements[0].bounds,'Submit YouTube search',true)
+        try{
+          const submitted=await native('background-submit-search',field.label,query)
+          if(!submitted.verified || !submitted.pageURL)throw new ChatError(submitted.message)
+          opened={...opened,url:submitted.pageURL};remember(opened.url);submit?.(true)
+        }catch(error){submit?.(false);throw error}
+      }
+      if(query){if(results!==opened.url)resultIndex=undefined;results=opened.url;remember(opened.url)}
+      const openedURL=new URL(opened.url)
+      if(cmd.action==='inspect' && openedURL.pathname==='/')return {ok:true,verified:true,background:!state.focused,page:'home',message:'YouTube home is open in the selected Chrome tab.'}
+      if(cmd.action==='search' || cmd.action==='back' || cmd.action==='open' || cmd.action==='inspect' && openedURL.pathname==='/results'){
+        if(cmd.action==='open')return {ok:true,verified:true,background:!state.focused,message:'YouTube is open in the selected Chrome window.'}
+        const resultsDeadline=performance.now()+8_000
+        do{
+          const view=await native('background-results')
+          if(youtubeVideoResult(opened.url,view.elements??[],1,(await fresh()).bounds!)){
+            const subject=openedURL.searchParams.get('search_query')
+            return {ok:true,verified:true,background:!state.focused,page:'results',query:subject,
+              message:subject?'YouTube is showing video results for “'+subject.slice(0,200)+'”.':'YouTube is showing video results.'}
+          }
+          await delay(300,undefined,{signal})
+        }while(performance.now()<resultsDeadline)
+        return {ok:false,verified:false,background:!state.focused,message:'Chrome opened the requested results address. The page has not exposed a video result.'}
+      }
+      const suggested=cmd.action==='suggestion' || cmd.action==='suggestions'
+      if(suggested && openedURL.pathname!=='/watch')throw new ChatError('The current YouTube tab is not showing a video with suggestions.')
+      const discover=()=>native(suggested?'background-suggestions':'background-results')
+      const choose=async(view:NativePageResult,index:number)=>{
+        const bounds=(await fresh()).bounds!
+        if(!suggested)return youtubeVideoResult(opened.url,view.elements??[],index,bounds)
+        const links=youtubeVideoLinks(opened.url,view.elements??[],bounds,true)
+        if(!topic)return links[index-1]
+        const words=(t:string):string[]=>t.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu)??[]
+        const terms=words(topic)
+        const matches=links.filter(link=>terms.length>0 && terms.every(word=>words(link.label).includes(word)))
+        return matches.length===1?matches[0]:undefined
+      }
+      if(cmd.action==='suggestions'){
+        const list=youtubeVideoLinks(opened.url,(await discover()).elements??[],(await fresh()).bounds!,true)
+        return {ok:!!list.length,verified:!!list.length,suggestions:list.map(({label},i)=>({index:i+1,title:label})),
+          message:list.length?'Read the visible suggested videos.':'The page has no visible suggested video links.'}
+      }
+      if(cmd.action==='result' || cmd.action==='play-topic' || suggested){
+        const index=ordinal??(cmd.action==='play-topic' || suggested?1:(resultIndex??0)+1)
+        let candidate:ReturnType<typeof youtubeVideoResult>
+        const resultDeadline=performance.now()+8_000
+        do{
+          const view=await discover()
+          candidate=await choose(view,index)
+          if(suggested && !candidate && view.elements?.length){
+            const list=youtubeVideoLinks(opened.url,view.elements??[],(await fresh()).bounds!,true)
+            return {ok:false,verified:false,suggestions:list.map(({label},i)=>({index:i+1,title:label})),message:'I could not match a unique visible suggestion. Ask which of the observed titles they mean.'}
+          }
+          if(!candidate)await delay(250,undefined,{signal})
+        }while(!candidate && performance.now()<resultDeadline)
+        if(!candidate)throw new ChatError('YouTube has not exposed that result in this window.')
+        const mark=preview.mark(candidate.bounds,'Open video result '+index,true)
+        try{
+          const again=await discover()
+          if((await choose(again,index))?.id!==candidate.id)throw new ChatError('The selected result changed.')
+          if(state.focused)await tab(candidate.url)
+          else{
+            const response=await native('background-video',candidate.id)
+            if(!response.verified || !response.pageURL)throw new ChatError(response.message)
+            remember(response.pageURL)
+          }
+          if(!suggested)resultIndex=index
+          if(current)remember(current.url)
+          mark?.(true)
+        }catch(e){mark?.(false);throw e}
+      }
+      if(cmd.action==='louder' || cmd.action==='quieter'){
+        const view=await native('background-volume')
+        if(!view.verified || view.elements?.length!==1)throw new ChatError(view.message)
+        const slider=view.elements[0],feedback=preview.mark(slider.bounds,'Adjust player volume',false)
+        try{
+          const result=await native('background-adjust-volume',slider.label,cmd.action)
+          await fresh();feedback?.(result.verified)
+          return {ok:result.verified,verified:result.verified,inputIssued:result.inputIssued,background:!state.focused,message:result.message}
+        }catch(e){feedback?.(false);throw e}
+      }
+      let player:NativePageResult|undefined
+      const playerDeadline=performance.now()+8_000
+      do{
+        player=await native('background-player')
+        if(player.verified && player.elements?.length===1)break
+        await delay(300,undefined,{signal})
+      }while(performance.now()<playerDeadline)
+      const button=player?.elements?.length===1?player.elements[0]:undefined
+      if(!button)throw new ChatError('The selected page is open. YouTube did not expose a verifiable player state.')
+      const playing=/^pause/i.test(button.label),wantPlay=cmd.action!=='pause'
+      if(cmd.action==='inspect' || playing===wantPlay)return {ok:true,verified:true,playing,background:!state.focused,message:playing?'Verified that the YouTube player is playing.':'Verified that the YouTube player is paused.'}
+      const mark=preview.mark(button.bounds,button.label,true)
+      try{
+        const receipt=await native(wantPlay?'background-play':'background-pause',button.label)
+        await fresh();mark?.(receipt.verified)
+        return {ok:receipt.verified,verified:receipt.verified,inputIssued:receipt.inputIssued,background:!state.focused,message:receipt.message}
+      }catch(e){mark?.(false);throw e}
+    }finally{this.browserBusy.delete(busy)}
+  }
   forgetBackground(owner:string){this.pins.delete(owner);this.searchEdits.delete(owner);this.searchFields.delete(owner);this.armIdleDisconnect()}
   private armIdleDisconnect(){
     clearTimeout(this.idle)
@@ -103,17 +382,24 @@ export class ExistingBrowser {
     if(!owner || !s.handsFreeSearch?.() || !s.nativePage || !s.settings().reuseBrowserWindows || s.canDiscover?.()===false)return
     const previous=this.pins.get(owner)
     if(previous && !previous.pending)return
-    const app=await s.context.uniqueBackgroundBrowser(named,signal)
+    const continuingOnYouTube=(!named || named==='chrome') && destination && URL.canParse(destination) &&
+      ['https://www.youtube.com','https://youtube.com'].includes(new URL(destination).origin) && this.hasYouTube(owner)
+    const remembered=continuingOnYouTube ? this.youtubeTabs.get(owner) : undefined
+    const browser=named??(remembered?'chrome':undefined)
+    const app=await s.context.uniqueBackgroundBrowser(browser,signal)
     if(!app)return
     this.check(app,false,signal)
     const state=await s.context.observe(app,signal)
-    const visible=(state:WorkspaceState)=>state.windows.filter(w=>!w.hidden && !w.minimized)
+    const visible=(state:WorkspaceState)=>state.windows.filter(w=>!w.hidden && !w.minimized &&
+      (!remembered || state.pid===remembered.pid && w.id===remembered.window && w.captureId===remembered.capture &&
+        w.tabs?.some(t=>t.selected && t.id===remembered.axTab)))
     const wins=visible(state)
     if(state.focused || !state.running || !state.foreground || state.foreground===state.pid)return
     if(wins.length!==1)throw new BrowserFocusRequired('The background browser does not have one unambiguous visible window. Select the intended window.')
     const win=wins[0],tabs=win.tabs?.filter(t=>t.selected)
     if(!win.captureId || tabs?.length!==1)throw new BrowserFocusRequired('The visible browser window or its selected tab could not be identified. Select the intended window.')
-    const scope={app,pid:state.pid,foreground:state.foreground,window:win.id,capture:win.captureId,tab:tabs[0].id}
+    const scope={app,pid:state.pid,foreground:state.foreground,window:win.id,capture:win.captureId,tab:tabs[0].id,
+      ...(remembered?{scopedTab:true}:{})}
     // Only committed metadata is returned by bind. The first actual page read
     // goes through the existing scope/owner checks in background-inspect.
     const bound=await s.nativePage(app,{action:'background-bind',token:JSON.stringify(scope)},signal)
@@ -122,14 +408,16 @@ export class ExistingBrowser {
       throw new ChatError('The selected tab did not expose a verified public web document for this search.')
     if(destination && new URL(bound.pageURL).origin!==new URL(destination).origin)
       throw new ChatError('The selected background tab is on a different site. Select the requested site or ask to open it.')
+    if(remembered && remembered.chrome.url!==bound.pageURL)
+      throw new ChatError('The selected YouTube page changed. Inspect the intended tab before continuing.')
     const again=await s.context.observe(app,signal),windows=visible(again),current=windows[0],selected=current?.tabs?.filter(t=>t.selected)
     if(again.focused || again.foreground!==state.foreground || again.pid!==scope.pid || windows.length!==1 ||
       current.id!==scope.window || current.captureId!==scope.capture || selected?.length!==1 || selected[0].id!==scope.tab ||
-      await s.context.uniqueBackgroundBrowser(named,signal)!==app)
+      await s.context.uniqueBackgroundBrowser(browser,signal)!==app)
       throw new ChatError('The initial browser, window or selected tab changed. Inspect the intended browser again.')
     this.check(app,false,signal)
     if(!s.handsFreeSearch?.() || s.backgroundOwner?.()!==owner)throw new ChatError('Browser search permission changed before the selected tab was identified.')
-    const pin:BackgroundPin={app,pid:scope.pid,window:scope.window,capture:scope.capture,tab:scope.tab,url:bound.pageURL,document:bound.pageReference,pending:true}
+    const pin:BackgroundPin={...scope,url:bound.pageURL,document:bound.pageReference,pending:true}
     this.pins.set(owner,pin)
     return {...pin,focused:false,backgroundVerified:true as const}
   }
@@ -151,23 +439,64 @@ export class ExistingBrowser {
     signal.throwIfAborted()
     if(!this.service.allowed(app,input))throw new ChatError('Existing browser control requires an authorized browser, application detection, desktop control and Accessibility. Enable keyboard and mouse control for input, or explicitly request Athena’s dedicated browser.')
   }
-  private async restoreAfterApproval(app:BrowserApp,pid:number,win:WorkspaceWindow,tab:string,input:boolean,signal:AbortSignal) {
+  private async restoreAfterApproval(app:BrowserApp,pid:number,win:WorkspaceWindow,tab:string,input:boolean,signal:AbortSignal,project?:ProjectBrowserTab) {
     const s=this.service
     this.check(app,input,signal)
-    const state=await s.context.observe(app,signal)
-    const current=state.windows.find(w=>w.id===win.id && !w.hidden && !w.minimized && w.tabs?.some(t=>t.selected && t.id===tab))
+    const state=await s.context.observe(app,signal,project)
+    const current=project ? selectedProjectWindow(state,project) : state.windows.find(w=>w.id===win.id && !w.hidden && !w.minimized && w.tabs?.some(t=>t.selected && t.id===tab))
     if(state.pid!==pid || !current)throw new ChatError('The approved browser window or tab changed. Select the intended target again.')
     if(state.focused && current.focused)return state
     if(!s.athenaPid || state.foreground!==s.athenaPid)throw new ChatError('The foreground application changed. Focus the approved browser tab to continue.')
     this.check(app,input,signal)
     const activation=workspaceResultSchema.parse(await s.context.invoke(app,{operation:'activate',...windowRequest(state,current),details:true},signal))
     if(!activation.ok)throw new ChatError(activation.message)
-    const after=await s.context.observe(app,signal)
+    const after=await s.context.observe(app,signal,project)
     if(after.pid!==pid || !after.focused || !after.windows.some(w=>w.id===win.id && w.focused && w.tabs?.some(t=>t.id===tab && t.selected)))throw new ChatError('The approved browser tab did not regain focus. Focus it before continuing.')
     return after
   }
-  async run(command:VoiceBrowserAction,signal:AbortSignal,utterance:string):Promise<Record<string,unknown>|undefined> {
+  private async projectPage(command:VoiceBrowserAction,target:ProjectBrowserTab,signal:AbortSignal,utterance:string) {
+    const s=this.service,{app,pid,tab,url}=target
+    const input=!['inspect','read'].includes(command.action)
+    if(s.canDiscover?.()===false)throw new ChatError('Application detection is required to inspect the selected project tab.')
+    this.check(app,input,signal)
+    let state=await s.context.observe(app,signal,target)
+    let win=selectedProjectWindow(state,target)
+    if(command.action==='download')throw new ChatError('Use the observed download control in the selected Chrome tab.')
+    if(command.action==='upload' && !s.canSelectFile?.())throw new ChatError('File selection requires file reading, personal file access and external submission permissions.')
+    if(command.action==='choose')
+      throw new ChatError('Inspect the selector, click its observed control, then inspect and click the named option if Chrome exposes it.')
+    let background:BackgroundScope|undefined
+    if(!state.focused || !win.focused){
+      if(input){
+        if(requestsBackgroundOnly(utterance))throw new ChatError('This project control needs the authorized Chrome tab in the foreground.')
+        state=await this.restoreAfterApproval(app,pid,win,tab,true,signal,target)
+        win=selectedProjectWindow(state,target)
+      }else{
+        if(!win.captureId || !s.nativePage)throw new ChatError('The selected project tab is unavailable for background inspection.')
+        const scope={app,pid,window:win.id,tab,url,capture:win.captureId,foreground:state.foreground,scopedTab:true}
+        const bound=await s.nativePage(app,{action:'background-bind',token:JSON.stringify(scope)},signal)
+        if(!bound.ok || !bound.verified || !bound.pageReference || bound.pageURL!==url)throw new ChatError('Chrome could not verify the current project document.')
+        background={...scope,document:bound.pageReference}
+      }
+    }
+    if(!target.allowed())throw new ChatError('The project tab authorization ended.')
+    if(command.action==='open' || command.action==='window' && command.operation==='navigate' || command.action==='back' || command.action==='forward'){
+      const history=command.action==='back' || command.action==='forward'
+      const address='url' in command ? command.url : target.historyURL
+      if(!address || !URL.canParse(address))throw new ChatError('Inspect the current tab and choose an observed project link.')
+      const dest=new URL(address)
+      if(dest.origin!==new URL(url).origin || dest.username || dest.password)throw new ChatError('Choose a URL on the authorized project origin.')
+      const navigation=history ? {operation:command.action} : {operation:'navigate' as const,url:dest.href}
+      const result=workspaceResultSchema.parse(await s.context.invoke(app,{...navigation,...windowRequest(state,win),details:true},signal))
+      if(result.ok)selectedProjectWindow(await s.context.observe(app,signal,target),{...target,url:dest.href})
+      return {...result,verified:result.ok}
+    }
+    const {pageURL,pageReference,...receipt}=await this.nativePageAction(command,app,pid,win,signal,background,target)
+    return receipt
+  }
+  async run(command:VoiceBrowserAction,signal:AbortSignal,utterance:string,project?:ProjectBrowserTab):Promise<Record<string,unknown>|undefined> {
     const s=this.service
+    if(project)return this.projectPage(command,project,signal,utterance)
     if (/\b(?:Athena['’]s|Athena|dedicated|isolated) browser\b/i.test(utterance)) this.isolated=true
     const explicit=command.action==='window' || /\b(?:existing|personal|running|current) browser\b/i.test(utterance)
     const existingOnly=explicit || s.requireExisting?.()===true
@@ -190,7 +519,7 @@ export class ExistingBrowser {
       throw new ChatError('This action needs the authorized browser in the foreground. Background control supports reading and scoped searches.')
     if(pin && routine && await this.backgroundTarget(signal)){
       const {win}=await this.pinnedWindow(pin,signal)
-      if(!await s.publicURL(pin.url))throw new ChatError('The pinned page is outside authorized browser access.')
+      if(!await s.publicURL(pin.url,pin))throw new ChatError('The pinned page is outside authorized browser access.')
       this.check(pin.app,input,signal)
       if(pin.cdp)return this.pinnedPageAction(pin,command,signal)
       if(!pin.document)throw new ChatError('Focus the authorized browser for this action. Its background document identity is unavailable.')
@@ -201,6 +530,7 @@ export class ExistingBrowser {
       }
       return receipt
     }
+    if(s.requireBackground?.())throw new ChatError('The verified background tab is unavailable. No foreground action was sent.')
     let app=await s.context.browser(named,signal)
     if(!app && !existingOnly && command.action!=='open')return
     app??=s.defaultBrowser()
@@ -220,6 +550,15 @@ export class ExistingBrowser {
     let win=command.action==='window' && command.operation==='other-display' && active ?
       chooseWindow(state,candidate=>s.onOtherDisplay(active,candidate)) : active
     const chosen=app
+    const enforceSelected=()=>{
+      const expected=s.expectedSelection?.()
+      if(!expected || !s.nativeScopedVideo?.())return
+      if(expected.app!==app || expected.pid!==state.pid || expected.window!==win?.id || !state.focused || !win.focused ||
+        win.tabs?.filter(tab=>tab.selected).length!==1 || win.tabs.find(tab=>tab.selected)?.id!==expected.tab ||
+        s.allowSelectedPage?.({app,pid:state.pid,window:win.id,tab:expected.tab,url:win.address??''})===false)
+        throw new ChatError('The selected browser target changed. No input was sent.')
+    }
+    if(command.action!=='select' && command.action!=='other-tab')enforceSelected()
     const invoke=async(operation:Parameters<DesktopContext['invoke']>[1]['operation'],extra:{url?:string;query?:string}={})=>{
       this.check(chosen,input,signal)
       const response=await s.context.invoke(chosen,{operation,...windowRequest(state,win),...extra,details:true},signal)
@@ -305,40 +644,45 @@ export class ExistingBrowser {
       this.savePin(app,state.pid,win,pageURL,undefined,pageReference)
     return receipt
   }
-  private async nativePageAction(command:VoiceBrowserAction,app:BrowserApp,pid:number,win:WorkspaceWindow,signal:AbortSignal,pinned?:BackgroundScope) {
+  private async nativePageAction(command:VoiceBrowserAction,app:BrowserApp,pid:number,win:WorkspaceWindow,signal:AbortSignal,pinned?:BackgroundScope,project?:ProjectBrowserTab) {
     const service=this.service,perform=service.nativePage,tab=win.tabs?.find(t=>t.selected)
     const scopedSearch=service.handsFreeSearch?.()===true
-    const supported=['inspect','read','click','click-observed','type','submit-search','scroll','media']
+    const supported=['inspect','read','click','click-observed','type','submit-search','scroll','media','first-video','video-result']
     if(command.action==='media' && !['play','pause'].includes(command.operation))throw new ObservationRequired(app,'This media operation needs a fresh visual observation. No input was issued.')
-    if(!perform || !supported.includes(command.action))throw new ObservationRequired(app,'Native accessibility does not implement this page operation. No input was issued; inspect the current window with the authorized visual executor.')
+    if(!perform || !supported.includes(command.action) && !(project && command.action==='upload'))throw new ObservationRequired(app,'Native accessibility does not implement this page operation. No input was issued; inspect the current window with the authorized visual executor.')
     if(!tab)throw new ChatError('The browser did not expose its active tab. Focus the tab you want to use.')
     const input=!['inspect','read'].includes(command.action)
     const checkPin=()=>{
-      if(pinned && (!pinned.document || pinned.app!==app || pinned.pid!==pid || pinned.window!==win.id || pinned.tab!==tab.id || pinned.capture!==win.captureId || !service.allowBackground?.(pinned)))
+      if(project && !project.allowed())throw new ChatError('The project tab authorization ended.')
+      if(pinned && (!pinned.document || pinned.app!==app || pinned.pid!==pid || pinned.window!==win.id || pinned.tab!==tab.id || pinned.capture!==win.captureId || !project && !service.allowBackground?.(pinned)))
         throw new ChatError('The authorized background browser document is unavailable. Inspect the intended tab in the foreground again.')
     }
     if(pinned && !['inspect','read','type','submit-search'].includes(command.action))
       throw new ChatError('This native action requires the selected browser window in the foreground. No input was sent.')
-    const inspect=async()=>{
+    const inspect=async(kind:NativePageRequest['action']='inspect')=>{
       this.check(app,input,signal)
       checkPin()
-      const state=await service.context.observe(app,signal)
+      const state=await service.context.observe(app,signal,project)
+      if(project)selectedProjectWindow(state,project)
       if(state.pid!==pid || !state.windows.some(w=>w.id===win.id && (pinned ? w.captureId===pinned.capture && !w.hidden && !w.minimized : state.focused && w.focused) && w.tabs?.some(t=>t.selected && t.id===tab.id)))throw new ChatError('The authorized browser window or selected tab changed. Inspect the page again.')
       let view:NativePageResult
-      try{view=await perform(app,pinned ? {action:'background-inspect',token:JSON.stringify(pinned)} : {action:'inspect'},signal)}catch(error){
+      try{view=await perform(app,pinned ? {action:'background-inspect',token:JSON.stringify(pinned)} : {action:kind},signal)}catch(error){
         if(error instanceof ChatError && /^The browser did not expose a single focused HTTP or HTTPS document\./.test(error.userMessage)){
           if(scopedSearch)throw new ChatError('The browser did not expose its page for this voice search. Select the intended tab and inspect its search field.')
           throw new ObservationRequired(app,'The native helper could not expose the page document. No input was issued; approved window observation is required.')
         }
         throw error
       }
-      if(!view.ok || !view.pageURL || !view.windowToken || !await service.publicURL(view.pageURL))throw new ChatError('The browser did not expose an authorized public page.')
+      if(!view.ok || !view.pageURL || !view.windowToken)throw new ChatError('The browser did not expose an authorized public page or project preview.')
+      if(project && view.pageURL!==project.url)throw new ChatError('The selected project document changed before inspection completed.')
+      const selected={app,pid,window:win.id,tab:tab.id,url:view.pageURL}
+      if(!await service.publicURL(view.pageURL,selected) || service.allowSelectedPage?.(selected)===false)throw new ChatError('The browser did not expose an authorized public page or project preview.')
       if(pinned && (view.pageURL!==pinned.url || view.pageReference!==pinned.document))throw new ChatError('The pinned background page changed. Its contents were withheld.')
       this.check(app,input,signal)
       checkPin()
       return {token:view.windowToken,url:view.pageURL,document:view.pageReference,controls:(view.elements??[]).filter(e=>!/(?:password|credential|secret|token)/i.test(e.label))}
     }
-    const view=await inspect()
+    let view=await inspect()
     const owner=service.backgroundOwner?.()
     service.context.remember(app)
     if(command.action==='inspect'){
@@ -367,25 +711,71 @@ export class ExistingBrowser {
       const excerpt=view.controls.filter(e=>/(?:StaticText|\.Text|Heading)$/i.test(e.role)).map(e=>e.value??e.label).filter(t=>t && !/^(?:text|heading)$/i.test(t)).slice(0,12).join(' ').slice(0,780)
       return {ok:!!excerpt,message:excerpt?'Page excerpt: '+excerpt:'No accessible page text was available.'}
     }
+    if(command.action==='first-video' || command.action==='video-result'){
+      const selection={app,pid,window:win.id,tab:tab.id,url:view.url}
+      if(pinned || !win.bounds || !service.nativeScopedVideo?.() || !service.expectedSelection?.() || service.allowSelectedPage?.(selection)!==true)
+        throw new ObservationRequired(app,'Video selection requires an authorized foreground browser tab. No input was sent.')
+      const index=command.action==='video-result'?command.index:1
+      if(new URL(view.url).pathname!=='/results')throw new ChatError('The active YouTube tab is not showing a search results page.')
+      const resolveResult=async()=>{
+        for(let attempt=0;attempt<8;attempt++){
+          const page=await inspect('video-results')
+          if(page.url!==view.url || page.document!==view.document)throw new ChatError('The search results page changed.')
+          const candidate=youtubeVideoResult(page.url,page.controls,index,win.bounds!)
+          if(candidate)return candidate
+          await delay(300,undefined,{signal})
+        }
+      }
+      const result=await resolveResult()
+      if(!result)throw new ChatError('That video result is not visible on the active YouTube results page. No input was sent.')
+      const mark=await service.mark?.({label:'video result '+index,bounds:result.bounds,nativePixels:true,click:true},signal)
+      let verified=false
+      try{
+        if(JSON.stringify(await resolveResult())!==JSON.stringify(result))throw new ChatError('The selected video result changed. No input was sent.')
+        const state=await service.context.observe(app,signal)
+        const active=state.windows.find(w=>w.id===win.id && w.focused && w.captureId===win.captureId && w.address===selection.url && w.tabs?.filter(t=>t.selected).length===1 && w.tabs?.some(t=>t.selected && t.id===tab.id))
+        this.check(app,true,signal)
+        if(!active || !state.focused || state.pid!==pid || service.allowSelectedPage?.(selection)!==true)throw new ChatError('The selected results tab changed. No input was sent.')
+        const output=workspaceResultSchema.parse(await service.context.invoke(app,{operation:'navigate',...windowRequest(state,active),url:result.url,details:true},signal))
+        const fresh=await service.context.observe(app,signal)
+        this.check(app,true,signal)
+        verified=output.ok && fresh.pid===pid && fresh.focused && fresh.windows.some(w=>w.id===win.id && w.focused && w.address &&
+          URL.canParse(w.address) && new URL(w.address).origin===new URL(result.url).origin && new URL(w.address).pathname==='/watch' &&
+          new URL(w.address).searchParams.get('v')===result.id && w.tabs?.filter(t=>t.selected).length===1 && w.tabs.some(t=>t.selected && t.id===tab.id))
+        return {ok:verified,verified,verifiedDestination:verified,verifiedPageURL:verified?result.url:undefined,message:verified?'Opened video result '+index+' in the same tab. Playback has not been verified.':'The video destination could not be verified. Inspect the current tab before retrying.'}
+      }finally{mark?.finish(verified)}
+    }
     const last=this.lastNative
     this.lastNative=undefined
     let match:(element:AccessibleElement)=>boolean
-    const mediaButton=(label:string,operation:string)=>new RegExp('^(?:'+(operation==='pause'?'pause':'play|resume')+')(?:\\s*\\([^)]*\\))?$','i').test(label)
+    const stageURL=new URL(view.url)
+    const youtubeMedia=command.action==='media' && stageURL.protocol==='https:' &&
+      ['www.youtube.com','youtube.com'].includes(stageURL.hostname) && stageURL.pathname==='/watch'
+    const inspectControl=()=>inspect(youtubeMedia?'media-controls':'inspect')
+    if(youtubeMedia)view=await inspectControl()
+    const mediaButton=(label:string,operation:string)=>new RegExp('^(?:'+(operation==='pause'?'pause':'play|resume')+
+      ')(?:\\s+(?:video|playback))?(?:\\s*(?:\\([^)]*\\)|keyboard shortcut:?\\s+k))?$','i').test(label.trim())
     if(command.action==='media'){
       match=e=>/button$/i.test(e.role) && mediaButton(e.label,command.operation)
-      const opposite=view.controls.filter(e=>e.enabled && /button$/i.test(e.role) && mediaButton(e.label,command.operation==='pause'?'play':'pause'))
-      if(!view.controls.some(e=>e.enabled && match(e)) && opposite.length===1)return {ok:true,verified:true,message:'The current page already exposes the '+opposite[0].label+' control; playback is '+(command.operation==='pause'?'paused.':'active.')}
+      const opposite=(controls:typeof view.controls)=>controls.filter(e=>e.enabled && /button$/i.test(e.role) && mediaButton(e.label,command.operation==='pause'?'play':'pause'))
+      for(let attempt=0;attempt<10 && !view.controls.some(e=>e.enabled && match(e)) && opposite(view.controls).length!==1;attempt++){
+        await delay(300,undefined,{signal})
+        view=await inspectControl()
+      }
+      if(!view.controls.some(e=>e.enabled && match(e)) && opposite(view.controls).length===1)return {ok:true,verified:true,verifiedPlayback:true,message:'The current page already exposes the '+opposite(view.controls)[0].label+' control; playback is '+(command.operation==='pause'?'paused.':'active.')}
     }else if(command.action==='click-observed'){
       if(!last?.button || last.app!==app || last.pid!==pid || last.window!==win.id || last.tab!==tab.id || last.token!==view.token || Date.now()-last.at>60_000)throw new ChatError('Which button? Say its accessible name.')
       match=e=>e.label===last.button && /button$/i.test(e.role)
     }else if(command.action==='scroll'){
       match=e=>/ScrollBar$/i.test(e.role)
+    }else if(command.action==='upload'){
+      match=e=>e.role==='AXButton' && e.label===command.label
     }else if(command.action==='click' || command.action==='type' || command.action==='submit-search'){
       match=e=>e.label===command.label && (command.action==='click'?/button|link|menuitem|checkbox|radio/i.test(e.role):/^(?:AX(?:TextField|TextArea|SearchField|ComboBox)|ControlType\.(?:Edit|ComboBox))$/i.test(e.role))
     }else throw new ChatError('Unsupported native page action.')
     const targets=view.controls.filter(e=>e.enabled && match(e))
     if(targets.length!==1){
-      if(scopedSearch)throw new ChatError('The browser did not expose one matching search field. Inspect the page and use the exact label of its semantic search field.')
+      if(scopedSearch && (command.action==='type' || command.action==='submit-search'))throw new ChatError('The browser did not expose one matching search field. Inspect the page and use the exact label of its semantic search field.')
       throw new ObservationRequired(app,'The page did not expose one matching accessible control. No input was issued; a fresh visual observation is needed.')
     }
     const scope={app,pid,window:win.id,tab:tab.id,url:view.url}
@@ -426,9 +816,9 @@ export class ExistingBrowser {
       const first=await prepare(editedField??JSON.stringify(scope))
       const attempt=searchAttempt(view.document??JSON.parse(first.token).document,label,text)
       if(this.uncertainSearches.get(uncertainKey)===attempt)throw new ChatError('This search was already submitted or its outcome is uncertain. Inspect the current results. No additional Enter key was sent.')
-      if(!routineSearch){
+      if(!routineSearch && !service.routineControl?.(scope)){
         if(!await service.confirm('Submit the search “'+text+'” using “'+label+'” at '+new URL(view.url).hostname+'?'))throw new ChatError('Browser action declined.')
-        await this.restoreAfterApproval(app,pid,win,tab.id,true,signal)
+        await this.restoreAfterApproval(app,pid,win,tab.id,true,signal,project)
       }
       // Re-resolve the exact field after the dialog. Layout can legitimately
       // change while permissions are being reviewed. Paint its current bounds.
@@ -459,13 +849,14 @@ export class ExistingBrowser {
         throw new ChatError('The search field or its text changed since inspection. Inspect the current field before entering this search.')
     }
     const action=command.action==='type'?(semanticEdit?'set-search-text':'set-text'):command.action==='scroll'?'scroll':'click'
-    if(action!=='scroll' && command.action!=='media' && !routineSearch){
+    const routineControl=service.routineControl?.(scope) && !sensitiveComputerControl.test(target.label)
+    if(action!=='scroll' && command.action!=='media' && !routineSearch && !routineControl){
       const detail='Allow '+action+' on “'+target.label+'”'
       if(!await service.confirm(detail+' at '+new URL(view.url).hostname+'?'))throw new ChatError('Browser action declined.')
-      await this.restoreAfterApproval(app,pid,win,tab.id,input,signal)
+      await this.restoreAfterApproval(app,pid,win,tab.id,input,signal,project)
     }
     const recheck=async()=>{
-      const now=await inspect(),matches=now.controls.filter(e=>e.enabled && match(e))
+      const now=await inspectControl(),matches=now.controls.filter(e=>e.enabled && match(e))
       if(now.url!==view.url || !semanticEdit && now.token!==view.token || matches.length!==1 || matches[0].role!==target.role || JSON.stringify(matches[0].bounds)!==JSON.stringify(target.bounds) ||
         semanticEdit && (matches[0].searchFieldId!==target.searchFieldId || matches[0].searchValueStamp!==target.searchValueStamp || !matches[0].searchField || now.document!==view.document))throw new ChatError('The accessible page or target moved. Inspect it again.')
     }
@@ -476,8 +867,15 @@ export class ExistingBrowser {
       await recheck()
       if(routineSearch && command.action==='type' && !service.allowSearch?.(scope,command.text))throw new ChatError('Authorization for this search expired before typing.')
       const token=semanticEdit?JSON.stringify({...scope,document:view.document,field:target.searchFieldId,searchValueStamp:target.searchValueStamp,paintedBounds:target.bounds}):view.token
-      const result=await perform(app,{action,label:target.label,text:command.action==='type'?command.text:command.action==='scroll'?command.direction:undefined,token},signal)
+      const filePicker=!!project && (command.action==='upload' || command.action==='click' && target.role==='AXButton' && /^(?:choose files?\b)|(?:^|:\s*)no files? (?:chosen|selected)$/i.test(target.label))
+      if(filePicker && !service.canSelectFile?.())throw new ChatError('File selection permission changed.')
+      const result=await perform(app,{action:filePicker?'open-file-picker':youtubeMedia?'media-click':action,label:target.label,text:command.action==='type'?command.text:command.action==='scroll'?command.direction:undefined,token},signal)
       this.check(app,input,signal)
+      if(filePicker){
+        if(!service.canSelectFile?.())throw new ChatError('File selection permission changed.')
+        verified=result.ok && result.verified
+        return {ok:verified,verified,inputIssued:result.inputIssued,message:result.message}
+      }
       verified=result.ok && result.verified
       if(verified && owner && routineSearch && command.action==='type' && result.windowToken && view.document){
         // Older helpers return a generic window token. Only the helper that
@@ -492,9 +890,14 @@ export class ExistingBrowser {
         }
       }
       if(command.action==='media'){
-        const after=await inspect()
-        verified=after.controls.filter(e=>e.enabled && /button$/i.test(e.role) && mediaButton(e.label,command.operation==='pause'?'play':'pause')).length===1
-        return {ok:verified,verified,message:verified?'Observed the playback control change: '+(command.operation==='pause'?'paused.':'playing.'):'The playback action was submitted but its state could not be verified. Inspect before retrying.'}
+        for(let attempt=0;attempt<6;attempt++){
+          const after=await inspectControl()
+          if(after.url!==view.url || after.document!==view.document)break
+          verified=after.controls.filter(e=>e.enabled && /button$/i.test(e.role) && mediaButton(e.label,command.operation==='pause'?'play':'pause')).length===1
+          if(verified)break
+          await delay(250,undefined,{signal})
+        }
+        return {ok:verified,verified,verifiedPlayback:verified,inputIssued:true,message:verified?'Observed the playback control change: '+(command.operation==='pause'?'paused.':'playing.'):'I used the playback control once, but could not verify the new playback state.'}
       }
       const verifiedDestination=verified && action==='click' && /link$/i.test(target.role)
         && !!result.pageURL && result.pageURL!==view.url
@@ -624,7 +1027,7 @@ export class ExistingBrowser {
     }
     if(!page)throw new ChatError('The authorized connection does not match the focused browser tab. Select the intended page.')
     const url=page.url()
-    if(!await this.service.publicURL(url))throw new ChatError('This page is outside authorized public browser access.')
+    if(!await this.service.publicURL(url,{app,pid,window:win.id,tab:tab.id,url}))throw new ChatError('This page is outside authorized browser access.')
     if(['video-result','first-video'].includes(command.action) && !/(^|\.)youtube\.com$/.test(new URL(url).hostname))throw new ChatError('Select a YouTube page for video controls.')
     if(command.action==='upload'||command.action==='download')throw new ChatError('File transfer is available in Athena’s dedicated browser with an approved file picker.')
     const observed=this.observations.get(page)
@@ -634,7 +1037,7 @@ export class ExistingBrowser {
     }
     if(['click','type','choose'].includes(command.action)){
       if(!observed || observed.url!==url || Date.now()-observed.at>60000)throw new ChatError('Inspect the current page before operating a control.')
-      if(!await this.service.confirm('Allow '+command.action+' on the selected control at '+new URL(url).hostname+'?'))throw new ChatError('Browser action declined.')
+      if((!this.service.routineControl?.({app,pid,window:win.id,tab:tab.id,url}) || ('label' in command && sensitiveComputerControl.test(command.label))) && !await this.service.confirm('Allow '+command.action+' on the selected control at '+new URL(url).hostname+'?'))throw new ChatError('Browser action declined.')
       await this.restoreAfterApproval(app,pid,win,tab.id,input,signal)
     }
     this.check(app,input,signal)

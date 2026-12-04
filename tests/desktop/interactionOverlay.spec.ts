@@ -83,10 +83,9 @@ test('signed floating voice highlights a real external control without taking fo
 
     // A separate stock macOS application follows the same trusted-installed-app path as other apps.
     const editor=await control.evaluate(async()=>{
-      const api=window.athena!,target=(await api.computerUseCheck('status')).installed?.find(a=>a.name==='TextEdit')
+      const api=window.athena!,target=(await api.authorizedApplications({action:'list'})).installed.find(a=>a.name==='TextEdit')
       if(!target)return false
-      const {settings}=await api.getSnapshot()
-      await api.updateSettings({computerUse:{...settings.computerUse,trustedInstalled:[target.key]}})
+      await api.authorizedApplications({action:'add',key:target.key})
       return true
     })
     expect(editor).toBe(true)

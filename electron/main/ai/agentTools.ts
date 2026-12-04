@@ -470,7 +470,9 @@ export class AgentTools {
           const summary = command ? summarizeLog(lastDiagnostics, 8000)
             : browserReport ? `Inspected ${browserReport.viewport?.width ?? 'unknown'} × ${browserReport.viewport?.height ?? 'unknown'} viewport; ${browserReport.consoleErrors?.length ?? 0} browser console errors.`
               : gitIdentityResult ? gitIdentityResult.complete ? 'Git identity found.' : 'Git identity check finished; inspect field statuses.' : 'Operation completed.'
-          chat.finishActivity(activity, { status: signal.aborted ? 'cancelled' : failed ? 'error' : 'complete', summary, fullOutput: command ? lastDiagnostics.slice(0, 70000) : undefined, changes })
+          const exitCode = result && typeof result === 'object' && 'exitCode' in result && (typeof result.exitCode === 'number' || result.exitCode === null) ? result.exitCode : undefined
+          const rawCommand = command && result && typeof result === 'object' && 'command' in result && typeof result.command === 'string' ? redactCommandDisplay(result.command).slice(0, 16_000) : undefined
+          chat.finishActivity(activity, { status: signal.aborted ? 'cancelled' : failed ? 'error' : 'complete', summary, fullOutput: command ? lastDiagnostics.slice(0, 70000) : undefined, changes, ...(exitCode !== undefined ? { exitCode } : {}), ...(rawCommand ? { rawCommand } : {}) })
           return limitToolOutput(output, settings.maxToolOutputChars)
         } catch (error) {
           const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined

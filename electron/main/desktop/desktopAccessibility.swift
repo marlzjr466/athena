@@ -106,6 +106,9 @@ func controls(_ window: AXUIElement, documentOnly: Bool = false) -> [(AXUIElemen
         let name = documentOnly && pageTextRole(role) ? pageFieldLabel(element) : label(element)
         guard !name.isEmpty else { continue }
         var item: [String: Any] = ["label": name, "role": role, "enabled": (attribute(element, "AXEnabled") as? Bool) ?? true]
+        if documentOnly && role == "AXLink", let url=documentURL(element), url.count <= 2048 {
+            item["linkURL"]=url
+        }
         if documentOnly && pageTextRole(role) && isSearchField(element,window) {
             item["searchField"]=true
             if let stamp=searchValueStamp(element) {
@@ -122,6 +125,83 @@ func controls(_ window: AXUIElement, documentOnly: Bool = false) -> [(AXUIElemen
         output.append((element, item))
     }
     return output
+}
+// YouTube places the channel credit beside the linked title. Read only the
+// first text in the metadata for this heading's own card.
+func suggestedVideoLabel(_ link:AXUIElement)->String {
+    let title=label(link)
+    guard let parent=attribute(link,"AXParent") else{return title}
+    let heading=parent as! AXUIElement
+    guard text(attribute(heading,"AXRole"))=="AXHeading",let owner=attribute(heading,"AXParent") else{return title}
+    let card=owner as! AXUIElement
+    guard text(attribute(card,"AXRole"))=="AXGroup",let siblings=attribute(card,"AXChildren") as? [AXUIElement],
+          siblings.count<=8,siblings.filter({text(attribute($0,"AXRole"))=="AXHeading"}).count==1,
+          let index=siblings.firstIndex(where:{CFEqual($0,heading)}),siblings.indices.contains(index+1) else{return title}
+    var nodes=[siblings[index+1]],offset=0
+    while offset<nodes.count && offset<32 {
+        let node=nodes[offset];offset+=1
+        let role=text(attribute(node,"AXRole"))
+        if role=="AXStaticText" {
+            let credit=text(attribute(node,"AXValue")).trimmingCharacters(in:.whitespacesAndNewlines)
+            if !credit.isEmpty{return title+" · "+String(credit.prefix(100))}
+        }
+        if ["AXGroup","AXLink"].contains(role),let kids=attribute(node,"AXChildren") as? [AXUIElement] {nodes.append(contentsOf:kids.prefix(6))}
+    }
+    return title
+}
+// Search-result discovery is read-only and emits only links in the actual
+// visible YouTube document. Global AX inventory caps must not hide them behind
+// navigation, filters or offscreen layout nodes.
+func visibleYouTubeResults(_ doc:AXUIElement, _ address:String, _ window:AXUIElement, suggestions:Bool=false) -> [(AXUIElement,[String:Any])] {
+    guard let page=URLComponents(string:address),page.scheme=="https",
+          ["www.youtube.com","youtube.com"].contains(page.host ?? ""),page.path==(suggestions ? "/watch" : "/results"),
+          let docFrame=elementFrame(doc),let windowFrame=elementFrame(window) else {return []}
+    let viewport=docFrame.intersection(windowFrame)
+    guard !viewport.isEmpty,!viewport.isNull else {return []}
+    var queue=[doc],offset=0,seen=Set<CFHashCode>(),output:[(AXUIElement,[String:Any])]=[]
+    let deadline=ProcessInfo.processInfo.systemUptime+2.0
+    while offset<queue.count && offset<3000 && output.count<100 && ProcessInfo.processInfo.systemUptime<deadline {
+        let node=queue[offset];offset += 1
+        guard seen.insert(CFHash(node)).inserted else {continue}
+        let role=text(attribute(node,"AXRole"))
+        if !CFEqual(node,doc) && ["AXWebArea","AXDocument","AXHTMLContent","AXTextField","AXSearchField","AXTextArea","AXComboBox","AXSecureTextField"].contains(role) {continue}
+        if role=="AXLink",let raw=documentURL(node),raw.count<=2048,let link=URLComponents(string:raw),
+           link.scheme==page.scheme,link.host==page.host,link.port==page.port,link.path=="/watch",
+           let frame=elementFrame(node),!frame.isEmpty,viewport.contains(CGPoint(x:frame.midX,y:frame.midY)),
+           (attribute(node,"AXEnabled") as? Bool) != false {
+            output.append((node,["label":suggestions ? suggestedVideoLabel(node) : "Video result","role":"AXLink","enabled":true,"linkURL":raw,"bounds":rectData(frame)]))
+        }
+        if let children=attribute(node,"AXChildren") as? [AXUIElement] {queue.append(contentsOf:children.prefix(200))}
+    }
+    return output
+}
+func youtubeMediaControls(_ doc:AXUIElement, _ address:String) -> [(AXUIElement,[String:Any])] {
+    guard let page=URLComponents(string:address),page.scheme=="https",
+          ["www.youtube.com","youtube.com"].contains(page.host ?? ""),page.path=="/watch",
+          page.queryItems?.contains(where:{$0.name=="v" && $0.value?.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil})==true else {return []}
+    let names=Set(["play","pause","play (k)","pause (k)","play video","pause video","resume","resume (k)","play keyboard shortcut k","pause keyboard shortcut k","resume keyboard shortcut k"])
+    var queue=[doc],offset=0,seen=Set<CFHashCode>(),output:[(AXUIElement,[String:Any])]=[]
+    let deadline=ProcessInfo.processInfo.systemUptime+1.5
+    while offset<queue.count && offset<2500 && output.count<16 && ProcessInfo.processInfo.systemUptime<deadline {
+        let node=queue[offset];offset += 1
+        guard seen.insert(CFHash(node)).inserted else {continue}
+        let role=text(attribute(node,"AXRole"))
+        if !CFEqual(node,doc) && ["AXWebArea","AXDocument","AXHTMLContent","AXTextField","AXSearchField","AXTextArea","AXComboBox","AXSecureTextField"].contains(role) {continue}
+        if role=="AXButton" {
+            let name=label(node)
+            if names.contains(name.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()),(attribute(node,"AXEnabled") as? Bool) != false {
+                var actions:CFArray?
+                if AXUIElementCopyActionNames(node,&actions) == .success,(actions as? [String])?.contains(kAXPressAction as String)==true {
+                    var item:[String:Any]=["label":name,"role":"AXButton","enabled":true]
+                    if let frame=elementFrame(node),!frame.isEmpty {item["bounds"]=rectData(frame)}
+                    output.append((node,item))
+                }
+            }
+        }
+        if let children=attribute(node,"AXChildren") as? [AXUIElement] {queue.append(contentsOf:children.prefix(200))}
+    }
+    let shortcut=output.filter{let name=($0.1["label"] as? String)?.lowercased() ?? "";return name.hasSuffix(" (k)") || name.hasSuffix(" keyboard shortcut k")}
+    return shortcut.isEmpty ? output : shortcut
 }
 func json(_ value: Any) throws -> String { String(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), encoding: .utf8)! }
 struct VisualPoint: Decodable { let x: Double; let y: Double }
@@ -216,7 +296,7 @@ func visualInput(_ bundle: String, _ data: String, _ preview:Bool) throws -> [St
                            targetPid:app.processIdentifier,athenaPid:getppid(),overlay:gesture.overlay)
     }
     func post(_ type:CGEventType,_ point:CGPoint,_ count:Int64=1) throws {
-        guard let event=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:.left) else {throw Failure(message:"Could not form pointer input.")}
+        guard let event=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:type == .rightMouseDown || type == .rightMouseUp ? .right : .left) else {throw Failure(message:"Could not form pointer input.")}
         event.setIntegerValueField(.mouseEventClickState,value:count)
         event.postToPid(app.processIdentifier)
     }
@@ -247,6 +327,9 @@ func visualInput(_ bundle: String, _ data: String, _ preview:Bool) throws -> [St
         let x=gesture.scrollX ?? 0,y=gesture.scrollY ?? 0
         guard abs(Int(x))<=2400,abs(Int(y))<=2400,let event=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:2,wheel1:-y,wheel2:-x,wheel3:0) else {throw Failure(message:"Unsupported scroll distance.")}
         event.location=start;event.postToPid(app.processIdentifier);return ["ok":true]
+    }
+    if gesture.operation=="right_click" {
+        try post(.rightMouseDown,start);try post(.rightMouseUp,start);return ["ok":true]
     }
     if gesture.operation=="double_click" {
         try post(.leftMouseDown,start);try post(.leftMouseUp,start)
@@ -293,6 +376,12 @@ func documentURL(_ document:AXUIElement) -> String? {
     let url=(raw as? URL) ?? URL(string:text(raw))
     guard let url,["https","http"].contains(url.scheme?.lowercased() ?? ""),url.host != nil,url.user==nil,url.password==nil else{return nil}
     return url.absoluteString
+}
+func warmChromiumDocument(_ bundle:String,_ app:AXUIElement,_ window:AXUIElement,_ stillFocused:() -> Bool) {
+    guard ["com.google.Chrome","com.microsoft.edgemac"].contains(bundle), stillFocused(), pageDocument(window)==nil else {return}
+    // Chromium initializes its renderer tree on demand for authorized assistive clients.
+    _=AXUIElementSetAttributeValue(app,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
+    _=until(timeout:3.5,interval:0.12){!stillFocused() || pageDocument(window) != nil}
 }
 // Resolve only the selected accessible link. Chromium can abbreviate URLs in
 // the CUA tree. A repeated title is safe only when every match goes to the same URL.
@@ -470,6 +559,7 @@ struct BackgroundWindowScope:Decodable {
     let foreground:Int32?
     let url:String?
     let document:String?
+    let scopedTab:Bool?
 }
 func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query:String,_ expected:String) throws -> [String:Any] {
     let scope=try JSONDecoder().decode(BackgroundWindowScope.self,from:Data(expected.utf8))
@@ -482,6 +572,7 @@ func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query
     guard rows.count==1 else {throw Failure(message:"The authorized background browser window is unavailable.")}
     let win=rows[0]
     func pinnedDocument(_ requirePrior:Bool) throws -> (AXUIElement,String) {
+        if scope.scopedTab==true,scope.foreground != NSWorkspace.shared.frontmostApplication?.processIdentifier {throw Failure(message:"The foreground application changed. Background input stopped.")}
         guard !process.isTerminated,!process.isHidden,(attribute(win,"AXMinimized") as? Bool) != true,let frame=elementFrame(win),
               let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
               list.contains(where:{ row in
@@ -490,7 +581,7 @@ func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query
                         (row[kCGWindowLayer as String] as? Int)==0,let bounds=row[kCGWindowBounds as String] as? NSDictionary else {return false}
                   return CGRect(dictionaryRepresentation:bounds as CFDictionary)==frame
               }) else {throw Failure(message:"The authorized background window is hidden, minimized, closed or has a different capture identity.")}
-        if binding {
+        if binding && scope.scopedTab != true {
             let workspace=NSWorkspace.shared
             guard let observed=scope.foreground,observed>0,observed != scope.pid,
                   let front=workspace.frontmostApplication,front.processIdentifier==observed,!front.isTerminated,
@@ -540,6 +631,89 @@ func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query
         ["app":bundle,"window":text(attribute(win,"AXTitle")),"verified":ok,"changed":ok && issued,"inputIssued":issued,"message":message,
          "pageURL":address ?? url,"pageReference":String(CFHash(observed ?? doc)),"elements":items,"windowToken":expected]
     }
+    if action=="background-video" {
+        guard selector.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil else{return reply(false,"A verified video result is required.")}
+        func video(_ address:String)->String? {
+            guard let c=URLComponents(string:address),c.scheme=="https",["www.youtube.com","youtube.com"].contains(c.host ?? ""),c.path=="/watch" else{return nil}
+            return c.queryItems?.first(where:{$0.name=="v"})?.value
+        }
+        guard let result=visibleYouTubeResults(doc,url,win,suggestions:video(url) != nil).first(where:{video($0.1["linkURL"] as? String ?? "")==selector}) else{return reply(false,"The selected result is no longer visible.")}
+        var actions:CFArray?
+        guard AXUIElementCopyActionNames(result.0,&actions) == .success,(actions as? [String])?.contains(kAXPressAction as String)==true else{return reply(false,"This video link does not expose a background press.")}
+        _=try pinnedDocument(true)
+        guard AXUIElementPerformAction(result.0,kAXPressAction as CFString) == .success else{return reply(false,"The browser did not confirm the selected video link.",true)}
+        let deadline=Date().addingTimeInterval(3.0)
+        repeat{
+            if let (current,address)=try? pinnedDocument(false),video(address)==selector{return reply(true,"Verified the selected video in the same tab.",true,[],current,address)}
+            Thread.sleep(forTimeInterval:0.08)
+        }while Date()<deadline
+        return reply(false,"The video link received a press once. Its destination could not be verified.",true)
+    }
+    if action=="background-volume" || action=="background-adjust-volume" {
+        guard let page=URLComponents(string:url),page.scheme=="https",["www.youtube.com","youtube.com"].contains(page.host ?? ""),page.path=="/watch" else{return reply(false,"Open a YouTube video to adjust its volume.")}
+        var nodes=[doc],offset=0,sliders=[AXUIElement](),seen=Set<CFHashCode>()
+        while offset<nodes.count && offset<2600 {
+            let node=nodes[offset];offset+=1
+            guard seen.insert(CFHash(node)).inserted,!secure(node) else{continue}
+            let role=text(attribute(node,"AXRole"))
+            if !CFEqual(node,doc) && ["AXWebArea","AXDocument","AXHTMLContent"].contains(role){continue}
+            if role=="AXSlider",["volume","volume slider","lakas ng tunog"].contains(label(node).lowercased()),(attribute(node,"AXEnabled") as? Bool) != false {sliders.append(node)}
+            if let children=attribute(node,"AXChildren") as? [AXUIElement]{nodes.append(contentsOf:children.prefix(150))}
+        }
+        guard sliders.count==1 else{return reply(false,"YouTube did not expose one adjustable player volume control.")}
+        let slider=sliders[0],name=label(slider)
+        _=try pinnedDocument(true)
+        var item:[String:Any]=["role":"AXSlider","label":name,"enabled":true]
+        if let frame=elementFrame(slider){item["bounds"]=rectData(frame)}
+        if action=="background-volume"{return reply(true,"Located the player volume.",false,[item])}
+        guard name==selector,["louder","quieter"].contains(query),
+              let prior=attribute(slider,"AXValue") as? NSNumber,
+              let low=attribute(slider,"AXMinValue") as? NSNumber,let high=attribute(slider,"AXMaxValue") as? NSNumber,high.doubleValue>low.doubleValue else{return reply(false,"The player’s volume range is unavailable.")}
+        let delta=(high.doubleValue-low.doubleValue)*0.1*(query=="louder" ? 1 : -1)
+        let next=max(low.doubleValue,min(high.doubleValue,prior.doubleValue+delta))
+        if next==prior.doubleValue{return reply(true,"The player volume is already at its limit.")}
+        var writable=DarwinBoolean(false)
+        let gesture=query=="louder" ? kAXIncrementAction : kAXDecrementAction
+        var actions:CFArray?
+        let sent:AXError
+        _=try pinnedDocument(true)
+        if AXUIElementIsAttributeSettable(slider,kAXValueAttribute as CFString,&writable) == .success,writable.boolValue {
+            sent=AXUIElementSetAttributeValue(slider,kAXValueAttribute as CFString,NSNumber(value:next))
+        } else if AXUIElementCopyActionNames(slider,&actions) == .success,(actions as? [String])?.contains(gesture as String)==true {
+            sent=AXUIElementPerformAction(slider,gesture as CFString)
+        } else{return reply(false,"This player does not support background volume adjustment.")}
+        let verified=sent == .success && until(timeout:0.7){
+            guard let value=attribute(slider,"AXValue") as? NSNumber else{return false}
+            return query=="louder" ? value.doubleValue>prior.doubleValue : value.doubleValue<prior.doubleValue
+        }
+        _=try pinnedDocument(true)
+        return reply(verified,verified ? "Verified the new player volume." : "The player volume change could not be verified.",true)
+    }
+    if action=="background-suggestions" {return reply(true,"Read suggested videos in the selected player.",false,visibleYouTubeResults(doc,url,win,suggestions:true).map{$0.1})}
+    if action=="background-results" || action=="background-player" || action=="background-play" || action=="background-pause" {
+        _=try pinnedDocument(true)
+        if action=="background-results"{return reply(true,"Inspected YouTube result links.",false,visibleYouTubeResults(doc,url,win).map{$0.1})}
+        let buttons=youtubeMediaControls(doc,url)
+        if action=="background-player"{return reply(!buttons.isEmpty,"Inspected the YouTube player controls.",false,buttons.map{$0.1})}
+        let wantPause=action=="background-pause"
+        func requested(_ item:(AXUIElement,[String:Any]))->Bool {
+            let name=(item.1["label"] as? String ?? "").lowercased()
+            return wantPause ? name.hasPrefix("pause") : name.hasPrefix("play") || name.hasPrefix("resume")
+        }
+        guard buttons.count==1 else{return reply(false,"YouTube did not expose a unique playback control.")}
+        if !requested(buttons[0]) {return reply(true,wantPause ? "YouTube is already paused." : "YouTube is already playing.")}
+        _=try pinnedDocument(true)
+        guard label(buttons[0].0)==selector else{return reply(false,"The observed playback control changed.")}
+        let sent=AXUIElementPerformAction(buttons[0].0,kAXPressAction as CFString)
+        if sent != .success {return reply(false,"YouTube did not confirm the playback press.",true)}
+        for _ in 0..<10 {
+            _=try pinnedDocument(true)
+            let fresh=youtubeMediaControls(doc,url)
+            if fresh.count==1 && !requested(fresh[0]) {return reply(true,wantPause ? "Verified that YouTube is paused." : "Verified that YouTube is playing.",true)}
+            Thread.sleep(forTimeInterval:0.08)
+        }
+        return reply(false,"The playback control was pressed once. The resulting player state is unverified.",true)
+    }
     let items=controls(doc,documentOnly:true)
     if action=="background-inspect" {
         _=try pinnedDocument(true)
@@ -562,13 +736,14 @@ func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query
         _=try pinnedDocument(true)
         return reply(matches,matches ? "The authorized background search field contains the requested text. No form was submitted." : "Background text entry was requested once. Its resulting value could not be verified.",true)
     }
-    guard action=="background-submit-search",text(attribute(field,"AXValue"))==query else {return reply(false,"The observed background field does not contain the exact requested search query.")}
+    guard ["background-search-button","background-submit-search"].contains(action),text(attribute(field,"AXValue"))==query else {return reply(false,"The observed background field does not contain the exact requested search query.")}
     guard let form=searchForm(field,doc) else {return reply(false,"No verified search form owns this field. Focus the browser to submit the query.")}
     guard let (button,item)=searchButton(in:form,document:doc,items:items) else {return reply(false,"The same search form must expose exactly one enabled Search button. Focus the browser to submit with Enter.")}
     _=try pinnedDocument(true)
     guard text(attribute(field,"AXValue"))==query,!secure(field),let fieldOwner=searchForm(field,doc),CFEqual(fieldOwner,form),
           let buttonOwner=searchForm(button,doc),CFEqual(buttonOwner,form),(attribute(button,"AXEnabled") as? Bool) != false,
           label(button)==item["label"] as? String else {return reply(false,"The background form, query or search button changed before activation.")}
+    if action=="background-search-button"{return reply(true,"Located the submit button for the verified search field.",false,[item])}
     guard AXUIElementPerformAction(button,kAXPressAction as CFString) == .success else {return reply(false,"The browser rejected the background search button press. Inspect before trying another action.",true)}
     let deadline=Date().addingTimeInterval(3)
     repeat {
@@ -579,6 +754,166 @@ func backgroundBrowser(_ bundle:String,_ action:String,_ selector:String,_ query
     } while Date()<deadline
     return reply(false,"The background search button was pressed once. The expected navigation could not be verified. Inspect the target before continuing.",true)
 }
+// Covered-window actions address AX objects only. The helper never activates
+// this process, raises its window, synthesizes keys or moves the system pointer.
+// Some macOS apps keep their main window in a different Space and return
+// an empty AXWindows array. Verify the additional public AX identities by PID.
+func applicationWindows(_ app:AXUIElement,_ pid:pid_t)->[AXUIElement] {
+    var list=attribute(app,"AXWindows") as? [AXUIElement] ?? []
+    for key in ["AXMainWindow","AXFocusedWindow"] {
+        if let w=axElement(app,key),!list.contains(where:{CFEqual($0,w)}) {list.append(w)}
+    }
+    return list.filter{w in var owner:pid_t=0;return AXUIElementGetPid(w,&owner) == .success && owner==pid && text(attribute(w,"AXRole"))=="AXWindow"}
+}
+// Query just the requested application's Dock badge. An absent badge gives no
+// evidence about the state of an inbox or individual messages.
+func applicationBadge(_ process:NSRunningApplication)->String? {
+    guard let url=process.bundleURL?.standardizedFileURL,
+          let dock=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.dock").first else{return nil}
+    let root=AXUIElementCreateApplication(dock.processIdentifier)
+    AXUIElementSetMessagingTimeout(root,0.2)
+    var queue=[root],offset=0
+    while offset<queue.count && offset<250{
+        let item=queue[offset];offset+=1
+        if text(attribute(item,"AXSubrole"))=="AXApplicationDockItem"{
+            if let target=attribute(item,"AXURL") as? URL,target.isFileURL,target.standardizedFileURL==url{
+                let status=text(attribute(item,"AXStatusLabel")).trimmingCharacters(in:.whitespacesAndNewlines)
+                return status.isEmpty ? nil:String(status.prefix(160))
+            }
+            continue
+        }
+        if let children=attribute(item,"AXChildren") as? [AXUIElement]{queue.append(contentsOf:children.prefix(150))}
+    }
+    return nil
+}
+struct NativeWindowPin: Decodable {let pid:Int32;let window:String;let capture:String;let foreground:Int32;let element:String?;let path:String?;let includeBadge:Bool?}
+func coveredWindowAction(_ bundle:String,_ operation:String,_ name:String,_ value:String,_ raw:String)throws->[String:Any] {
+    let pin=try JSONDecoder().decode(NativeWindowPin.self,from:Data(raw.utf8))
+    guard AXIsProcessTrusted(),let process=NSRunningApplication(processIdentifier:pin.pid),process.bundleIdentifier==bundle, pin.path==nil || process.bundleURL?.path==pin.path,
+          pin.foreground>0 else {throw Failure(message:"Authorized window or Accessibility permission is unavailable.")}
+    let app=AXUIElementCreateApplication(pin.pid)
+    AXUIElementSetMessagingTimeout(app,0.8)
+    func window() throws -> AXUIElement {
+        guard !process.isTerminated,!process.isHidden,NSWorkspace.shared.frontmostApplication?.processIdentifier==pin.foreground,
+              let w=applicationWindows(app,pin.pid).first(where:{String(CFHash($0))==pin.window}),
+              (attribute(w,"AXMinimized") as? Bool) != true else {
+            throw Failure(message:"The selected accessibility window or foreground application changed.")
+        }
+        if !pin.capture.isEmpty {
+            guard let bounds=elementFrame(w),let rows=CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
+                  rows.contains(where:{row in
+                      guard let number=row[kCGWindowNumber as String] as? NSNumber,"window:"+number.stringValue+":0"==pin.capture,
+                            (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pin.pid,let item=row[kCGWindowBounds as String] as? NSDictionary else{return false}
+                      return CGRect(dictionaryRepresentation:item as CFDictionary)==bounds
+                  }) else {throw Failure(message:"The selected window surface changed. Inspect the window again.")}
+        }
+        return w
+    }
+    let w=try window()
+    let useDocument = !["com.apple.calculator","com.apple.TextEdit","com.apple.finder","com.apple.Notes"].contains(bundle)
+    if useDocument,pageDocument(w)==nil {
+        // Electron exposes its renderer tree to assistive clients on demand.
+        let manual=AXUIElementSetAttributeValue(app,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+        let enhanced=AXUIElementSetAttributeValue(app,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
+        if manual == .success || enhanced == .success {
+            _=until(timeout:1.2,interval:0.08){pageDocument(w) != nil}
+            _=try window()
+        }
+    }
+    func inventory()->[(AXUIElement,[String:Any])]{
+        if useDocument,let document=pageDocument(w) {
+            // Traverse layout containers without filling the published control
+            // budget before reaching Explorer rows and editor tabs.
+            return controls(document,documentOnly:true)
+        }
+        let all=controls(w,documentOnly:false)
+        guard bundle=="com.apple.finder" else{return all}
+        // Finder's sidebar can consume the bounded results before file icons
+        // and rows appear. Inspect the window's file view before its chrome.
+        let fileViews=all.filter{pair in
+            let role=pair.1["role"] as? String ?? "",label=(pair.1["label"] as? String ?? "").lowercased()
+            return ["AXList","AXBrowser","AXOutline","AXTable"].contains(role) && ["icon view","column view","list view","gallery view"].contains(label)
+        }
+        var seen=Set<CFHashCode>()
+        return Array((fileViews.flatMap{controls($0.0)}+all).filter{seen.insert(CFHash($0.0)).inserted}.prefix(120))
+    }
+    let items=inventory()
+    func rows(_ items:[(AXUIElement,[String:Any])])->[[String:Any]] {
+        items.filter{!secure($0.0)}.map { pair in
+            var row=pair.1;row["ref"]=String(CFHash(pair.0))
+            var actions:CFArray?
+            if AXUIElementCopyActionNames(pair.0,&actions) == .success,(actions as? [String])?.contains(kAXPressAction as String)==true {row["actions"]=["press"]}
+            if bundle=="com.apple.TextEdit",row["role"] as? String=="AXTextArea"{row["value"]=String(text(attribute(pair.0,"AXValue")).prefix(500))}
+            return row
+        }
+    }
+    func receipt(_ verified:Bool,_ sent:Bool,_ list:[(AXUIElement,[String:Any])],_ message:String)->[String:Any]{
+        ["ok":verified,"verified":verified,"inputIssued":sent,"elements":rows(list),"message":message]
+    }
+    if operation=="inspect" {
+        var result=receipt(true,false,items,"Inspected the selected window.")
+        if pin.includeBadge==true,let badge=applicationBadge(process){result["applicationBadge"]=badge}
+        _=try window()
+        return result
+    }
+    let matches=items.filter{!secure($0.0) && String(CFHash($0.0))==pin.element && ($0.1["label"] as? String)==name && ($0.1["enabled"] as? Bool)==true}
+    guard matches.count==1 else{throw WindowTargetFailure(code:"stale-before-input",message:"The selected control changed before input.")}
+    let item=matches[0].0,role=text(attribute(item,"AXRole"))
+    let prior=try json(rows(items))
+    _=try window()
+    if operation=="press" {
+        if bundle=="com.apple.calculator",["all clear","clear"].contains(name.lowercased()),
+           !items.contains(where:{$0.1["label"] as? String=="Last Expression"}),
+           items.filter({$0.1["role"] as? String=="AXStaticText"}).compactMap({$0.1["value"] as? String}).map({$0.replacingOccurrences(of:"\u{200E}",with:"")}) == ["0"] {
+            return receipt(true,false,items,"Calculator already displays zero.")
+        }
+        var actions:CFArray?
+        guard AXUIElementCopyActionNames(item,&actions) == .success,(actions as? [String])?.contains(kAXPressAction as String)==true else{return receipt(false,false,items,"This control does not expose a background press.")}
+        let result=AXUIElementPerformAction(item,kAXPressAction as CFString)
+        if result != .success {return receipt(false,true,[],"The application did not confirm the background press. Check it before repeating.")}
+    } else {
+        let key:String,desired:CFTypeRef
+        var owner=item
+        if operation=="text" && !secure(item) && ["AXTextArea","AXTextField"].contains(role) {key="AXValue";desired=value as CFString}
+        else if operation=="select" && ["AXRow","AXCell","AXImage","AXTab","AXRadioButton","AXListBoxOption"].contains(role) {
+            var selectable=DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(item,"AXSelected" as CFString,&selectable) == .success,selectable.boolValue {
+                key="AXSelected";desired=kCFBooleanTrue
+            } else {
+                guard bundle=="com.apple.finder" else{return receipt(false,false,items,"The selected item does not expose a writable selection.")}
+                // In icon view Finder selects the file's enclosing group via its collection list.
+                var ancestor=axElement(item,"AXParent"),group:AXUIElement?,collection:AXUIElement?
+                for _ in 0..<8 {
+                    guard let current=ancestor,!CFEqual(current,w) else{break}
+                    if group==nil,text(attribute(current,"AXRole"))=="AXGroup"{group=current}
+                    if text(attribute(current,"AXSubrole"))=="AXCollectionList"{collection=current;break}
+                    ancestor=axElement(current,"AXParent")
+                }
+                guard let group=group,let collection=collection else{return receipt(false,false,items,"Finder did not expose a selectable file in this view.")}
+                owner=collection;key="AXSelectedChildren";desired=[group] as CFArray
+            }
+        }
+        else if (operation=="scroll-down" || operation=="scroll-up") && role=="AXScrollBar",let current=attribute(item,"AXValue") as? NSNumber {
+            key="AXValue";desired=NSNumber(value:min(1,max(0,current.doubleValue+(operation=="scroll-down" ? 0.35 : -0.35))))
+        } else {return receipt(false,false,items,"This element does not support that background action.")}
+        var writable=DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(owner,key as CFString,&writable) == .success,writable.boolValue else{return receipt(false,false,items,"The application exposes this attribute as read-only.")}
+        if let old=attribute(owner,key),CFEqual(old,desired){return receipt(true,false,items,"The selected control already has the requested value.")}
+        let status=AXUIElementSetAttributeValue(owner,key as CFString,desired)
+        guard status == .success else{return receipt(false,true,[],"The application did not confirm the requested change.")}
+        guard (try? window()) != nil else{return receipt(false,true,[],"Input was sent once and the selected window or foreground changed. Inspect its resulting state.")}
+        let verified=until(timeout:0.45){attribute(owner,key).map{CFEqual($0,desired)}==true}
+        guard (try? window()) != nil else{return receipt(false,true,[],"Input was sent once and the selected window or foreground changed. Inspect its resulting state.")}
+        return receipt(verified,true,inventory(),verified ? "Verified the requested control value." : "The requested value could not be verified.")
+    }
+    for _ in 0..<7 {
+        guard (try? window()) != nil else{return receipt(false,true,[],"Input was sent once and the selected window or foreground changed. Inspect its resulting state.")}
+        let after=inventory()
+        if try json(rows(after)) != prior{return receipt(true,true,after,"The selected window changed after the press. Inspect the resulting state.")}
+        Thread.sleep(forTimeInterval:0.045)
+    }
+    return receipt(false,true,[],"The control received a press once. Its result could not be verified.")
+}
 func workspaceAction(_ bundle:String,_ data:String) throws -> [String:Any] {
     let r=try JSONDecoder().decode(WorkspaceRequest.self,from:Data(data.utf8))
     let workspace=NSWorkspace.shared
@@ -588,7 +923,7 @@ func workspaceAction(_ bundle:String,_ data:String) throws -> [String:Any] {
         let selected=front()
         let regular=workspace.runningApplications.filter{$0.activationPolicy == .regular && !$0.isTerminated}
         let ordered=regular.filter{$0.processIdentifier==selected}+regular.filter{$0.processIdentifier != selected}
-        return ["apps":ordered.prefix(200).map{["app":$0.bundleIdentifier ?? "","name":$0.localizedName ?? "","active":$0.processIdentifier==selected] as [String:Any]}]
+        return ["apps":ordered.prefix(200).map{["app":$0.bundleIdentifier ?? "","name":$0.localizedName ?? "","active":$0.processIdentifier==selected,"path":$0.bundleURL?.path ?? ""] as [String:Any]}]
     }
     let browserBundles=["com.google.Chrome","com.microsoft.edgemac","com.apple.Safari","org.mozilla.firefox"]
     let isBrowser=browserBundles.contains(bundle)
@@ -603,25 +938,37 @@ func workspaceAction(_ bundle:String,_ data:String) throws -> [String:Any] {
     }
     let app=AXUIElementCreateApplication(target.processIdentifier)
     AXUIElementSetMessagingTimeout(app,0.65)
-    func windows()->[AXUIElement] { (attribute(app,"AXWindows") as? [AXUIElement] ?? []).filter { text(attribute($0,"AXRole"))=="AXWindow" } }
+    func windows()->[AXUIElement] { applicationWindows(app,target.processIdentifier) }
     func focused(_ list:[AXUIElement])->AXUIElement? {
         axElement(app,"AXFocusedWindow") ?? axElement(app,"AXMainWindow") ?? list.first
     }
     func key(_ e:AXUIElement)->String {String(CFHash(e))}
     func isFront(_ w:AXUIElement)->Bool {front()==target.processIdentifier && focused(windows()).map({CFEqual($0,w)}) == true}
+    if r.operation=="observe" && r.details != false && windows().isEmpty {
+        let manual=AXUIElementSetAttributeValue(app,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+        let enhanced=AXUIElementSetAttributeValue(app,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
+        if manual == .success || enhanced == .success {_=until(timeout:0.8,interval:0.08){!windows().isEmpty}}
+    }
     let list=r.details==false ? [] : windows(), chosen=r.details==false ? nil : focused(list)
     if r.operation=="observe" {
+        let otherSpaces = !isBrowser && !target.isHidden ? CGWindowListCopyWindowInfo([.optionAll,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? [] : []
         let info=list.map { w -> [String:Any] in
             var item:[String:Any]=["id":key(w),"focused":chosen.map({CFEqual($0,w)}) ?? false,"minimized":(attribute(w,"AXMinimized") as? Bool) ?? false,"hidden":target.isHidden,"maximized":attribute(w,"AXZoomed") as? Bool as Any? ?? NSNull()]
+            if !isBrowser {
+                let title=text(attribute(w,"AXTitle"))
+                if !title.isEmpty && title.count<=512 && list.filter({text(attribute($0,"AXTitle"))==title}).count==1 {item["uniqueWindowTitle"]=title}
+            }
             if let rect=elementFrame(w) {
                 item["bounds"]=rectData(rect)
-                let matches=onScreen.filter { row in
+                let sameWindow:([String:Any])->Bool = { row in
                     guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==target.processIdentifier,
                           (row[kCGWindowLayer as String] as? Int)==0,
                           let data=row[kCGWindowBounds as String] as? NSDictionary,
                           let frame=CGRect(dictionaryRepresentation:data as CFDictionary) else{return false}
                     return frame.equalTo(rect)
                 }
+                let visible=onScreen.filter(sameWindow)
+                let matches=visible.isEmpty && item["minimized"] as? Bool==false ? otherSpaces.filter(sameWindow) : visible
                 if matches.count==1,let number=matches[0][kCGWindowNumber as String] as? NSNumber {
                     item["captureId"]="window:\(number.uint32Value):0"
                 }
@@ -639,6 +986,9 @@ func workspaceAction(_ bundle:String,_ data:String) throws -> [String:Any] {
                           !target.isHidden, !((attribute(w,"AXMinimized") as? Bool) ?? false),
                           let active=focused(windows()), CFEqual(active,w) else { return false }
                     return selectedTab(selected[0])
+                }
+                if selected.count==1 && (isFront(w) || matchesRequestedTab()) {
+                    warmChromiumDocument(bundle,app,w){(isFront(w) || matchesRequestedTab()) && selectedTab(selected[0])}
                 }
                 if selected.count==1, isFront(w) || matchesRequestedTab(),
                    let doc=pageDocument(w),let address=documentURL(doc),address.utf16.count<=2048,
@@ -794,18 +1144,28 @@ func monitorForeground() {
 
 func result() throws -> [String: Any] {
     let args = Array(CommandLine.arguments.dropFirst())
+    if args==["chrome-automation-status"] {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier:"com.google.Chrome").isEmpty else{return ["status":"Chrome closed"]}
+        let descriptor=NSAppleEventDescriptor(bundleIdentifier:"com.google.Chrome")
+        guard let target=descriptor.aeDesc else{return ["status":"unavailable"]}
+        let code=AEDeterminePermissionToAutomateTarget(target,typeWildCard,typeWildCard,false)
+        return ["status":code==noErr ? "allowed" : code == -1743 ? "denied" : code == -1744 ? "not yet requested" : "unavailable"]
+    }
     if args==["watch-focus"] {monitorForeground();return [:]}
     if args.count==3 && args[1]=="workspace" && args[0].count<200 && args[2].utf8.count<=16384 {return try workspaceAction(args[0],args[2])}
     guard [5,6].contains(args.count), args[0].count < 200, args[2].count <= 160, args[3].count <= 2000 else { throw Failure(message: "Invalid desktop action.") }
     let bundle = args[0], pageOnly=args[1].hasPrefix("web-"), action = pageOnly ? String(args[1].dropFirst(4)) : args[1], selector = args[2], input = args[3], expected = args[4]
     let browsers=["com.google.Chrome","com.microsoft.edgemac","com.apple.Safari","org.mozilla.firefox"]
-    if pageOnly && browsers.contains(bundle) && ["background-bind","background-inspect","background-set-text","background-submit-search"].contains(action) {
+    if pageOnly && browsers.contains(bundle) && ["background-bind","background-inspect","background-set-text","background-search-button","background-submit-search","background-results","background-suggestions","background-video","background-player","background-play","background-pause","background-volume","background-adjust-volume"].contains(action) {
         return try backgroundBrowser(bundle,action,selector,input,expected)
     }
+    if !pageOnly && action.hasPrefix("covered-") {
+        return try coveredWindowAction(bundle,String(action.dropFirst(8)),selector,input,expected)
+    }
     let checkingSearch=pageOnly && ["set-search-text","prepare-search","submit-search"].contains(action)
-    if pageOnly && (!browsers.contains(bundle) || !["inspect","click","set-text","scroll","set-search-text","prepare-search","submit-search"].contains(action)){throw Failure(message:"Unsupported browser page action.")}
+    if pageOnly && (!browsers.contains(bundle) || !["inspect","video-results","media-controls","media-click","click","open-file-picker","set-text","scroll","set-search-text","prepare-search","submit-search"].contains(action)){throw Failure(message:"Unsupported browser page action.")}
     if action == "visual" || action == "visual-preview" { return try visualInput(bundle,input,action == "visual-preview") }
-    guard ["inspect", "click", "set-text", "scroll", "shortcut", "window"].contains(action) || checkingSearch else { throw Failure(message: "Unsupported desktop action.") }
+    guard ["inspect", "video-results", "media-controls", "media-click", "click", "open-file-picker", "set-text", "scroll", "shortcut", "window"].contains(action) || checkingSearch else { throw Failure(message: "Unsupported desktop action.") }
     guard AXIsProcessTrusted() else { throw Failure(message: "macOS denied Accessibility for Athena's desktop helper. Review the running Athena copy in System Settings.") }
     func inForeground(_ candidate:NSRunningApplication) -> Bool {
         NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.processIdentifier
@@ -825,12 +1185,7 @@ func result() throws -> [String: Any] {
         return first
     }
     let target = try window(), title = text(attribute(target, "AXTitle"))
-    if action=="inspect" && inForeground(running) && ["com.google.Chrome","com.microsoft.edgemac"].contains(bundle) && pageDocument(target)==nil {
-        // Chromium exposes its renderer tree on demand to authorized assistive clients.
-        // The AX setter can return notImplemented while Chrome asynchronously enables its tree.
-        _=AXUIElementSetAttributeValue(application,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
-        _=until(timeout:3.5,interval:0.12){pageDocument(target) != nil || !inForeground(running)}
-    }
+    if ["inspect","video-results","media-controls"].contains(action) {warmChromiumDocument(bundle,application,target){inForeground(running)}}
     let document=pageOnly ? pageDocument(target) : nil
     let url=document.flatMap(documentURL)
     if pageOnly && (!inForeground(running) || url==nil) {throw Failure(message:"The browser did not expose a single focused HTTP or HTTPS document. Select a public page and inspect it again.")}
@@ -842,17 +1197,26 @@ func result() throws -> [String: Any] {
         if pageOnly,let doc=pageDocument(window) {values["document"]=CFHash(doc);values["url"]=documentURL(doc)}
         return try json(values)
     }
-    let identity = try token(target), before = controls(document ?? target, documentOnly:pageOnly)
+    let identity = try token(target)
+    let before:[(AXUIElement,[String:Any])]
+    if action=="video-results",let document,let url {before=visibleYouTubeResults(document,url,target)}
+    else if ["media-controls","media-click"].contains(action),let document,let url {before=youtubeMediaControls(document,url)}
+    else {before=controls(document ?? target, documentOnly:pageOnly)}
     func response(_ items: [(AXUIElement, [String: Any])], _ verified: Bool, _ changed: Bool, _ message: String) -> [String: Any] {
         var data:[String:Any]=["app": bundle, "window": title, "windowToken": identity, "elements": items.map { $0.1 }, "verified": verified, "changed": changed, "message": message]
         if let url {data["pageURL"]=url}
         if let document {data["pageReference"]=String(CFHash(document))}
         if checkingSearch && action=="submit-search" {data["inputIssued"]=false}
-        if action=="inspect",let document,let frame=elementFrame(document) {data["pageBounds"]=rectData(frame)}
+        if (action=="inspect" || action=="video-results"),let document,let frame=elementFrame(document) {data["pageBounds"]=rectData(frame)}
         return data
     }
+    if ["video-results","media-controls"].contains(action) {
+        guard pageOnly,inForeground(running),let original=document,let fresh=pageDocument(try window()),
+              CFEqual(original,fresh),url==documentURL(fresh) else {throw Failure(message:"The focused results document changed.")}
+        return response(before,true,false,action=="video-results" ? "Visible YouTube results were read." : "YouTube playback controls were read.")
+    }
     if action == "inspect" { return response(before, true, false, "Accessible controls were read.") }
-    guard checkingSearch || expected == identity else { throw Failure(message: "The application window changed or has not been observed. Inspect it again before acting.") }
+    guard checkingSearch || expected == identity else { throw WindowTargetFailure(code:"stale-before-input",message:"The application window changed before input. Inspect the target again.") }
     if action == "window" {
         func minimized() -> Bool { (attribute(target, "AXMinimized") as? Bool) == true }
         guard try token(window()) == expected else { throw Failure(message: "The target window changed.") }
@@ -901,7 +1265,25 @@ func result() throws -> [String: Any] {
     let element = matches.first?.0
     if let element, (attribute(element, "AXEnabled") as? Bool) == false { throw Failure(message: "The control is disabled.") }
     // Recheck the target immediately before issuing the single action.
-    guard inForeground(running), try (checkingSearch || token(window()) == identity) else { throw Failure(message: "The target window changed. Inspect it again.") }
+    guard inForeground(running), try (checkingSearch || token(window()) == identity) else { throw WindowTargetFailure(code:"stale-before-input",message:"The target window changed before input. Inspect it again.") }
+    if action=="open-file-picker" {
+        guard pageOnly,bundle=="com.google.Chrome",let element,let doc=document,
+              text(attribute(element,"AXRole"))=="AXButton",inForeground(running),try token(window())==identity,
+              selector.range(of:#"choose files?|select files?|browse|file upload|(?:^|:\s*)no files? (?:chosen|selected)$"#,options:[.regularExpression,.caseInsensitive]) != nil ||
+                text(attribute(element,"AXRoleDescription")).lowercased().contains("file") else {
+            throw Failure(message:"Inspect the current file button in the selected Chrome tab before opening its picker.")
+        }
+        func sheets() -> [AXUIElement] {
+            let children=attribute(target,"AXChildren") as? [AXUIElement] ?? []
+            return (attribute(target,"AXSheets") as? [AXUIElement] ?? []) + children.filter{text(attribute($0,"AXRole"))=="AXSheet"}
+        }
+        guard sheets().isEmpty,pageDocument(target).map({CFEqual($0,doc)})==true else {throw Failure(message:"The document changed or a dialog is already open.")}
+        let pressed=AXUIElementPerformAction(element,kAXPressAction as CFString)
+        let opened=pressed == .success && until(timeout:2){!sheets().isEmpty && inForeground(running)}
+        var result=response([],opened,opened,opened ? "Chrome opened the file picker. Choose the requested file, then inspect the form before submitting." : "The file button was pressed once. Check the current picker before continuing.")
+        result["inputIssued"]=true
+        return result
+    }
     let clickingPageLink = pageOnly && action=="click" && element.map{text(attribute($0,"AXRole"))=="AXLink"}==true
     let destination = clickingPageLink ? element.flatMap(documentURL) : nil
     let selectedTabs = clickingPageLink ? browserChrome(target).tabs.filter(selectedTab) : []
@@ -912,7 +1294,7 @@ func result() throws -> [String: Any] {
     }
     var status = AXError.success
     var priorScroll:Double?
-    if action == "click", let element { status = AXUIElementPerformAction(element, kAXPressAction as CFString) }
+    if (action == "click" || action == "media-click"), let element { status = AXUIElementPerformAction(element, kAXPressAction as CFString) }
     else if pageOnly,let document,let initialURL=url,let element,action=="set-text" || checkingSearch {
         func currentDocument() -> Bool {
             guard inForeground(running),let win=try? window(),CFEqual(win,target),
@@ -1246,7 +1628,8 @@ func result() throws -> [String: Any] {
         if let document {
             guard let active=pageDocument(current),CFEqual(active,document),documentURL(active)==url else {return response([],false,false,"The page changed after the action. Inspect the new page before continuing.")}
         }
-        after = controls(document ?? current, documentOnly:pageOnly)
+        if action=="media-click",let document,let url {after=youtubeMediaControls(document,url)}
+        else {after=controls(document ?? current, documentOnly:pageOnly)}
         if action == "set-text", let element, text(attribute(element, "AXValue")) == input { return response(after, true, true, "The accessible text value matches the requested text.") }
         if let priorScroll,let element,let observed=attribute(element,"AXValue") as? NSNumber,
            input=="down" ? observed.doubleValue>priorScroll : observed.doubleValue<priorScroll {
@@ -1257,6 +1640,10 @@ func result() throws -> [String: Any] {
     return response(after, false, false, "The action was invoked, but Athena could not verify a visible state change.")
 }
 #if !ATHENA_WINDOW_HIT_TEST
+#if ATHENA_WINDOW_CAPTURE
+if CommandLine.arguments.dropFirst().first=="meeting-presentation" {runPresentationCapture()}
+if CommandLine.arguments.dropFirst().first=="window-capture" {runWindowCapture()}
+#endif
 do { print(try json(result())) }
 catch let failure as WindowTargetFailure { print((try? json(["error":failure.message,"code":failure.code])) ?? "{}") }
 catch let failure as Failure { print((try? json(["error": failure.message])) ?? "{}") }

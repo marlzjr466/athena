@@ -5,6 +5,7 @@ import { ChatError, type ProjectTools } from '../ai/AIProvider'
 import type { ChatController } from '../ai/chatController'
 import { log } from '../logger'
 import type { DesktopPlatform } from './desktopPlatform'
+import type { InstalledApplication } from './installedApplications'
 import type { WorkspaceService } from '../ai/workspaceService'
 
 interface AthenaTool {
@@ -17,6 +18,18 @@ interface AthenaTool {
 
 export class DesktopTools {
   private observations=new Map<string,{token?:string;at:number;elements:AccessibilityInspection['elements']}>()
+  private installedGrants = new Map<string, AbortController>()
+  revokeInstalledApplication(key: string): void {
+    this.installedGrants.get(key)?.abort(new ChatError('Application authorization was revoked.'))
+    this.installedGrants.delete(key)
+    this.observations.delete(key)
+    this.platform.forgetInstalledObservation?.(key)
+  }
+  installedSignal(key: string, signal: AbortSignal): AbortSignal {
+    let grant = this.installedGrants.get(key)
+    if (!grant) { grant = new AbortController(); this.installedGrants.set(key, grant) }
+    return AbortSignal.any([signal, grant.signal])
+  }
   async interactionBounds(app:unknown,label:string,signal:AbortSignal) {
     const id=appIdentifierSchema.parse(app), prior=this.observations.get(id)
     if(!prior || !prior.token || Date.now()-prior.at>60000)return
@@ -28,7 +41,7 @@ export class DesktopTools {
     return next[0].bounds
   }
   private tools: AthenaTool[]
-  constructor(private platform: DesktopPlatform, private allowed: () => boolean, private quiet: () => boolean, private resolveSearchResult?: (sessionId: string, index: number) => { url: string; title: string } | undefined, private feedback?:import('./interactionOverlay').InteractionOverlay) {
+  constructor(private platform: DesktopPlatform, private allowed: () => boolean, private quiet: () => boolean, private resolveSearchResult?: (sessionId: string, index: number) => { url: string; title: string } | undefined, private feedback?:import('./interactionOverlay').InteractionOverlay, private verifyInstalled?: (target: InstalledApplication, signal: AbortSignal) => Promise<InstalledApplication>) {
     this.tools = [
       { name: 'open_application', description: 'Open an installed supported application. Returns whether macOS confirms it running. App IDs: vscode (Visual Studio Code), chrome, safari, finder, terminal, slack, spotify, notes, calculator. Cannot run commands or open files.', schema: applicationActionSchema,
         preview: (input) => `Open ${APPLICATIONS[applicationActionSchema.parse(input).app].name}.`,
@@ -44,10 +57,18 @@ export class DesktopTools {
         execute: (input, signal) => { const data = notificationActionSchema.parse(input); return platform.showNotification(data.title, data.body, signal) } },
     ]
   }
-  async installedAction(target:import('./installedApplications').InstalledApplication,operation:import('./installedApplications').InstalledOperation,label:string,signal:AbortSignal,text='') {
+  async installedAction(target:InstalledApplication,operation:import('./installedApplications').InstalledOperation,label:string,callerSignal:AbortSignal,text='') {
     if (!this.allowed() || !this.platform.installedAction) throw new ChatError('Installed application control is unavailable.')
-    signal.throwIfAborted()
-    const run=this.platform.installedAction.bind(this.platform)
+    const signal = this.installedSignal(target.key, callerSignal)
+    const native = this.platform.installedAction.bind(this.platform)
+    const run: typeof native = async (app, action, selector, signal, text) => {
+      signal.throwIfAborted()
+      const verified = this.verifyInstalled ? await this.verifyInstalled(app, signal) : app
+      signal.throwIfAborted()
+      const result = await native(verified, action, selector, signal, text)
+      signal.throwIfAborted()
+      return result
+    }
     if(operation==='inspect'){
       const view=await run(target,operation,label,signal,text)
       if(view.ok && view.elements)this.observations.set(target.key,{token:view.windowToken,at:Date.now(),elements:view.elements.map(({label,role,bounds,enabled})=>({label,role,bounds,enabled}))})
@@ -81,33 +102,33 @@ export class DesktopTools {
     this.observations.set(target,{at:Date.now(),token:view.windowToken,elements:view.elements.map(({label,enabled,role,bounds})=>({label,enabled,role,bounds}))})
     return view
   }
-  async clickAccessibleElement(app: unknown, label: string, signal: AbortSignal): Promise<AccessibilityActionResult> {
+  async clickAccessibleElement(app: unknown, label: string, signal: AbortSignal, token?: string): Promise<AccessibilityActionResult> {
     const target = appIdentifierSchema.parse(app)
     if (!this.allowed()) throw new ChatError('Desktop Automation is disabled in Settings → Privacy.')
     if (!this.platform.clickAccessibleElement) throw new ChatError('Accessible UI actions are unavailable on this platform.')
     signal.throwIfAborted()
-    return this.platform.clickAccessibleElement(target, label, signal)
+    return this.platform.clickAccessibleElement(target, label, signal, token)
   }
-  async setAccessibleText(app: unknown, label: string, text: string, signal: AbortSignal): Promise<AccessibilityActionResult> {
+  async setAccessibleText(app: unknown, label: string, text: string, signal: AbortSignal, token?: string): Promise<AccessibilityActionResult> {
     const target = appIdentifierSchema.parse(app)
     if (!this.allowed()) throw new ChatError('Desktop Automation is disabled in Settings → Privacy.')
     if (!this.platform.setAccessibleText) throw new ChatError('Accessible text entry is unavailable on this platform.')
     signal.throwIfAborted()
-    return this.platform.setAccessibleText(target, label, text, signal)
+    return this.platform.setAccessibleText(target, label, text, signal, token)
   }
-  async pressShortcut(app: unknown, shortcut: string, signal: AbortSignal): Promise<AccessibilityActionResult> {
+  async pressShortcut(app: unknown, shortcut: string, signal: AbortSignal, token?: string): Promise<AccessibilityActionResult> {
     const target = appIdentifierSchema.parse(app)
     if (!this.allowed()) throw new ChatError('Desktop Automation is disabled in Settings → Privacy.')
     if (!this.platform.pressShortcut) throw new ChatError('Accessible keyboard shortcuts are unavailable on this platform.')
     signal.throwIfAborted()
-    return this.platform.pressShortcut(target, shortcut, signal)
+    return this.platform.pressShortcut(target, shortcut, signal, token)
   }
-  async scrollAccessible(app: unknown, label: string, direction: 'up' | 'down', signal: AbortSignal): Promise<AccessibilityActionResult> {
+  async scrollAccessible(app: unknown, label: string, direction: 'up' | 'down', signal: AbortSignal, token?: string): Promise<AccessibilityActionResult> {
     const target = appIdentifierSchema.parse(app)
     if (!this.allowed()) throw new ChatError('Desktop Automation is disabled in Settings → Privacy.')
     if (!this.platform.scrollAccessible) throw new ChatError('Accessible scrolling is unavailable on this platform.')
     signal.throwIfAborted()
-    return this.platform.scrollAccessible(target, label, direction, signal)
+    return this.platform.scrollAccessible(target, label, direction, signal, token)
   }
   async manageWindow(app:unknown, operation:import('../../../shared/desktopActions').WindowOperation, point:string, signal:AbortSignal) {
     signal.throwIfAborted()

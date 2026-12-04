@@ -7,11 +7,19 @@ import type { AttachmentService } from './attachmentService'
 const listSchema = z.object({ offset: z.number().int().min(0).max(100_000) }).strict()
 const openSchema = z.object({ attachment_id: z.string().uuid(), start_line: z.number().int().min(1).max(1_000_000), end_line: z.number().int().min(1).max(1_000_000) }).strict()
 
+const readLimit = (settings: ContextSettings) => Math.min(settings.maxFileReadChars, settings.maxToolOutputChars - 1536)
+const lineBytes = (number: number, line: string) => Buffer.byteLength(JSON.stringify(`${number}: ${line}`)) + 1
+
+/** Only advertise a paged copy when open_file can return every line without truncation. */
+export function readableAttachmentLines(text: string, settings: ContextSettings): number | undefined {
+  const lines = text.split('\n'), limit = readLimit(settings)
+  if (lines.length <= 1_000_000 && lines.every((line, index) => lineBytes(index + 1, line) <= limit)) return lines.length
+}
+
 // Only attachments already sent in this conversation are capabilities. Pending
 // uploads, original filesystem paths and attachments in other chats are not.
-export function createApprovedFileTools(service: AttachmentService, sessionId: string, files: Attachment[], allowed: () => boolean, sources: SourceReference[], settings: ContextSettings = contextDefaults(), beforeAction?: (name: string, input: unknown, signal: AbortSignal) => Promise<void>): ProjectTools {
+export function createApprovedFileTools(service: AttachmentService, sessionId: string, files: Attachment[], assertAccess: () => void, sources: SourceReference[], settings: ContextSettings = contextDefaults(), beforeAction?: (name: string, input: unknown, signal: AbortSignal) => Promise<void>): ProjectTools {
   const approved = new Map(files.filter((file) => file.kind !== 'image').map((file) => [file.id, { ...file }]))
-  const assertAccess = () => { if (!allowed()) throw new ChatError('Approved file access stopped: the conversation changed or Personal File Access was disabled.') }
   const definitions = [
     { name: 'list_approved_files', description: 'List text/document snapshots explicitly attached and sent in this conversation. Returns attachment IDs for open_file. These are saved copies, not access to the original disk paths. Images use the separate vision attachment flow.', schema: listSchema },
     { name: 'open_file', description: 'Open and read a bounded line range from an approved attachment snapshot. Use attachment_id from list_approved_files. Read-only; does not launch an OS application or execute a file. Text extracted from PDFs/DOCX uses extracted-text line numbers, not page numbers. For live connected project source, use read_file instead.', schema: openSchema },
@@ -43,14 +51,13 @@ export function createApprovedFileTools(service: AttachmentService, sessionId: s
         const prepared = await service.prepare(sessionId, file)
         check()
         const lines = prepared.data.split('\n'), end = Math.min(args.end_line, args.start_line + 399, lines.length)
-        const limit = Math.min(settings.maxFileReadChars, settings.maxToolOutputChars - 1536)
+        const limit = readLimit(settings)
         const selected: string[] = []
         let bytes = 0
         for (let index = args.start_line - 1; index < end; index++) {
-          const line = `${index + 1}: ${lines[index]}`
-          const size = Buffer.byteLength(JSON.stringify(line)) + 1
+          const size = lineBytes(index + 1, lines[index])
           if (bytes + size > limit) break
-          selected.push(line); bytes += size
+          selected.push(`${index + 1}: ${lines[index]}`); bytes += size
         }
         const actualEnd = args.start_line + selected.length - 1
         if (selected.length) {

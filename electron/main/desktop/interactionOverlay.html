@@ -5,4 +5,5 @@
 #pointer{top:0;left:0;display:flex;align-items:flex-start;gap:3px;color:white;filter:drop-shadow(0 1px 3px #091018)}#pointer svg{width:24px;height:28px;fill:#78deeb;stroke:#e3fbff;stroke-width:1.2}#pointer span{position:absolute;color:#082833;background:#78deeb;font-size:12px;padding:3px 8px}
 span,#activity{border-radius:9px;background:#122430f5;color:#c5f6fb;padding:3px 8px;white-space:nowrap}#activity{bottom:24px;left:50%;transform:translateX(-50%);border:1px solid #78deeb80;padding:8px 14px;max-width:calc(100% - 32px);overflow:hidden;text-overflow:ellipsis}
 #pulse{width:28px;height:28px;border:2px solid #89e5f0;border-radius:100%;opacity:0}
+#frame[data-shape=circle]{border-radius:50%}#frame[data-shape=arrow]::before{content:'➜';position:absolute;right:100%;top:50%;transform:translateY(-50%);font:32px system-ui;color:#78deeb;text-shadow:0 1px 3px #10252c}
 </style></head><body><div hidden id="frame"></div><div hidden id="pointer" style="display:none"><svg width="18" height="21" viewBox="0 0 18 21"><path d="m2 2 13 10-6 .6-2.6 5.7z"/></svg><span>Athena</span></div><div hidden id="pulse"></div><div hidden id="activity"></div></body></html>

@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { browserSetupRequest,CodexComputerTools, type CodexBrowserTarget } from '../electron/main/desktop/codexComputerTools'
+import { browserSetupRequest,CodexComputerTools,containsSpokenSearchText, type CodexBrowserTarget } from '../electron/main/desktop/codexComputerTools'
 import type { ProjectTools } from '../electron/main/ai/AIProvider'
 import { NativeComputerCalls } from '../electron/main/ai/codexComputerTools'
 import { nativeActionResultSchema } from '../electron/main/ai/nativeActionRegistry'
 import type { VisualDriver } from '../electron/main/ai/openAIAutomation'
+import { ComputerScopeNotGranted } from '../electron/main/desktop/voiceComputerAuthorization'
 
 const signal = new AbortController().signal
 function setup(target?:Partial<CodexBrowserTarget>) {
@@ -26,6 +27,96 @@ function setup(target?:Partial<CodexBrowserTarget>) {
   return { turn, registry, manager, confirm, driver, openProjectPreview, switchTab: () => { current = { ...current, tab: 'another' } }, navigate: (url='https://different.test') => { current = { ...current, url } } }
 }
 describe('Codex computer-use tools', () => {
+  it('keeps a compound or multilingual search tied to words the user actually spoke',()=>{
+    expect(containsSpokenSearchText('Could you find and play some relaxing piano music?','Relaxing piano music')).toBe(true)
+    expect(containsSpokenSearchText('Hanap ka ng tahimik na piano music para sa akin','tahimik na piano music')).toBe(true)
+    expect(containsSpokenSearchText('Find and play some relaxing piano music','relaxing music')).toBe(false)
+    expect(containsSpokenSearchText('Do not look up relaxing piano music','relaxing piano music')).toBe(false)
+    expect(containsSpokenSearchText('Look up this secret password','secret password')).toBe(false)
+  })
+
+  it('prevents a scoped voice planner from opening another tab without a user request',async()=>{
+    const {manager,registry,confirm}=setup({focused:true})
+    const turn=manager.forTurn({owner:'voice:existing-tab',objective:'Find something nice to watch in this tab',registry,confirm,check:vi.fn(),
+      authorizeScope:vi.fn(),browserTarget:async()=>({app:'chrome',pid:1,window:'win',tab:'tab',url:'https://example.com/',focused:true}),
+    })
+    try{
+      await expect(turn.execute('athena_browser_action',{action:'window',operation:'new-tab'},signal)).rejects.toThrow('has not asked')
+      expect(confirm).not.toHaveBeenCalled()
+      expect(registry.execute).not.toHaveBeenCalled()
+    }finally{await turn.dispose?.()}
+  })
+  it('accepts an authorized background tab without the separate legacy focus consent',async()=>{
+    const {manager,registry,confirm}=setup()
+    const target:CodexBrowserTarget={app:'chrome',pid:1,window:'window',tab:'selected',url:'https://example.org/',focused:false}
+    const authorizeScope=vi.fn(async()=>{})
+    const turn=manager.forTurn({owner:'voice:authorized-background',objective:'Search for piano',registry,confirm,check:vi.fn(),
+      authorizeScope,handsFreeSearch:()=>true,browserTarget:async()=>target,
+    })
+    try{
+      await expect(turn.execute('athena_browser_action',{action:'inspect'},signal)).resolves.toContain('"ok":true')
+      expect(authorizeScope).toHaveBeenCalledWith(target,['control','structured'],expect.any(AbortSignal))
+      expect(confirm).not.toHaveBeenCalled()
+    }finally{await turn.dispose?.()}
+  })
+  it('reports an identifiable background chat tab without exposing titles or requesting page access',async()=>{
+    const {manager,registry,confirm}=setup()
+    const target:CodexBrowserTarget={app:'chrome',pid:1,window:'win',tab:'selected',url:'https://localhost:20443/versions/1',focused:false}
+    const tab={id:'selected',title:'Private project title',selected:true}
+    const authorizeScope=vi.fn()
+    const turn=manager.forTurn({owner:'chat:existing',chatSession:'existing',objective:'Use desktop automation to continue the mini-app in Chrome.',
+      check:vi.fn(),registry,confirm,authorizeScope,browserTarget:async()=>target,
+      listWindows:async()=>({running:true,focused:false,pid:1,foreground:2,windows:[{id:'win',focused:false,hidden:false,minimized:false,maximized:false,tabs:[tab]}]})})
+    try {
+      const inventory=()=>turn.execute('athena_browser_action',{action:'tabs'},signal)
+      const initial=await inventory()
+      expect(JSON.parse(initial)).toMatchObject({focused:false,selectedTab:true})
+      expect(initial).not.toContain(tab.title)
+      expect(initial).not.toContain('localhost')
+      tab.id='different'
+      expect(JSON.parse(await inventory()).selectedTab).toBe(false)
+      expect(authorizeScope).not.toHaveBeenCalled()
+    } finally {await turn.dispose?.()}
+  })
+  it('reuses the approved voice tab for the exact playback command and rejects a generic click',async()=>{
+    const {manager,registry,confirm}=setup({focused:true})
+    const owner='voice:playback'
+    const turn=(objective:string)=>manager.forTurn({owner,objective,registry,confirm,check:vi.fn(),
+      handsFreeSearch:()=>true,
+      browserTarget:async()=>({app:'chrome',pid:1,window:'win',tab:'tab',url:'https://example.com/',focused:true}),
+    })
+    const first=turn('Play the first result.')
+    try {
+      expect(first.policy).toContain('"action":"video-result","index":1')
+      await expect(first.execute('athena_browser_action',{action:'click',label:'First link'},signal)).rejects.toThrow('No input was sent')
+      await expect(first.execute('athena_browser_action',{action:'video-result',index:2},signal)).rejects.toThrow('No input was sent')
+      expect(confirm).not.toHaveBeenCalled()
+      await first.execute('athena_browser_action',{action:'video-result',index:1},signal)
+      expect(confirm).toHaveBeenCalledTimes(1)
+    } finally {await first.dispose?.()}
+    const next=turn('Pause it.')
+    try {
+      expect(next.policy).toContain('"action":"media","operation":"pause"')
+      await expect(next.execute('athena_browser_action',{action:'media',operation:'play'},signal)).rejects.toThrow('No input was sent')
+      await next.execute('athena_browser_action',{action:'media',operation:'pause'},signal)
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(registry.execute).toHaveBeenCalledTimes(2)
+    } finally {await next.dispose?.()}
+  })
+  it('accepts the verified current browser in a spoken search without allowing a different browser', async () => {
+    const {manager,registry,confirm}=setup()
+    const turn=manager.forTurn({
+      owner:'voice:current-browser',objective:'Search for piano',registry,confirm,check:vi.fn(),handsFreeSearch:()=>true,
+      browserTarget:async()=>({app:'chrome',pid:1,window:'win',tab:'tab',url:'https://example.com/',focused:true}),
+    })
+    try {
+      await expect(turn.execute('athena_browser_action',{action:'window',operation:'current',browser:'safari'},signal))
+        .rejects.toThrow('currently verified browser')
+      const observation=await turn.execute('athena_browser_action',{action:'window',operation:'current',browser:'chrome'},signal)
+      expect(JSON.parse(observation)).toMatchObject({ok:true,verified:true,app:'chrome'})
+      expect(registry.execute).not.toHaveBeenCalled()
+    } finally {await turn.dispose?.()}
+  })
   it('checks the current tab under its existing grant without dispatching input or asking again', async () => {
     const { manager, registry, confirm } = setup()
     let target: CodexBrowserTarget = { app: 'chrome', pid: 1, window: 'w', tab: 't', url: 'https://example.org/watch', focused: false }
@@ -406,6 +497,16 @@ describe('Codex computer-use tools', () => {
     expect(f.registry.execute).not.toHaveBeenCalled()
     expect(f.driver.capture).not.toHaveBeenCalled()
   })
+  it('preserves the authorized browser turn when only optional screenshot sharing is missing',async()=>{
+    const {manager,registry,driver,confirm}=setup()
+    const target:CodexBrowserTarget={app:'chrome',pid:430,window:'one',tab:'piano',url:'https://example.com',focused:true}
+    const turn=manager.forTurn({owner:'chat:test',chatSession:'test',objective:'Inspect this Chrome tab.',registry,confirm,check:vi.fn(),browserTarget:async()=>target,
+      openWindow:async()=>{throw new ComputerScopeNotGranted('This sharing scope was not approved.')},authorizeScope:async()=>{}})
+    await expect(turn.execute('athena_capture_window',{app:'chrome'},signal)).rejects.toThrow('not approved')
+    expect(driver.capture).not.toHaveBeenCalled()
+    expect(JSON.parse(await turn.execute('athena_browser_action',{action:'inspect'},signal)).ok).toBe(true)
+    await turn.dispose?.()
+  })
   it('retains scoped voice consent across follow-up turns and clears it when the voice session ends', async () => {
     const f = setup()
     const first = f.turn('voice:1')
@@ -453,11 +554,16 @@ describe('Codex computer-use tools', () => {
   })
   it('opens only a user-reviewed loopback preview in a project-enabled toolset', async () => {
     const f = setup(), t = f.turn('chat:1')
-    await expect(t.execute('athena_open_project_preview', { url: 'http://10.0.0.3:4000' }, signal)).rejects.toThrow('loopback')
+    for (const url of ['http://10.0.0.3:4000', 'https://example.com:20443', 'https://localhost', 'https://localhost:800',
+      'https://user@localhost:20443', 'https://localhost:20443/?secret=test', 'https://localhost:20443/#token', 'ftp://localhost:20443'])
+      await expect(t.execute('athena_open_project_preview', { url }, signal)).rejects.toThrow('loopback')
+    expect(f.confirm).not.toHaveBeenCalled()
     expect(f.openProjectPreview).not.toHaveBeenCalled()
-    await t.execute('athena_open_project_preview', { url: 'http://127.0.0.1:4000/form' }, signal)
-    expect(f.confirm).toHaveBeenCalledOnce()
-    expect(f.openProjectPreview).toHaveBeenCalledOnce()
+    for (const url of ['http://127.0.0.1:4000/form', 'https://localhost:20443/versions/1', 'https://[::1]:4000/form']) {
+      await t.execute('athena_open_project_preview', { url }, signal)
+      expect(f.openProjectPreview).toHaveBeenCalledWith(url, expect.any(AbortSignal),expect.objectContaining({app:'chrome',pid:430,window:'one',tab:'piano'}))
+    }
+    expect(f.confirm).toHaveBeenCalledTimes(3)
     await t.dispose?.()
   })
 })

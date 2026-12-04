@@ -35,23 +35,41 @@ async function fixture(preserveForEditorReview = false) {
   const settings = structuredClone(defaultSettings)
   for (const key of Object.keys(settings.automationPermissions) as Array<keyof typeof settings.automationPermissions>) settings.automationPermissions[key] = true
   const workspaces = new WorkspaceService(() => true, new WorkspaceGrants(join(dir, 'online')))
-  const provider: AIProvider = { testConnection: async () => true, async *streamMessage() { yield { type: 'text', text: 'fixture response' }; yield { type: 'done' } } }
-  const online = new ChatController({ provider: async () => provider, changed: vi.fn(), phase: vi.fn(), authorized: id => workspaces.authorized(id), workspaceOnly: () => true }, new ConversationRepository(join(dir, 'online')))
+  const provider: AIProvider = { nativeCodex: true, testConnection: async () => true, async *streamMessage() { yield { type: 'text', text: 'fixture response' }; yield { type: 'done' } } }
+  const online = new ChatController({ provider: async () => provider,
+    nativeExecution: session => session.config.accountRoute?.provider === 'subscription',
+    prepareNative: async () => ({ cwd: root, writableRoots: [root], context: { attachments: [], repositoryText: '', sources: [] } }),
+    changed: vi.fn(), phase: vi.fn(), authorized: id => workspaces.authorized(id), workspaceOnly: () => true }, new ConversationRepository(join(dir, 'online')))
   const workspace = await workspaces.connect(root); online.addWorkspace(online.current().id, workspace)
   const agent = new AgentTools(workspaces, join(dir, 'edits'))
   const context = new ChatContextService(online, new AttachmentService(dir, () => true, () => { throw new Error('unused') }), workspaces, { folder: async () => root, files: async () => [] }, () => true, agent, undefined, undefined, undefined, undefined, undefined, () => settings)
   const local = new ChatController({ provider: async () => { throw new Error('No model needed for native voice commands') }, changed: vi.fn(), phase: vi.fn() })
   const controller = { settings, windows: { showControl: vi.fn() }, setAutomationActivity: vi.fn(), updateSettings: vi.fn() }
   const audit = new AutomationAuditLog(join(dir, 'audit'))
-  const registry = new NativeActionRegistry({ controller: controller as never, onlineChat: online, localAthenaChat: local, chatGPT: { status: vi.fn(() => { throw new Error('Authentication must not be queried') }) } as never, validateLocalModel: async () => true, permissions: { isCapabilityAllowed: () => true } as never, audit, confirmDelete: async () => false })
+  const complexAutomation = vi.fn(async () => ({ handled: true as const, text: 'configured voice planner' }))
+  const focusedOnlineComposer=vi.fn(async(id:string)=>online.current().id===id)
+  const registry = new NativeActionRegistry({ focusedOnlineComposer, complexAutomation, controller: controller as never, onlineChat: online, localAthenaChat: local, chatGPT: { status: vi.fn(() => { throw new Error('Authentication must not be queried') }) } as never, validateLocalModel: async () => true, permissions: { isCapabilityAllowed: () => true } as never, audit, confirmDelete: async () => false })
   const pickFolder = vi.fn(async () => dir as string | undefined)
   registry.register(voiceProjectActions({ chat: online, context, pickFolder, provider:()=> 'subscription',catalog:async()=>({refreshedAt:Date.now(),accounts:[{route:{provider:'subscription',accountId:'fixture'},name:'ChatGPT',enabled:true,state:'connected',models:[{id:'gpt-6.2-astra',label:'GPT-6.2 Astra',available:true,efforts:['high']}]}]}),reveal: vi.fn(), showConversation: vi.fn() }))
   const command = async (text: string, id = randomUUID()) => registry.createTools({ localChat: local, userText: text, requestId: id, voiceOnly: true }).resolveDeterministicAction!(text, new AbortController().signal)
   cleanups.push(async () => { context.dispose(); await agent.dispose(); online.dispose(); local.dispose(); if (!preserveForEditorReview) await rm(dir, { recursive: true, force: true }) })
-  return { dir, root, git, settings, workspaces, workspace, online, local, context, registry, command, pickFolder }
+  return { dir, root, git, settings, workspaces, workspace, online, local, context, registry, command, pickFolder, complexAutomation, focusedOnlineComposer }
 }
 
 describe('voice commands through the native registry and real local services', () => {
+  it('keeps selected-provider chat tools away from the configured voice planner', async () => {
+    const f = await fixture()
+    const userText = 'Use my computer to inspect a dialog and report the contents.'
+    const signal = new AbortController().signal
+    const chat = f.registry.createTools({ localChat: f.online, userText, requestId: randomUUID(), voiceOnly: false, providerBound: true })
+    expect(chat.definitions.some(tool => tool.name === 'browser_open_url')).toBe(true)
+    expect(chat.definitions.some(tool => tool.name === 'athena_chat_send_message')).toBe(false)
+    await expect(chat.resolveDeterministicAction!(userText, signal)).resolves.toEqual({ handled: false })
+    expect(f.complexAutomation).not.toHaveBeenCalled()
+    const voice = f.registry.createTools({ localChat: f.local, userText, requestId: randomUUID(), voiceOnly: true })
+    await expect(voice.resolveDeterministicAction!(userText, signal)).resolves.toMatchObject({ handled: true })
+    expect(f.complexAutomation).toHaveBeenCalledOnce()
+  })
   it.runIf(process.env.ATHENA_VOICE_PLANNER_LIVE === '1')('plans a fixture file inspection with the installed local model and actual shared executor', async () => {
     const f = await fixture(), calls: string[] = []
     f.settings.localAI = { ...f.settings.localAI, model: 'qwen2.5-coder:3b', contextLength: 16384, maxOutputTokens: 512, temperature: 0 }
@@ -141,6 +159,8 @@ describe('voice commands through the native registry and real local services', (
   })
   it('creates a normal conversation without authentication, opens named projects and requires a picker for unknown paths', async () => {
     const f = await fixture(), projectSession = f.online.current().id
+    expect(resolveVoiceActionPlan('Can you check my JetStrike project?',f.online.snapshot())?.steps)
+      .toEqual([{name:'athena_project_list',input:{query:'JetStrike'}}])
     expect(await f.command('create a new normal chat')).toMatchObject({ text: expect.stringContaining('Created') })
     expect(f.online.current().workspaces).toHaveLength(0)
     expect(await f.command('open Voice Project')).toMatchObject({ text: expect.stringContaining('Opened project') })
@@ -183,6 +203,25 @@ describe('voice commands through the native registry and real local services', (
     expect(f.online.current().config.model).toBe('fixture-other-provider')
     expect(f.online.current().messages.filter(message => message.role === 'user').map(message => message.content)).toEqual(['Review authentication, then delete nothing.'])
     await vi.waitFor(() => expect(f.online.snapshot().phase).toBe('idle'))
+  })
+  it('sends only the sentence dictated into the focused Athena field',async()=>{
+    const f=await fixture()
+    const speech='How about a type in the input field and send it? What is the time and weather in Russia?'
+    expect(await f.command(speech)).toMatchObject({text:expect.stringContaining('submitted')})
+    expect(f.online.current().messages.filter(m=>m.role==='user').map(m=>m.content)).toEqual(['What is the time and weather in Russia?'])
+    await vi.waitFor(()=>expect(f.online.snapshot().phase).toBe('idle'))
+    f.focusedOnlineComposer.mockResolvedValue(false)
+    expect(await f.command(speech)).toMatchObject({success:false})
+    expect(f.online.current().messages.filter(m=>m.role==='user')).toHaveLength(1)
+    expect(resolveVoiceActionPlan('Type in the input field in Teams and send it? Hello!',f.online.snapshot())).toBeUndefined()
+  })
+  it('changes only the current effort using a naturally worded request',async()=>{
+    const f=await fixture()
+    await f.command('Use GPT-6.2 Astra with high reasoning')
+    const route=f.online.current().config.accountRoute
+    expect(await f.command('Could you put the reasoning effort back to medium for this conversation?')).toMatchObject({text:expect.stringContaining('medium reasoning')})
+    expect(f.online.current().config).toMatchObject({model:'gpt-6.2-astra',accountRoute:route,effort:'medium'})
+    expect(resolveVoiceActionPlan('What if I switch the reasoning to high?',f.online.snapshot())).toBeUndefined()
   })
   it('executes transient voice file operations through the existing executor and records their actual results', async () => {
     const f = await fixture()

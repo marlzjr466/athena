@@ -25,7 +25,7 @@ $names=@{cursor='Cursor';edge='msedge';firefox='firefox';teams='ms-teams';word='
 const UIA = String.raw`
 $fg=[AthenaWindow]::GetForegroundWindow();$fgOwner=0;[void][AthenaWindow]::GetWindowThreadProcessId($fg,[ref]$fgOwner)
 $all=@(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -or $_.Id -eq $fgOwner })
-if($request.action -eq 'running') { @($all | ForEach-Object { @{app=$_.ProcessName;name=$_.ProcessName;active=($_.Id -eq $fgOwner)} }) | ConvertTo-Json -Compress; exit }
+if($request.action -eq 'running') { @($all | ForEach-Object { @{app=$_.ProcessName;name=$_.ProcessName;active=($_.Id -eq $fgOwner);path=$_.Path} }) | ConvertTo-Json -Compress; exit }
 $targets=if($request.path){@($all | Where-Object {$_.Path -eq $request.path})}else{@($all | Where-Object { $_.ProcessName -eq $names[$request.app] })}
 $targets=@($targets)
 if($targets.Count -gt 1 -and $targets.Id -contains $fgOwner){$targets=@($targets|Where-Object {$_.Id -eq $fgOwner})}
@@ -163,11 +163,12 @@ export class WindowsDesktopPlatform implements DesktopPlatform {
   }
   async runningApplications(signal: AbortSignal) {
     const value = await this.invoke('running', undefined, signal)
-    return z.array(z.object({ app: z.string(), name: z.string(), active: z.boolean() })).max(200).parse(value ? Array.isArray(value) ? value : [value] : [])
+    return z.array(z.object({ app: z.string(), name: z.string(), active: z.boolean(), path: z.string().nullish().transform(value => value ?? undefined) })).max(200).parse(value ? Array.isArray(value) ? value : [value] : [])
   }
   workspaceInstalled(target:import('./installedApplications').InstalledApplication,request:WorkspaceRequest,signal:AbortSignal){
     return this.workspace(target.key as AppIdentifier,{...request,path:target.path},signal)
   }
+  forgetInstalledObservation(key: string): void { this.observations.delete(key) }
   async installedAction(target:import('./installedApplications').InstalledApplication,operation:import('./installedApplications').InstalledOperation,label:string,signal:AbortSignal,text='') {
     signal.throwIfAborted()
     if(operation==='open') {
@@ -206,15 +207,15 @@ export class WindowsDesktopPlatform implements DesktopPlatform {
     this.observations.set(target, { token: value.windowToken, at: Date.now() })
     return value
   }
-  private async action(action: string, app: AppIdentifier, label: string, text: string, signal: AbortSignal): Promise<AccessibilityActionResult> {
-    try { return actionResult.parse(await this.invoke(action, appIdentifierSchema.parse(app), signal, label, text)) }
+  private async action(action: string, app: AppIdentifier, label: string, text: string, signal: AbortSignal, token?: string): Promise<AccessibilityActionResult> {
+    try { return actionResult.parse(await this.invoke(action, appIdentifierSchema.parse(app), signal, label, text, undefined, undefined, token)) }
     finally { this.observations.delete(app) }
   }
   manageWindow(app:AppIdentifier, operation:import('../../../shared/desktopActions').WindowOperation, point:string,signal:AbortSignal){return this.action('window',app,operation,point,signal)}
-  clickAccessibleElement(app: AppIdentifier, label: string, signal: AbortSignal) { return this.action('click', app, label, '', signal) }
-  setAccessibleText(app: AppIdentifier, label: string, text: string, signal: AbortSignal) { return this.action('set-text', app, label, text, signal) }
-  pressShortcut(app: AppIdentifier, shortcut: string, signal: AbortSignal) { return this.action('shortcut', app, shortcut, '', signal) }
-  scrollAccessible(app: AppIdentifier, label: string, direction: 'up' | 'down', signal: AbortSignal) { return this.action('scroll', app, label, direction, signal) }
+  clickAccessibleElement(app: AppIdentifier, label: string, signal: AbortSignal, token?: string) { return this.action('click', app, label, '', signal, token) }
+  setAccessibleText(app: AppIdentifier, label: string, text: string, signal: AbortSignal, token?: string) { return this.action('set-text', app, label, text, signal, token) }
+  pressShortcut(app: AppIdentifier, shortcut: string, signal: AbortSignal, token?: string) { return this.action('shortcut', app, shortcut, '', signal, token) }
+  scrollAccessible(app: AppIdentifier, label: string, direction: 'up' | 'down', signal: AbortSignal, token?: string) { return this.action('scroll', app, label, direction, signal, token) }
   async focusApplication(app: AppIdentifier, signal: AbortSignal): Promise<DesktopActionResult> {
     return await this.activateExisting(appIdentifierSchema.parse(app),signal) ?? {ok:false,status:'failed',message:'The application is not running.'}
   }

@@ -5,10 +5,15 @@ import { ChatError } from './AIProvider'
 export const CUA_PLUGIN = 'unified-computer-use@openai-bundled'
 export type CuaBinding = { rpc:CodexAppServerProcess; threadId:string; turnId:string; cwd:string }
 export class CuaUnavailable extends ChatError {}
+export class CuaPolicyDenied extends ChatError {}
+export class CuaSessionStopped extends CuaPolicyDenied {
+  readonly automationCode='cua-session-stopped'
+  constructor(){super('The Codex computer-use service reported an explicit stop. Desktop automation has ended for this request.')}
+}
 export type CuaCall = (code:string, title:string)=>Promise<string>
 
-type ToolContext = {id:string; rpc:CodexAppServerProcess; environmentId:string|null; handle:string; checkedTurn:string; app?:string}
-type ContextEntry = {parent:string; rpc:CodexAppServerProcess; pending:Promise<ToolContext>; timer?:ReturnType<typeof setTimeout>}
+type ToolContext = {id:string; rpc:CodexAppServerProcess; environmentId:string|null; handle:string; checkedTurn:string; prepared?:boolean; app?:string}
+type ContextEntry = {parent:string; rpc:CodexAppServerProcess; pending:Promise<ToolContext>; timer?:ReturnType<typeof setTimeout>; stoppedTurn?:string}
 type Access = 'allow'|'deny'
 type Origins = Record<string,{access?:Access|null}>
 type Config = {
@@ -33,22 +38,27 @@ function deniedOrigin(url:string, origins:Origins|undefined, defaultAccess?:Acce
   }
   return (exact?.access??defaultAccess)==='deny'
 }
-export async function authorizeCua(binding:CuaBinding,app:string,url?:string):Promise<Config> {
-  const [configured,required]=await Promise.all([
-    binding.rpc.request('config/read',{cwd:binding.cwd}) as Promise<{config:Config}>,
-    binding.rpc.request('configRequirements/read',{}) as Promise<{requirements:Requirements|null}>,
-  ])
-  const {config}=configured, requirements=required.requirements
+async function cuaConfig(binding:Pick<CuaBinding,'rpc'|'cwd'>):Promise<Config> {
+  const {config}=await binding.rpc.request('config/read',{cwd:binding.cwd}) as {config:Config}
   const plugin=config.plugins?.[CUA_PLUGIN], server=plugin?.mcp_servers?.cua_repl
   if(plugin?.enabled===false || config.features?.plugins===false || config.features?.computer_use===false ||
     server?.enabled===false || server?.disabled_tools?.includes('js') || server?.enabled_tools && !server.enabled_tools.includes('js'))
-    throw new ChatError('Codex computer use is disabled by the current configuration.')
+    throw new CuaPolicyDenied('Codex computer use is disabled by the current configuration.')
+  return config
+}
+
+export async function authorizeCua(binding:CuaBinding,app:string,url?:string):Promise<Config> {
+  const [config,required]=await Promise.all([
+    cuaConfig(binding),
+    binding.rpc.request('configRequirements/read',{}) as Promise<{requirements:Requirements|null}>,
+  ])
+  const requirements=required.requirements
   const apps=config.computer_use, managed=requirements?.computerUse
   if((apps?.macos?.bundle_ids?.[app]??apps?.default_app_access)==='deny' ||
      (managed?.macos?.bundleIds?.[app]??managed?.defaultAppAccess)==='deny' ||
      url && (deniedOrigin(url,config.browser_use?.origins,config.browser_use?.default_origin_policy?.access) ||
        deniedOrigin(url,requirements?.browserUse?.origins,requirements?.browserUse?.defaultOriginPolicy?.access)))
-    throw new ChatError('Codex policy denies computer use for this application or website.')
+    throw new CuaPolicyDenied('Codex policy denies computer use for this application or website.')
   return config
 }
 
@@ -84,12 +94,16 @@ export class CodexCua {
     }
   }
 
-  async application(owner:string,binding:CuaBinding,app:string,signal:AbortSignal,url?:string,
-    approve?:(message:string)=>Promise<boolean>):Promise<CuaCall> {
-    signal.throwIfAborted()
-    const config=await authorizeCua(binding,app,url)
+  private async context(owner:string,binding:CuaBinding,config:Config) {
     let entry=this.contexts.get(owner)
-    if(entry && (entry.parent!==binding.threadId || entry.rpc!==binding.rpc)){this.forget(owner);entry=undefined}
+    // A native stop can survive on the plugin's tool thread. A preflight has
+    // no turn ID and must never reopen it on behalf of the stopped request.
+    if(entry && (entry.parent!==binding.threadId || entry.rpc!==binding.rpc ||
+      entry.stoppedTurn && binding.turnId && entry.stoppedTurn!==binding.turnId)){
+      this.forget(owner)
+      entry=undefined
+    }
+    const opened=!entry
     if(!entry){
       entry={parent:binding.threadId,rpc:binding.rpc,pending:this.open(binding,config)}
       this.contexts.set(owner,entry)
@@ -100,13 +114,37 @@ export class CodexCua {
     current.timer.unref()
     let context:ToolContext
     try{context=await current.pending}catch(error){if(this.contexts.get(owner)===current)this.forget(owner);throw error}
+    return {entry:current,context,opened}
+  }
+
+  /** Check the same private registration used for execution, without attaching to an app or sending model input. */
+  async check(owner:string,binding:CuaBinding,signal:AbortSignal) {
+    signal.throwIfAborted()
+    const config=await cuaConfig(binding)
+    signal.throwIfAborted()
+    const {context,opened}=await this.context(owner,binding,config)
+    signal.throwIfAborted()
+    context.prepared=false
+    if(!opened && await this.registration(context.rpc,context.id)!==context.environmentId)
+      throw new CuaUnavailable('The Codex computer-use registration changed.')
+    signal.throwIfAborted()
+    context.prepared=true
+  }
+
+  async application(owner:string,binding:CuaBinding,app:string,signal:AbortSignal,url?:string,
+    approve?:(message:string)=>Promise<boolean>):Promise<CuaCall> {
+    signal.throwIfAborted()
+    const config=await authorizeCua(binding,app,url)
+    const {entry:current,context}=await this.context(owner,binding,config)
     if(context.checkedTurn!==binding.turnId){
-      const environment=await this.registration(context.rpc,context.id)
+      const environment=context.prepared ? context.environmentId : await this.registration(context.rpc,context.id)
+      context.prepared=false
       if(environment!==context.environmentId){this.forget(owner);throw new ChatError('The native computer-use registration changed. Reinspect the target.')}
       context.checkedTurn=binding.turnId
     }
     const call:CuaCall=async(code,title)=>{
       signal.throwIfAborted()
+      if(current.stoppedTurn===binding.turnId)throw new CuaSessionStopped()
       if(this.contexts.get(owner)!==current || context.rpc!==binding.rpc || context.rpc.isClosed)
         throw new ChatError('The native computer-use session ended. Check the target before continuing.')
       let active=true
@@ -131,7 +169,11 @@ export class CodexCua {
       if(result.isError){
         const diagnostic=result.content.find(b=>b.type==='text')?.text?.split('\n')[0]??''
         // The plugin may include the whole app tree or REPL source in an error. Keep diagnostics categorical.
-        if(/denied|not authorized|permission|approval|not allowed/i.test(diagnostic))throw new ChatError('Codex computer use denied access to this application.')
+        if(/application session has been explicitly stopped|computer use (?:was|has been) stopped by the user/i.test(diagnostic)){
+          current.stoppedTurn=binding.turnId
+          throw new CuaSessionStopped()
+        }
+        if(/denied|not authorized|permission|approval|not allowed/i.test(diagnostic))throw new CuaPolicyDenied('Codex computer use denied access to this application.')
         if(/stale|target changed/i.test(diagnostic))throw new ChatError('The observed control changed. Inspect the target again.')
         throw new ChatError('The native Codex computer-use call failed. Check the target before continuing.')
       }

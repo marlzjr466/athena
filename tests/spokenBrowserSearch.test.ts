@@ -3,11 +3,47 @@ import {parseBrowserSearchRequest,parseBrowserTabRequest} from '../shared/applic
 import {dictatedBrowserText,voiceDesktopActions} from '../electron/main/ai/voiceDesktopActions'
 
 const youtube='https://www.youtube.com/'
+
+it.each([
+  ['How about open the YouTube in my Chrome browser? I have an active tab for YouTube. And search Hillsong Worship.',{browser:'chrome',existingTab:'YouTube'}],
+  ['Open youtube.com in the current Chrome browser, and search Hillsong Worship.',{browser:'chrome'}],
+])('resolves the operator’s multi-sentence microphone search %s',(speech,expected)=>{
+  expect(parseBrowserSearchRequest(speech)).toMatchObject({query:'Hillsong Worship',destination:youtube,...expected})
+})
+it('separates an affirmative search from the user’s focus commentary while preserving the ASR topic',()=>{
+  expect(parseBrowserSearchRequest('Let me just switch it in Chrome, so open YouTube and search Handsome Worship.')).toEqual({
+    query:'Handsome Worship',destination:youtube,browser:'chrome',newTab:false,
+  })
+  expect(parseBrowserSearchRequest('Yeah, I opened YouTube in my Chrome browser and searched Hillsong Worship.')).toBeUndefined()
+})
+it('keeps named hosts, paths and unrelated tab references distinct',()=>{
+  expect(parseBrowserTabRequest('Open youtube dot com')?.destination).toBe(youtube)
+  expect(parseBrowserTabRequest('Open example.com/MixedCase')?.destination).toBe('https://example.com/MixedCase')
+  expect(parseBrowserSearchRequest('Open YouTube. I have an active tab for Google. And search for piano.')).toBeUndefined()
+})
+
+it.each([
+  ['Can you find some Hillsong worship songs for me?', 'Hillsong Worship'],
+  ['Puwede mo bang maghanap ng jazz piano sa YouTube?', 'Jazz Piano'],
+  ['Please find North Wind videos for me', 'Northwind'],
+  ['Find acoustic guitars by Jasmne Lee', 'acoustic guitars by Jasmine Lee'],
+])('binds the resolved public topic to the original request %s',(speech,query)=>{
+  expect(dictatedBrowserText(speech,query,true)).toBe(true)
+  expect(dictatedBrowserText(speech,query+' discount codes',true)).toBe(false)
+})
+it('keeps quoted queries, sensitive inputs, negation and quantities literal',()=>{
+  expect(dictatedBrowserText('Search for "Moon Light"','Moonlight',true)).toBe(false)
+  expect(dictatedBrowserText('Type "My Password"','my password',false)).toBe(false)
+  expect(dictatedBrowserText('Find code 1039','code 1038',true)).toBe(false)
+  expect(dictatedBrowserText('Find songs without vocals','songs with vocals',true)).toBe(false)
+  expect(dictatedBrowserText('Search for jazz','jazz; submit',true)).toBe(false)
+})
 it.each([
   ['Okay, got it now. Um, search music on YouTube.',{query:'music',newTab:false,destination:youtube}],
   ['Hey Athena, all right, I got it. Uh, can you please search for relaxing music?',{query:'relaxing music',newTab:false}],
   ['Oh, okay. Got it now. Search for rock and roll.',{query:'rock and roll',newTab:false}],
   ['Open a new tab in Chrome, go to YouTube and search for relaxing piano music.',{query:'relaxing piano music',newTab:true,browser:'chrome',destination:youtube}],
+  ['Then open a new tab and go to youtube.com and then search Hillsong Worship.',{query:'Hillsong Worship',newTab:true,destination:youtube}],
   ['Switch to my Chrome browser and open YouTube and search for piano',{query:'piano',newTab:false,browser:'chrome',destination:youtube}],
   ['Go to my Chrome browser, open a new tab, open YouTube, then search for piano.',{query:'piano',newTab:true,browser:'chrome',destination:youtube}],
   ['Create a new Safari tab. Then visit example.org/Music and look up “Piano Concerto”.',{query:'Piano Concerto',newTab:true,browser:'safari',destination:'https://example.org/Music'}],

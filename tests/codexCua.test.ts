@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from 'vitest'
 import {runInNewContext} from 'node:vm'
-import {authorizeCua, CodexCua, CUA_PLUGIN, type CuaBinding} from '../electron/main/ai/codexCua'
+import {authorizeCua, CodexCua, CUA_PLUGIN, CuaSessionStopped, type CuaBinding} from '../electron/main/ai/codexCua'
 import {CodexCuaControls} from '../electron/main/desktop/codexCuaControls'
 import {nativeItemActivity} from '../electron/main/ai/CodexAppServerProvider'
 import type {ThreadItem} from '../electron/main/ai/codexProtocol/v2/ThreadItem'
@@ -23,6 +23,17 @@ function transport(config:object={}, requirements:object|null=null) {
   return {request,binding,registration}
 }
 describe('scoped native Codex computer use',()=>{
+  it('checks the exact private CUA registration before a delegated turn without sending input',async()=>{
+    const t=transport(), manager=new CodexCua()
+    try {
+      await manager.check('voice:1',{...t.binding,turnId:''},signal)
+      expect(t.request.mock.calls.some(([method])=>method==='turn/start' || method==='mcpServer/tool/call')).toBe(false)
+      await manager.application('voice:1',t.binding,'com.google.Chrome',signal)
+      expect(t.request.mock.calls.filter(([method])=>method==='thread/start')).toHaveLength(1)
+      t.registration.runtimeStatus='disabled'
+      await expect(manager.check('voice:1',t.binding,signal)).rejects.toThrow('unavailable')
+    } finally {manager.forget('voice:1')}
+  })
   it('uses one registration per owner, checks each turn, and never starts a second model turn',async()=>{
     const t=transport(), manager=new CodexCua()
     try{
@@ -54,6 +65,63 @@ describe('scoped native Codex computer use',()=>{
     const t=transport();t.registration.pluginId='other'
     await expect(new CodexCua().application('voice:1',t.binding,'com.google.Chrome',signal)).rejects.toThrow(/unavailable/)
     expect(t.request.mock.calls.some(([m])=>m==='mcpServer/tool/call')).toBe(false)
+  })
+  it('honors a native session stop and makes no further plugin calls for that turn',async()=>{
+    const t=transport(),manager=new CodexCua(),original=t.request.getMockImplementation()!
+    t.request.mockImplementation(async(method,...args)=>method==='mcpServer/tool/call'
+      ? {isError:true,content:[{type:'text',text:'This application session has been explicitly stopped by the user for this turn.'}]}
+      : original(method,...args))
+    try{
+      for(let i=0;i<2;i++)await expect(manager.application('voice:one',t.binding,'com.apple.calculator',signal)).rejects.toBeInstanceOf(CuaSessionStopped)
+      expect(t.request.mock.calls.filter(([method])=>method==='mcpServer/tool/call')).toHaveLength(1)
+    }finally{manager.forget('voice:one')}
+  })
+  it('replaces a stopped plugin thread only on a subsequent bound user turn',async()=>{
+    const t=transport(),manager=new CodexCua(),original=t.request.getMockImplementation()!
+    const calls:string[]=[]
+    t.request.mockImplementation(async(method,params)=>{
+      if(method==='mcpServer/tool/call'){
+        const {threadId}=params as {threadId:string}
+        calls.push(threadId)
+        if(threadId==='tools-1')return {isError:true,content:[{type:'text',text:'This application session has been explicitly stopped by the user for this turn.'}]}
+      }
+      return original(method,params)
+    })
+    try {
+      const connect=(turnId:string)=>manager.application('chat:project',{...t.binding,turnId},'com.google.Chrome',signal)
+      await expect(connect('one')).rejects.toBeInstanceOf(CuaSessionStopped)
+      await manager.check('chat:project',{...t.binding,turnId:''},signal)
+      await expect(connect('one')).rejects.toBeInstanceOf(CuaSessionStopped)
+      const observe=await connect('two')
+      await expect(observe('nodeRepl.write(true)','Inspect')).resolves.toBe('ok')
+      expect(calls).toEqual(['tools-1','tools-2','tools-2'])
+      expect(t.request.mock.calls).toContainEqual(['thread/unsubscribe',{threadId:'tools-1'}])
+    } finally {manager.forget('chat:project')}
+  })
+  it('allows a fresh observation after a stale control was rejected before any native input',async()=>{
+    const controls=new CodexCuaControls(), target={app:'chrome' as const,pid:1,window:'w',tab:'t',url:'https://site.test/'}
+    let invalidate=true, id=18, value=''
+    const tree=()=>`0 standard window Search, URL: site.test/\n\t10 HTML content Search, URL: site.test/\n\t\t${id} combo box (settable) Search${value?', Value: '+value:''}\nThe focused UI element is ${id} combo box Search`
+    const click=vi.fn(async()=>{}), pressKey=vi.fn(async()=>{}), typeText=vi.fn(async(text:string)=>{value=text})
+    const run=(args:Record<string,unknown>)=>controls.run({name:'athena_browser_action',args},{
+      target,current:async()=>target,signal,confirm:async()=>false,
+      call:async(code,title)=>{
+        if(invalidate && title==='Operating the selected control'){invalidate=false;id=19}
+        let output=''
+        await runInNewContext('(async()=>{'+code+'})()',{athenaApp:{getAXState:async()=>tree(),click,pressKey,typeText},nodeRepl:{write:(text:string)=>{output=text}}})
+        return output
+      },
+    })
+    await run({action:'inspect'})
+    await expect(run({action:'type',label:'Search',text:'piano'})).rejects.toThrow('No input was sent')
+    expect(controls.hasUnverifiedInput).toBe(false)
+    expect(click).not.toHaveBeenCalled()
+    expect(pressKey).not.toHaveBeenCalled()
+    expect(typeText).not.toHaveBeenCalled()
+    await run({action:'inspect'})
+    await expect(run({action:'type',label:'Search',text:'piano'})).resolves.toMatchObject({verified:true})
+    expect(click).toHaveBeenCalledExactlyOnceWith(19)
+    expect(typeText).toHaveBeenCalledExactlyOnceWith('piano')
   })
   it('re-resolves Chrome autocomplete focus IDs and verifies the value, submit, and resulting tab',async()=>{
     const target={app:'chrome' as const,pid:1,window:'w',tab:'t',url:'https://site.test/'}
@@ -138,6 +206,26 @@ describe('scoped native Codex computer use',()=>{
        call:async code=>{let out='';await runInNewContext('(async()=>{'+code+'})()',{athenaApp:app,nodeRepl:{write:(s:string)=>{out=s}}});return out}})
     await run('athena_desktop_inspect_accessible_ui')
     await expect(run('athena_desktop_click_accessible_element')).resolves.toMatchObject({verified:true})
+  })
+  it('verifies each Calculator press against the real display subtree including macOS direction marks',async()=>{
+    const target={app:'calculator' as const,pid:9,window:'main'}
+    const states=['0','3','3+','3+5','8']
+    const keys=['3','Add','5','Equals']
+    let step=0
+    const app={getAXState:async()=>['0 standard window Calculator, ID: main, Secondary Actions: Raise',
+      ' 2 container CalculatorKeypadView','  3 scroll area Description: Edit field, ID: StandardInputView, Secondary Actions: Copy',
+      '   4 text \u200e'+states[step],...(step===4?['  37 scroll area Description: Last Expression, ID: StandardResultView, Secondary Actions: Copy','   38 text \u200e3\u200e+\u200e5']:[]),
+      ...keys.map((key,i)=>'  '+(10+i)+' button '+key)].join('\n'),
+      click:async(id:number)=>{expect(id).toBe(10+step);step++}}
+    const driver=new CodexCuaControls()
+    const run=(name:string,label?:string)=>driver.run({name,args:{label}},{target,current:async()=>target,signal,confirm:async()=>false,
+      call:async code=>{let out='';await runInNewContext('(async()=>{'+code+'})()',{athenaApp:app,nodeRepl:{write:(s:string)=>{out=s}}});return out}})
+    await run('athena_desktop_inspect_accessible_ui')
+    for(const key of keys){
+      const result=await run('athena_desktop_click_accessible_element',key)
+      expect(result.message).toBe('Calculator displays '+states[step]+'.')
+    }
+    expect(step).toBe(4)
   })
   it('compares the actual window and document titles separately after Back and rejects a different window',async()=>{
     const target={app:'chrome' as const,pid:1,window:'w',tab:'t',url:'https://site.test/results?q=music',

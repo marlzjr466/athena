@@ -1,7 +1,7 @@
 export interface CaptureDisplay { id: string; name: string; width: number; height: number }
 export interface ScreenImage { display: CaptureDisplay; dataURL: string; width: number; height: number; capturedAt: number }
 export type WindowInput = import('../../../shared/desktopActions').VisualGesture & {
-  operation?: 'click' | 'double_click' | 'move' | 'scroll' | 'drag'
+  operation?: 'click' | 'double_click' | 'right_click' | 'move' | 'scroll' | 'drag'
   scrollX?: number
   scrollY?: number
   path?: {x:number;y:number}[]

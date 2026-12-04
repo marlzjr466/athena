@@ -7,11 +7,17 @@ import type { VisualDriver } from '../ai/openAIAutomation'
 import type { ScreenCapturePlatform, ScreenImage, WindowInput } from '../screenCapture/screenCapturePlatform'
 import type { DesktopTools } from './desktopTools'
 import { browserApps, workspaceStateSchema, windowRequest, type WorkspaceInvoke, type WorkspaceWindow } from './desktopContext'
+import type { VoiceComputerScope } from './voiceComputerAuthorization'
+import type { CodexBrowserTarget } from './codexComputerTools'
 
 export interface WindowDriverServices {
   recipient?: 'codex'
   /** Main-process grant set scoped to one live voice session. */
   codexWindowGrants?: Set<string>
+  scoped?: {
+    authorize(target:CodexBrowserTarget,scopes:readonly VoiceComputerScope[],signal:AbortSignal):Promise<void>
+    check(target:CodexBrowserTarget,scope:VoiceComputerScope):boolean
+  }
   platform: ScreenCapturePlatform
   workspace: WorkspaceInvoke
   desktop: Pick<DesktopTools,'inspectAccessibleUI'|'setAccessibleText'|'pressShortcut'>
@@ -56,6 +62,7 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
     throw new ChatError('The observed window or tab changed. Select the intended target again.')
   const display=(await platform.windows(signal)).find(w=>w.id===target.captureId)
   if(!display)throw new ChatError('The selected window cannot be captured. Check Screen Recording permission.')
+  const identity={app,pid:initial.pid,window:target.id,tab,url:browser?target.address:undefined}
   const grants=s.recipient==='codex'?s.codexWindowGrants:undefined
   const grant=JSON.stringify([app,initial.pid,target.id,display.id,tab])
   if(browser && grants){
@@ -77,6 +84,8 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
     const current=state.windows.find(w=>w.id===target.id && w.captureId===display.id)
     if(state.pid!==initial.pid || !current)return scopeChanged('The authorized window was replaced or closed. Share the intended window again.')
     if(browser && selectedTab(current)!==tab)return scopeChanged('The selected browser tab changed. Share the intended tab again.')
+    if(browser && s.scoped && (!identity.url || !current.address || new URL(identity.url).origin!==new URL(current.address).origin))
+      return scopeChanged('The selected site changed. Share the intended tab again.')
     if(!state.focused || !current.focused || current.hidden || current.minimized)throw new ChatError('The focused window changed. Refocus the intended target before continuing.')
     return state
   }
@@ -98,7 +107,10 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
   const retention=s.recipient==='codex'
     ? 'Window images are sent to your ChatGPT subscription and may be retained in this native Codex thread.'
     : 'Window images stay out of local history.'
-  if(!grants?.has(grant)){
+  if(s.scoped){
+    await s.scoped.authorize(identity,['snapshot'],signal)
+    await same()
+  }else if(!grants?.has(grant)){
     const scope=grants?'when needed for commands during this voice session':'while performing this task'
     await approve(s.recipient==='codex'?'Share this window with Codex?':'Share this window with OpenAI?',application.name+' — '+display.name+'\nAthena will send snapshots of this window '+scope+'. Visible messages or private fields may be included. Each proposed input is shown for approval. '+retention)
     grants?.add(grant)
@@ -106,6 +118,7 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
   let observing=false
   const stopObserving=()=>{if(observing){observing=false;s.stopObserving?.()}}
   const capture=async(active:AbortSignal)=>{
+    if(s.scoped && !s.scoped.check(identity,'snapshot'))throw new ChatError('Window snapshot permission ended.')
     await same(false,false,active)
     await s.observing?.(app,active)
     observing=true
@@ -116,6 +129,7 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
     await same(false,false,active)
     const [image]=await platform.captureWindow!(liveDisplay,active)
     await same(false,false,active)
+    if(s.scoped && !s.scoped.check(identity,'snapshot'))throw new ChatError('Window snapshot permission ended before the observation could be shared.')
     if(!image?.dataURL || image.display.id!==display.id)throw new ChatError('The selected window returned no valid image.')
     return image
   }
@@ -130,6 +144,7 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
     run:async(action:ComputerAction,current:AbortSignal)=>{
       const active=AbortSignal.any([signal,current])
       active.throwIfAborted()
+      if(s.scoped && !s.scoped.check(identity,'control'))throw new ChatError('Routine control was not authorized for this window.')
       const previous=observed
       if(!previous || !s.allowed(app,true,false))throw new ChatError('Authorize keyboard and mouse control before issuing input.')
       if('keys' in action && action.keys?.length && action.type!=='keypress')throw new ChatError('Modified pointer input is unsupported. Inspect the control using Accessibility.')
@@ -152,7 +167,12 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
           operation.scrollX=delta.parse(action.scroll_x);operation.scrollY=delta.parse(action.scroll_y)
         }
       } else throw new ChatError('Unsupported visual input.')
-      await approve('Allow this action in '+application.name+'?',previous.display.name+'\n'+JSON.stringify(action).slice(0,650)+'\nReview the target and its effects before approving.',active)
+      const passive=action.type==='move' || action.type==='scroll'
+      if(s.scoped && passive){
+        if(!s.scoped.check(identity,'control'))throw new ChatError('Routine control was not authorized for this window.')
+      }else{
+        await approve('Allow this action in '+application.name+'?',`${action.type==='type'?'Enter text':action.type==='keypress'?'Use a keyboard shortcut':'Use '+action.type.replace('_',' ')} on the visible target. Review its effects before approving.`,active)
+      }
       const clipboard=['copy','paste'].includes(shortcut)
       await same(true,clipboard,active)
       const before=await capture(active)
@@ -160,7 +180,9 @@ export async function approvedWindowDriver(s:WindowDriverServices,app:AppIdentif
       if(!stable)throw new ChatError('The interaction target changed since the model observed it. No input was issued.')
       if(operation) {
         if(!platform.point)throw new ChatError('Pointer control is unavailable on this platform.')
-        await same(true,clipboard,active);await platform.point(before,operation,active)
+        await same(true,clipboard,active)
+        if(s.scoped && passive && !s.scoped.check(identity,'control'))throw new ChatError('Routine control permission ended.')
+        await platform.point(before,operation,active)
       } else {
         const view=await s.desktop.inspectAccessibleUI(app,active)
         const field=view.elements.filter(e=>e.focused && e.enabled)

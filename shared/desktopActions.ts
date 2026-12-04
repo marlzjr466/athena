@@ -16,6 +16,7 @@ export const APPLICATIONS = {
   word: {name:'Microsoft Word',bundleId:'com.microsoft.Word'},
   excel: {name:'Microsoft Excel',bundleId:'com.microsoft.Excel'},
   discord: {name:'Discord',bundleId:'com.hnc.Discord'},
+  textedit: { name: 'TextEdit', bundleId: 'com.apple.TextEdit' },
   calculator: { name: 'Calculator', bundleId: 'com.apple.calculator' },
 } as const
 export const appIdentifierSchema = z.enum(Object.keys(APPLICATIONS) as [keyof typeof APPLICATIONS,...Array<keyof typeof APPLICATIONS>])
@@ -61,3 +62,23 @@ export type DesktopRect = z.infer<typeof desktopRectSchema>
 export interface AccessibleElement { focused?:boolean; searchField?:boolean; bounds?: DesktopRect; label: string; role: string; enabled: boolean; value?: string }
 export interface AccessibilityInspection { app: string; window: string; elements: AccessibleElement[]; windowToken?: string }
 export interface AccessibilityActionResult { ok: boolean; verified: boolean; message: string }
+
+/** Only arithmetic keypad controls can inherit a routine input grant. */
+export function routineCalculatorKey(speech:string,label:string,continuing=false):boolean {
+  if (!/^(?:\d|[+−×÷=.]|add|plus|subtract|minus|multiply|divide|equals|all clear|clear(?: entry)?|point|decimal(?: point)?|change sign|percent)$/i.test(label.trim())) return false
+  return calculatorInputRequested(speech,continuing)
+}
+
+export function calculatorInputRequested(speech:string,continuing=false):boolean {
+  if (/\b(?:what if|how (?:do|would|can) I|if I|do not|don['’]t|huwag|wag|hypothetically|suppose|imagine|just tell me|without (?:using|opening))\b/i.test(speech)) return false
+  if (/\b(?:click|press|tap|calculate|compute|work out|add|subtract|multiply|divide|kalkulahin|kuwentahin|kwentahin|pindutin|i-?calculate)\b/i.test(speech) ||
+    /\b(?:do|use|using|gamit|gawin)\b/i.test(speech) && /\b(?:calculator|plus|minus|times|divided)\b|[+×÷]/i.test(speech))return true
+  if(!continuing)return false
+  // Only a mathematical expression on the keypad we were already using can
+  // continue the grant. ASR may leave stray words before “how about …”.
+  const expression=speech.toLowerCase().replace(/^(?:(?:how|what|\p{L}{1,12}) about|this time|ngayon naman|ngayon|paano naman)\s+/u,'')
+    .replace(/^(?:(?:and|now|then|okay|ok|actually|next|naman)\s+)+/u,'').replace(/(?: (?:please|naman|for me))?[?!. ]*$/u,'').trim()
+  const operands=expression.split(/\s+(?:plus|minus|times|multiplied by|divided by|over|dagdag|bawas|-)\s+|[+×÷*/−]|(?<=\d)-(?=\d)/u)
+  const numberWord=/^(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|point|isa|dalawa|tatlo|apat|lima|anim|pito|walo|siyam|sampu)$/u
+  return operands.length===2 && operands.every(part=>/^\d+(?:[.,]\d+)*$/u.test(part.trim()) || part.trim().split(/[ -]+/u).every(word=>numberWord.test(word)))
+}

@@ -1,0 +1,239 @@
+{
+  "date": "2026-12-02",
+  "workspace": "Athena AI",
+  "platform": "macOS arm64",
+  "runningApp": {
+    "bundle": "release/mac-arm64/Athena.app",
+    "signer": "Athena Local Development",
+    "bundleId": "com.athena.companion",
+    "CDHash": "c746399dd18dfaaccae3a1b4f83b68c7bf6f6258",
+    "previousPID": 33033,
+    "runningPID": 1013,
+    "strictDeepCodesign": "PASS",
+    "verifiedAfterRestart": {
+      "processFinishedLaunching": true,
+      "rendererProcesses": 3,
+      "settingsMatch": {
+        "aiMode": true,
+        "computerUse": true,
+        "applicationAutomation": true,
+        "automationPermissions": true,
+        "voiceEnabled": true,
+        "floatingEnabled": true,
+        "webAccess": true,
+        "thirdPartyConnectionId": true
+      },
+      "conversationCount": 41,
+      "selectedConversationMatches": true,
+      "allConversationConfigsMatch": true,
+      "allConversationMessagesMatch": true
+    }
+  },
+  "rootCauses": [
+    "Chat used per-turn sharing and action prompts for operations where Floating already used a reusable grant for a verified window. Generic launch and browser setup could take a different route from the window-bound actions.",
+    "The previous preview had a single publication channel. Chat had no lifecycle or renderer subscription bound to its selected conversation or native turn.",
+    "The ACP adapters lacked a per-turn registration for Athena computer tools. Codex threads created without dynamic tools also needed a compatible registration on resume.",
+    "A browser name identified more than one Chrome process in the project fixture. During capture, the pinned process also reported more than one accessibility window. Selection from the focused application alone was insufficient."
+  ],
+  "integration": {
+    "executors": [
+      "CodexComputerTools",
+      "CodexCua and CodexCuaControls",
+      "CoveredWindowActions",
+      "ExistingBrowser",
+      "DesktopTools",
+      "approvedWindowDriver"
+    ],
+    "permissionAndCapture": [
+      "VoiceComputerAuthorization with independent chat grant stores",
+      "AutomationPreview",
+      "InteractionOverlay",
+      "MacOSScreenCapture.streamWindow",
+      "signed athena-desktop-accessibility window capture helper"
+    ],
+    "changes": [
+      "Chat-only adapters bind tool calls to the selected account, model, provider session, conversation and automation task. Window checks include the process and capture identifier. Browser grants and frame checks pin the selected tab and site. The YouTube-only grant is separate from generic page access.",
+      "The selected conversation owns its preview subscription. Switching conversations detaches capture and preserves the automation task. The preview reserves space above the transcript, uses the original window frame, geometry and marks, and stores its preferred width locally.",
+      "The existing Codex, ACP and Athena Sandbox routes own the model turn. Local preview frames use renderer IPC. Model snapshots require separate sharing authorization. The adapter preserves operating-system and native-provider checks and sensitive-action review."
+    ]
+  },
+  "acceptance": {
+    "A_browser": {
+      "status": "PASS",
+      "observed": "Real Chrome and YouTube. Chat searched for relaxing music, opened a result, verified playing, paused, resumed, played a different video, then paused that video in a follow-up on the same native thread.",
+      "liveJpegFrames": 82,
+      "cursorObservations": 123,
+      "verifiedMarkObservations": 105,
+      "framesOnFloatingChannel": 0,
+      "scopedSharingDecisions": 1,
+      "captureHelpersAfterCompletion": 0,
+      "sameThreadAcrossTurns": true,
+      "nativeCUA": "Four separate native cua_repl.js calls completed a live Chrome search in a dedicated signed test."
+    },
+    "B_desktop": {
+      "status": "PASS",
+      "observed": "Calculator displayed 1976 for 38 × 52. The follow-up calculation was checked against its actual display. The foreground samples and signed test records distinguish covered-window actions from genuine foreground transitions.",
+      "liveJpegFrames": 22,
+      "cursorObservations": 82,
+      "verifiedMarkObservations": 48,
+      "framesOnFloatingChannel": 0,
+      "scopedSharingDecisions": 1,
+      "captureHelpersAfterCompletion": 0,
+      "sameThreadAcrossTurns": true,
+      "followupAnswer": "Calculator displayed **46**.",
+      "recoveryLimit": "In a separate run that also exercised preview controls, the follow-up stopped when a window revalidation failed. The app reported the old display value as unverified for that operation.",
+      "foregroundChecks": {
+        "signedWindowTest": {
+          "samples": 8,
+          "isolatedAthenaProcessWasFrontmost": 8
+        },
+        "installedBundleRepeatWithProductionAppRunning": {
+          "samples": 18,
+          "isolatedAthenaProcessWasFrontmost": 0
+        },
+        "interpretation": "Athena stayed in front throughout the sampled multiplication in the signed window test. The repeat measured whether the isolated test process was frontmost, without identifying the other foreground application."
+      }
+    },
+    "C_project": {
+      "status": "PASS",
+      "observed": "One native Codex conversation created the form, opened the loopback preview, submitted malformed input, fixed the field validation and retested malformed and valid input. The disposable test harness supplied the HTTP server and independently recorded actual DOM events and POSTs.",
+      "turns": 5,
+      "formEvents": [
+        "submit",
+        "invalid",
+        "submit"
+      ],
+      "cursorPaintedBeforeSubmission": true,
+      "rendererObservations": {
+        "images": 203,
+        "marks": 162
+      },
+      "serverStartupByChat": "NOT VERIFIED"
+    },
+    "D_preview": {
+      "status": "PASS",
+      "observed": "The in-chat target opened automatically. It occupied its own space above the scrollable transcript at the right edge. Expansion, minimization, hiding, reopening, dragging, saved width, switching away and returning were exercised. The original task continued while its preview was detached.",
+      "geometry": {
+        "before": 340.7265625,
+        "after": 293
+      },
+      "isolation": {
+        "geom": {
+          "rightAligned": true,
+          "aboveMessages": true,
+          "aspect": true
+        },
+        "preference": "293",
+        "minimized": 0,
+        "hiddenStreams": 0,
+        "reopened": true,
+        "activeStreams": 1
+      },
+      "captureAfterStop": {
+        "mode": "cancel",
+        "beforeCount": 1,
+        "after": 0,
+        "permissionResult": true,
+        "localFramesShowing": 0
+      },
+      "captureAfterRevocation": {
+        "mode": "revoke",
+        "beforeCount": 1,
+        "after": 0,
+        "permissionResult": true,
+        "localFramesShowing": 0
+      },
+      "wrongTab": "A lifecycle test verified no stream starts for a mismatched selection and that a changed tab releases its stream.",
+      "finishedFrame": "After a successfully verified task, the adapter releases the live stream and displays its last verified frame for up to 1.8 seconds."
+    },
+    "E_permissions": {
+      "status": "PASS",
+      "observed": "One scoped decision covered a sequence of ordinary actions. A denied Calculator grant and a blocked Calculator each yielded zero frames and no successful Calculator input. Revoking Screen Recording or cancelling a live request released the signed helper. The native provider denied control for an older test thread with computer use disabled.",
+      "deniedFrames": 0,
+      "blockedAppFrames": 0,
+      "foreground": "One browser run needed a separate confirmation to bring Chrome forward. The same workflow also ran with a single chat grant when the existing tab was suitable."
+    },
+    "F_floating": {
+      "status": "PASS for protected file comparison, signed window-preview rendering and live public YouTube search",
+      "protectedSourceFiles": 108,
+      "modifiedProtectedFiles": [],
+      "liveSearch": {
+        "site": "youtube.com",
+        "background": false,
+        "visibleVideoResults": 45,
+        "nativeCalls": [
+          "inspect",
+          "inspect",
+          "inspect",
+          "inspect",
+          "set-search-text",
+          "inspect",
+          "prepare-search",
+          "prepare-search",
+          "submit-search",
+          "inspect"
+        ],
+        "requestedDialogs": 0
+      },
+      "existingDiagnostic": {
+        "status": "FAIL on both the original and replacement signed builds",
+        "reason": "The packaged voice diagnostic test expects an idle success. Both builds return that continuous GPT-Live computer use is unverified by this diagnostic."
+      },
+      "paidSpokenRealtimeAndConcurrentVoiceChat": "NOT VERIFIED"
+    }
+  },
+  "providerRoutes": {
+    "codex": "PASS for a real subscription thread, native CUA, verified window-bound fallback, same-thread follow-up and project work.",
+    "legacyCodex": "The signed test resumed the original thread, registered the scoped MCP endpoint, surfaced its native tool approval, and enforced the provider’s previous computer-use disablement. Successful control in a historical thread permitting computer use was not separately exercised.",
+    "cursor": "PASS for native ACP session creation and HTTP MCP initialization. End-to-end model-directed desktop control was not exercised.",
+    "antigravity": "PASS for native ACP session creation and stdio MCP initialization and tool discovery through the packaged relay. End-to-end model-directed desktop control was not exercised.",
+    "claudeSubscription": "BLOCKED. The repository has no authorized production Claude subscription ACP route.",
+    "athenaSandbox": "PASS for the signed sandbox file, command, test and Git regression with a local fixture inference endpoint. Live third-party desktop inference was not exercised."
+  },
+  "verification": {
+    "typecheck": "PASS",
+    "vitest": {
+      "passed": 2767,
+      "skipped": 62
+    },
+    "testConditions": "Signed app copies used isolated Athena profiles. The QA reviewer answered only matching fixture dialogs and native approvals. Actual macOS accessibility, signed capture, Chrome, Calculator, Codex and the form event receiver supplied the action and visual evidence. No paid speech or visual inference was used to display the preview.",
+    "notVerified": [
+      "A live external third-party visual inference call",
+      "Windows and extended-monitor operation",
+      "Simultaneous live Floating voice and Chat computer use",
+      "Capture timing for a manual switch to private browser content in the middle of an OS frame"
+    ]
+  },
+  "files": {
+    "relativeTo": "workspace",
+    "modified": [
+      "electron/main/ai/AIProvider.ts",
+      "electron/main/ai/AntigravityProvider.ts",
+      "electron/main/ai/CodexAppServerProvider.ts",
+      "electron/main/ai/antigravityACP.ts",
+      "electron/main/ai/chatContextService.ts",
+      "electron/main/ai/chatController.ts",
+      "electron/main/ai/cursorACP.ts",
+      "electron/main/ai/cursorCommandServer.ts",
+      "electron/main/main.ts",
+      "electron/preload/preload.ts",
+      "package.json",
+      "shared/contracts.ts",
+      "shared/ipcChannels.ts",
+      "src/features/chat/ChatView.tsx",
+      "src/services/desktop.ts",
+      "tests/desktop/codexComputerChat.spec.ts"
+    ],
+    "added": [
+      "electron/main/ai/chatAutomationPreview.ts",
+      "electron/main/ai/chatToolServer.ts",
+      "scripts/chat-mcp-stdio.cjs",
+      "shared/chatAutomation.ts",
+      "src/features/chat/ChatAutomationPreview.tsx",
+      "src/features/chat/chatAutomationPreview.css",
+      "tests/chatAutomationPreview.test.ts",
+      "tests/chatToolServer.test.ts",
+      "docs/chat-conversation-automation-verification.json"
+    ]
+  }
+}

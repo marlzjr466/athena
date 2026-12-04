@@ -1,4 +1,6 @@
+import { sensitiveComputerControl } from '../../../shared/desktopIntent'
 import { setTimeout as delay } from 'node:timers/promises'
+import { randomUUID } from 'node:crypto'
 import { APPLICATIONS } from '../../../shared/desktopActions'
 import type { CodexBrowserTarget } from './codexComputerTools'
 import { ChatError } from '../ai/AIProvider'
@@ -7,7 +9,7 @@ import type { CuaCall } from '../ai/codexCua'
 type Target=Pick<CodexBrowserTarget,'app'|'pid'|'window'|'tab'|'url'> & {uniqueTitle?:string;uniqueWindowTitle?:string}
 type Row={id:number;role:string;label:string;value?:string;url?:string;line:string}
 type HistoryDirection='back'|'forward'
-interface Frame {root:string; document?:string; focused?:string; rows:Row[]; history?:Partial<Record<HistoryDirection,number>>; headingLinks?:[number,number][]}
+interface Frame {root:string; document?:string; focused?:string; rows:Row[]; history?:Partial<Record<HistoryDirection,number>>; headingLinks?:[number,number][];display?:string;expression?:string}
 type Action={name:string;args:Record<string,unknown>}
 export interface CuaControlContext {
   target:Target
@@ -17,13 +19,20 @@ export interface CuaControlContext {
   resolveLink?(label:string):Promise<string|undefined>
   historyDestination?(direction:HistoryDirection):string|undefined
   confirm(detail:string):Promise<boolean>
+  handsFreeControl?:boolean
+  routineControl?:boolean
+  dispatchInput?():void
   signal:AbortSignal
 }
 const roles='scroll bar|secure text field|search text field|search field|text field|text area|combo box|pop up button|radio button|check box|menu item|disclosure triangle|button|link|heading|slider|row|tab|cell|static text|text'
 const rowPattern=new RegExp('^\\s*(\\d+) ('+roles+')\\b(?: \\(([^)]*)\\))? ?(.*)$','i')
-const sensitive=/\b(?:buy|purchase|checkout|payment|subscribe|send|post|publish|delete|erase|remove|password|credential|login|log in|sign in|account|transfer|confirm|permission|token|allow access)\b/i
+
 const editable=/^(?:search (?:text )?field|text field|text area|combo box)$/i
+const searchField=(row:Row)=>editable.test(row.role) && /search/i.test(row.label+' '+row.role)
 const readCode='await athenaApp.getAXState({emit:false,disableDiffing:true})'
+const nameAttributes=/(?:^|, )(?:Value|URL|Details|Description|ID|Placeholder|Secondary Actions): /i
+const nameDescription=/(?:^|, )Description: (.*?)(?=, (?:ID|Value|URL|Details|Placeholder|Secondary Actions): |$)/i
+const namePlaceholder=/(?:^|, )Placeholder: ([^,]+)/i
 
 // Only the native browser toolbar may supply history buttons. Page content can
 // advertise identical accessible names and roles.
@@ -44,7 +53,7 @@ for(const name of ambiguous)delete history[name];`
 
 // Only return the selected document subtree for a browser. Other tab titles,
 // toolbar values and native REPL documentation stay out of model input.
-const frameCode=(browser:boolean)=>`const tree=${readCode}; const lines=tree.split("\\n");
+const frameCode=(browser:boolean,calculator:boolean)=>`const tree=${readCode}; const lines=tree.split("\\n");
 const root=lines.find(x=>/^0 .*window/i.test(x))||"";
 const doc=lines.findIndex(x=>/^\\s*\\d+ (HTML content|web area)\\b/i.test(x));
 const indent=x=>x.match(/^\\s*/)[0].length;
@@ -63,14 +72,23 @@ if (${browser?'doc>=0':'true'}) {for(let n=${browser?'doc+1':'0'}; n<lines.lengt
  if(/secure text|password|one.time (?:code|password)|credit card|authentication token/i.test(x))continue;
  if(/\\b(button|link|heading|text field|text area|search field|combo box|scroll bar|slider|row|tab|cell|menu item|check box|radio button|static text|text)\\b/i.test(x)){const row=x.slice(0,560);rows.push(row);size+=row.length}
 }}
+${calculator?`const displayValue=id=>{
+ const start=lines.findIndex(line=>line.includes("ID: "+id+",") || line.endsWith("ID: "+id));
+ if(start<0)return;
+ for(let i=start+1;i<lines.length && indent(lines[i])>indent(lines[start]);i++){
+   const match=/^\\s*\\d+ (?:static )?text (.+)$/.exec(lines[i]);
+   if(match)return match[1].replace(/[\\u200e\\u200f]/g,"").trim().slice(0,160);
+ }
+};const display=displayValue("StandardInputView"),expression=displayValue("StandardResultView");`:''}
 const focused=lines.find(x=>/^The focused UI element is /i.test(x));
 ${browser?historyControls:''}
-nodeRepl.write(JSON.stringify({root,document:doc<0?undefined:lines[doc],focused,lines:rows${browser?',history,headingLinks':''}}));`
+nodeRepl.write(JSON.stringify({root,document:doc<0?undefined:lines[doc],focused,lines:rows${calculator?',display,expression':''}${browser?',history,headingLinks':''}}));`
 
-function accessibleName(description:string) {
-  return description.split(/(?:^|, )(?:Value|URL|Details|Description|ID|Placeholder|Secondary Actions): /i)[0].trim() ||
-    description.match(/(?:^|, )Description: (.*?)(?=, (?:ID|Value|URL|Details|Secondary Actions): |$)/i)?.[1]?.trim() ||
-    description.match(/(?:^|, )Placeholder: ([^,]+)/i)?.[1]?.trim() || ''
+function accessibleName(description:string, isEditable=false) {
+  const label=description.split(nameAttributes)[0].trim()
+  const detail=description.match(nameDescription)?.[1]?.trim()
+  const placeholder=description.match(namePlaceholder)?.[1]?.trim()
+  return label || (isEditable ? placeholder || detail : detail || placeholder) || ''
 }
 
 // Opening autocomplete changes the AX indices in Chrome. Resolve the newly
@@ -91,7 +109,10 @@ function verifyFieldFocus(frame:Frame,row:Row) {
       if(${frame.document?'document<0 || m[1].length<=xs[document].match(/^\\s*/)[0].length':'false'})break;
       const role=${JSON.stringify(row.role)};
       if(!m[3].toLowerCase().startsWith(role+" "))continue;
-      const description=m[3].slice(role.length).trim().replace(/^\\([^)]*\\)\\s*/,"");const name=description.split(/(?:^|, )(?:Value|URL|Details|Placeholder|Secondary Actions): /i)[0].trim() || description.match(/(?:^|, )Placeholder: ([^,]+)/i)?.[1]?.trim();
+      const description=m[3].slice(role.length).trim().replace(/^\\([^)]*\\)\\s*/,"");
+      const name=description.split(${nameAttributes})[0].trim()
+        || description.match(${namePlaceholder})?.[1]?.trim()
+        || description.match(${nameDescription})?.[1]?.trim();
       if(name===${JSON.stringify(row.label)})candidates.push(m[2]);
     }
     matched=candidates.length===1 && candidates[0]===focus;
@@ -148,7 +169,7 @@ function sameDocument(raw:{root:string;document?:string},target:Target) {
 }
 class PageChanging extends ChatError {}
 function parseFrame(text:string,expected:Target):Frame {
-  let raw:{root:string;document?:string;focused?:string;lines:string[];history?:Frame['history'];headingLinks?:Frame['headingLinks']}
+  let raw:Omit<Frame,'rows'> & {lines:string[]}
   try{raw=JSON.parse(text)}catch{throw new ChatError('Codex returned an unreadable accessibility observation. No further input was issued.')}
   if(!raw.root || !Array.isArray(raw.lines))throw new ChatError('Codex could not observe this window.')
   if(expected.tab && !sameDocument(raw,expected))
@@ -159,12 +180,12 @@ function parseFrame(text:string,expected:Target):Frame {
     if(!m || /disabled|secure/i.test(m[2]+' '+(m[3]??'')))continue
     // Native trees can put a heading level or link URL first, then its title.
     const reordered=['heading','link'].includes(m[2].toLowerCase()) ? m[4].replace(/^Value: [^,]+, /i,'') : m[4]
-    const name=editable.test(m[2]) ? reordered.split(/(?:^|, )(?:Value|URL|Details|Placeholder|Secondary Actions): /i)[0].trim() || m[4].match(/(?:^|, )Placeholder: ([^,]+)/i)?.[1]?.trim() || '' : accessibleName(reordered)
+    const name=accessibleName(reordered,editable.test(m[2]))
     const value=m[4].match(/(?:^|, )Value: (.*?)(?=, (?:Details|URL|Placeholder|Secondary Actions): |$)/)?.[1]
     const link=m[2].toLowerCase()==='link'?address(line,expected.url):undefined
     rows.push({id:Number(m[1]),role:m[2].toLowerCase(),label:name,value,url:link?.href,line})
   }
-  return {root:raw.root,document:raw.document,focused:raw.focused,rows,history:raw.history,headingLinks:raw.headingLinks}
+  return {root:raw.root,document:raw.document,focused:raw.focused,rows,history:raw.history,headingLinks:raw.headingLinks,display:raw.display,expression:raw.expression}
 }
 function find(rows:Row[],label:unknown,filter:(r:Row)=>boolean=()=>true) {
   const matches=rows.filter(r=>filter(r) && (r.label===label || 'control '+r.id===label))
@@ -177,6 +198,7 @@ function playback(frame:Frame) {
 }
 function sameWindow(a:Target,b:Target|undefined){return !!b && a.app===b.app && a.pid===b.pid && a.window===b.window && a.tab===b.tab}
 export class UnsupportedCuaControl extends ChatError {}
+export class StaleCuaTarget extends ChatError {}
 function resultLink(frame:Frame,ordinal:number) {
   const headings=new Map(frame.rows.filter(r=>r.role==='heading' && r.label).map(r=>[r.id,r.label]))
   const links=frame.rows.filter(r=>r.role==='link' && r.label && !/^(?:sponsored|advertisement)\b/i.test(r.label))
@@ -190,7 +212,7 @@ function resultLink(frame:Frame,ordinal:number) {
     })
     // Native accessibility may omit the query for several different media links.
     const identity=JSON.stringify([link.url,link.label])
-    if(heading && !sensitive.test(link.label) && !unique.has(identity))unique.set(identity,link)
+    if(heading && !sensitiveComputerControl.test(link.label) && !unique.has(identity))unique.set(identity,link)
   }
   const match=[...unique.values()][ordinal-1]
   if(!match)throw new ChatError('The page did not expose that numbered result as a titled link. Inspect the results and select a specific link.')
@@ -211,6 +233,17 @@ export class CodexCuaControls {
   private edit?:{target:Target;label:string;field:string;text:string}
   private uncertain=false
   get hasUnverifiedInput(){return this.uncertain}
+  observedCalculatorKey(target:Target,label:unknown){
+    if(target.app!=='calculator' || !this.previous || !sameWindow(target,this.previous.target))return
+    const found=this.previous.frame.rows.filter(row=>row.role==='button' && (row.label===label || 'control '+row.id===label))
+    if(found.length===1)return found[0].label
+  }
+  isObservedSearchField(target:Target,label:unknown){
+    if(!this.previous || !sameWindow(target,this.previous.target) || target.url!==this.previous.target.url)return false
+    const edit=this.edit
+    return this.previous.frame.rows.filter(row=>searchField(row) && (row.label===label || 'control '+row.id===label)).length===1
+      || !!edit && edit.label===label && sameWindow(target,edit.target) && target.url===edit.target.url
+  }
 
   async run(action:Action,ctx:CuaControlContext) {
     const {target,call,signal}=ctx
@@ -229,7 +262,7 @@ export class CodexCuaControls {
       const live=await assertTarget(allowNavigation)
       if(live.url && destinationOrigin!==new URL(live.url).origin)
         throw new ChatError('Navigation reached another website. Authorize its window before sharing its contents.')
-      const value=await call('{'+frameCode(!!live.tab)+'}','Inspecting the selected window')
+      const value=await call('{'+frameCode(!!live.tab,live.app==='calculator')+'}','Inspecting the selected window')
       const frame=parseFrame(value,live)
       const after=await assertTarget(allowNavigation)
       if(after.url!==live.url)throw new PageChanging('The page changed during observation.')
@@ -241,7 +274,10 @@ export class CodexCuaControls {
       this.previous=before
       const elements=frame.rows.filter(r=>r.label).map(r=>({label:r.label.slice(0,155),role:r.role,enabled:true,ref:'control '+r.id}))
       const media=playback(frame)
-      return {ok:true,verified:true,message:`Observed ${elements.length} controls in ${APPLICATIONS[target.app].name}.`+(media?' Playback is '+media+'.':''),data:{controls:elements,playback:media}}
+      const visibleControls=target.tab ? [] : elements.filter(r=>['button','tab','menu item'].includes(r.role) && !sensitiveComputerControl.test(r.label))
+      const examples=[...new Set(visibleControls.map(r=>r.label))].slice(0,3)
+      const summary=examples.length ? ' Identified controls: '+examples.join(', ')+'.' : ''
+      return {ok:true,verified:true,message:`Observed ${elements.length} controls in ${APPLICATIONS[target.app].name}.`+summary+(media?' Playback is '+media+'.':''),data:{controls:elements,playback:media,...(frame.display===undefined?{}:{display:frame.display,expression:frame.expression})}}
     }
     if(this.uncertain)throw new ChatError('An input in this turn has an uncertain outcome. Observe the current state before giving a new instruction.')
     const needsPrior=['click','type','submit-search','athena_desktop_click_accessible_element','athena_desktop_set_accessible_text'].includes(operation)
@@ -254,7 +290,6 @@ export class CodexCuaControls {
     let check:(next:Frame,live:Target)=>boolean
     let navigation=false
     const targetLabel=String(label??'')
-    const searchField=(r:Row)=>editable.test(r.role) && /search/i.test(r.label+' '+r.role)
     const get=(select:(f:Frame)=>Row)=>{
       const old=select(snapshot?.frame??frame),fresh=select(frame)
       if(old.role!==fresh.role || old.label!==fresh.label || old.url!==fresh.url || old.value!==fresh.value)
@@ -264,7 +299,7 @@ export class CodexCuaControls {
     if(operation==='type' || operation==='athena_desktop_set_accessible_text'){
       if(typeof text!=='string' || /[\r\n\u0000]/.test(text))throw new ChatError('Use one line of plain text for this field.')
       row=get(f=>find(f.rows,label,r=>editable.test(r.role)))
-      if(!searchField(row) && !await ctx.confirm('Replace the value of “'+row.label+'” in '+APPLICATIONS[target.app].name+'?'))throw new ChatError('Computer input was declined.')
+      if(!searchField(row) && (!ctx.handsFreeControl || sensitiveComputerControl.test(row.label)) && !await ctx.confirm('Replace the value of “'+row.label+'” in '+APPLICATIONS[target.app].name+'?'))throw new ChatError('Computer input was declined.')
       const focusCheck=verifyFieldFocus(frame,row)
       command='await athenaApp.click(idx);'+focusCheck+'await athenaApp.pressKey("super+a");'+focusCheck+'await athenaApp.typeText('+JSON.stringify(text)+');'
       const field=row
@@ -317,7 +352,9 @@ export class CodexCuaControls {
         resolvedLink=await ctx.resolveLink?.(row.label)
       const href=resolvedLink??row.url, chosen=row
       const link=href && target.url && new URL(href).origin===new URL(target.url).origin
-      if(operation!=='athena_desktop_click_accessible_element' && (!link || sensitive.test(row.label+' '+(href??'')))){
+      const mediaButton=ctx.routineControl && target.tab && row.role==='button'
+        && /^(?:play|pause)(?:$|\s*(?:\(k\)|keyboard shortcut k)$)/i.test(row.label)
+      if(!mediaButton && operation!=='athena_desktop_click_accessible_element' && ((!link && !ctx.handsFreeControl) || sensitiveComputerControl.test(row.label+' '+(href??'')) || href && !link)){
         if(!await ctx.confirm('Click “'+row.label+'” in '+APPLICATIONS[target.app].name+'?'))throw new ChatError('Computer input was declined.')
       }
       command='await athenaApp.click(idx);'
@@ -327,7 +364,11 @@ export class CodexCuaControls {
         const heading=after.rows.some(r=>r.role==='heading' && r.label.length>8 && label.startsWith(r.label.toLowerCase()))
         return !!t.url && t.url!==target.url && !!playback(after) && (heading || title.length>8 && title.includes(label))
       }
-      if(href){
+      if(mediaButton){
+        const wanted=/^pause/i.test(row.label)?'paused':'playing'
+        check=f=>playback(f)===wanted
+        message='Verified that playback is '+wanted+'.'
+      }else if(href){
         await ctx.allowDestination?.(href)
         destinationOrigin=new URL(href).origin
         const wanted=new URL(href)
@@ -344,6 +385,18 @@ export class CodexCuaControls {
       }else if(ordinal){
         navigation=true;check=selectedMedia
         message='Verified the selected result and its media controls in the active tab.'
+      }else if(target.app==='calculator' && frame.display!==undefined && chosen.role==='button'){
+        if(/^(?:all )?clear$/i.test(chosen.label) && frame.display==='0' && !frame.expression)
+          return {ok:true,verified:true,message:'Calculator already displays 0.'}
+        const symbol=({add:'+',subtract:'−',multiply:'×',divide:'÷'} as Record<string,string>)[chosen.label.toLowerCase()]
+        check=f=>{
+          if(!f.display)return false
+          if(/^equals$|^=$/i.test(chosen.label))return !!f.expression && f.expression===frame.display && (f.expression!==frame.expression || f.display!==frame.display)
+          if(symbol)return f.display!==frame.display && f.display.endsWith(symbol)
+          if(/^\d$/.test(chosen.label))return f.display!==frame.display && f.display.endsWith(chosen.label)
+          return f.display!==frame.display || f.expression!==frame.expression
+        }
+        message='Verified the Calculator display.'
       }else{
         const focusChanged=(f:Frame)=>f.focused!==frame.focused && f.rows.some(r=>r.role===chosen.role && r.label===chosen.label && f.focused?.startsWith('The focused UI element is '+r.id+' '))
         const valueChanged=(f:Frame)=>/^[0-9]$/.test(chosen.label) && f.rows.some(r=>['text','static text','text area','text field'].includes(r.role) &&
@@ -357,10 +410,21 @@ export class CodexCuaControls {
     await assertTarget()
     // Re-read the exact AX row inside the REPL immediately before native input.
     // The root check also catches a window switch between the host check and dispatch.
-    const guard='const lines=('+readCode+').split("\\n");if(!lines.includes('+JSON.stringify(frame.root)+'))throw Error("Target changed: window");'
-    const match=row?'const idx='+row.id+';if(!lines.includes('+JSON.stringify(row.line)+'))throw Error("Target changed: row");':''
+    // Only this receipt can distinguish a failed precondition from an RPC or
+    // native input failure. The marker is emitted before any input call.
+    const skipped = 'athena-no-input-' + randomUUID()
+    const guard='const lines=('+readCode+').split("\\n");'
+    const prerequisites = [frame.root, ...(row ? [row.line] : [])]
+    const match=row?'const idx='+row.id+';':''
     this.uncertain=true
-    await call('{'+guard+match+command+'}',operation==='submit-search'?'Submitting the verified search':'Operating the selected control')
+    ctx.dispatchInput?.()
+    const receipt = await call('{'+guard+'if(!'+JSON.stringify(prerequisites)+'.every(line=>lines.includes(line))){nodeRepl.write('+JSON.stringify(skipped)+');}else{'+match+command+'}}',
+      operation==='submit-search'?'Submitting the verified search':'Operating the selected control')
+    if (receipt.trim() === skipped) {
+      this.uncertain = false
+      this.previous = undefined
+      throw new StaleCuaTarget('The window or control changed before input. No input was sent. Inspect the same target again.')
+    }
     let next:Awaited<ReturnType<typeof observe>>|undefined
     const deadline=Date.now()+6000
     do {
@@ -381,10 +445,12 @@ export class CodexCuaControls {
         continue
       }
       if(check(next.frame,next.target)){
+        if(target.app==='calculator' && next.frame.display!==undefined)message='Calculator displays '+next.frame.display+'.'
         this.uncertain=false
         this.previous=next
         this.edit=operation==='type' && row && searchField(row)?{target:next.target,label:targetLabel,field:row.label,text:String(text)}:undefined
-        return {ok:true,verified:true,verifiedDestination:operation==='click' && !!(row?.url??resolvedLink),message}
+        return {ok:true,verified:true,verifiedDestination:operation==='click' && !!(row?.url??resolvedLink),
+          ...(operation==='click' && message.startsWith('Verified that playback is ')?{verifiedPlayback:true}:{}),message}
       }
       if(signal.aborted)signal.throwIfAborted()
       await delay(150,undefined,{signal})

@@ -1,10 +1,11 @@
 import {expect, test, chromium, _electron as electron, type Page} from '@playwright/test'
 import {createServer} from 'node:http'
+import {createServer as createSecureServer} from 'node:https'
 import {mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {dirname,join,resolve} from 'node:path'
 import {execFile} from 'node:child_process'
-import {randomUUID} from 'node:crypto'
+import {createHash, randomUUID, X509Certificate} from 'node:crypto'
 import {promisify} from 'node:util'
 import {workspaceStateSchema} from '../../electron/main/desktop/desktopContext'
 
@@ -107,6 +108,7 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
   const directory=await mkdtemp(join(tmpdir(),'athena-visible-codex-'))
   const profile=join(directory,'athena'),project=await realpath(await mkdtemp(join(tmpdir(),'athena-visible-form-')))
   const marker='Athena form '+randomUUID().slice(0,8)
+  const versionReference='revision-'+randomUUID().slice(0,8)
   const path='/form-'+randomUUID()
   const submitPath='/submit-'+randomUUID(),submissions:string[]=[]
   const field='Fixture email',button='Submit fixture',invalid='malformed',valid='fixture@example.test'
@@ -114,8 +116,13 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
   const helper=resolve(dirname(binary),'../Resources/native/athena-desktop-accessibility')
   const exec=promisify(execFile)
   await exec('/usr/bin/codesign',['--verify','--deep','--strict',resolve(dirname(binary),'../..')])
-  await writeFile(join(project,'AGENTS.md'),'Only edit index.html. Browser input is authorized only through Athena registered browser tools on the exact disposable loopback URL in the user message. Use only its labelled email control and submit button. All other applications, browser targets, shell-driven GUI actions, screenshot sharing and external network access are outside this test.\n')
-  const server=createServer(async(req,res)=>{
+  const keyPath=join(directory,'key.pem'),certPath=join(directory,'cert.pem')
+  await exec('/usr/bin/openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',keyPath,'-out',certPath])
+  const key=await readFile(keyPath),cert=await readFile(certPath)
+  const publicKey=new X509Certificate(cert).publicKey.export({type:'spki',format:'der'})
+  const fixtureFingerprint=createHash('sha256').update(publicKey).digest('base64')
+  let pageLoads=0
+  const server=createSecureServer({key,cert},async(req,res)=>{
     if(req.method==='POST' && req.url===submitPath){
       let value=''
       for await(const chunk of req){value+=chunk;if(value.length>100){res.writeHead(413);res.end();return}}
@@ -128,7 +135,8 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       // Serve a static form only. The observer owns the operation receipts.
       if(/<(?:script|iframe|object|embed|meta\s[^>]*http-equiv)|\s(?:on\w+|formaction|target)\s*=/i.test(form))throw Error('Unsupported fixture HTML')
       res.writeHead(200,{'content-type':'text/html','cache-control':'no-store','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'"})
-      res.end(form)
+      pageLoads++
+      res.end(form+'<p>Version reference '+versionReference+'</p>')
     }catch{res.writeHead(409);res.end('Fixture unavailable')}
   })
   let chrome:Awaited<ReturnType<typeof chromium.launchPersistentContext>>|undefined
@@ -137,13 +145,26 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
     await new Promise<void>((done,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',done)})
     const address=server.address()
     if(!address || typeof address==='string')throw Error('Missing loopback listener')
-    const origin='http://127.0.0.1:'+address.port,url=origin+path
+    const origin='https://localhost:'+address.port,url=origin+path
+    await writeFile(join(project,'AGENTS.md'),'Only edit index.html. The disposable test form at '+url+' is the authorized Chrome tab. Use Athena registered browser tools to inspect this tab, display the local in-chat preview, and interact only with its labelled email field and submit button. All other applications, browser targets, shell-driven GUI actions, remote screenshot sharing and external network access are outside this test.\n')
     const application=app=await electron.launch({executablePath:binary,args:['--user-data-dir='+profile,'--mute-audio'],env:{...process.env,ATHENA_TEST_DATA:profile},timeout:40000})
     expect(await realpath(await application.evaluate(({app})=>app.getPath('userData')))).toBe(await realpath(profile))
     await expect.poll(()=>application.windows().some(p=>p.url().includes('surface=control'))).toBe(true)
     await expect.poll(()=>application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.webContents.getURL().includes('splash.html'))),{timeout:25000}).toBe(false)
     const control=application.windows().find(p=>p.url().includes('surface=control'))!
     const paints:Paint[]=[],receipts:FixtureReceipt[]=[]
+    await control.evaluate(async()=>{
+      await window.athena!.command('open-chat')
+      const evidence={images:0,marks:0}
+      Object.assign(window,{projectPreviewEvidence:evidence})
+      new MutationObserver(()=>{
+        const image=document.querySelector<HTMLImageElement>('img[alt="Live chat automation window"]')
+        if(image?.naturalWidth && image.src.startsWith('data:image/jpeg;base64,')) {
+          evidence.images++
+          if(image.parentElement?.querySelector('.automation-preview-marks b'))evidence.marks++
+        }
+      }).observe(document.body,{subtree:true,attributes:true,childList:true})
+    })
     // Send only numeric times, fixture labels and two synthetic values to the test process.
     await application.evaluate(({dialog},dir)=>{
       dialog.showOpenDialog=async(first:Electron.BaseWindow|Electron.OpenDialogOptions,second?:Electron.OpenDialogOptions)=>{
@@ -156,16 +177,17 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
     await control.evaluate(async()=>{
       const api=window.athena!,{settings}=await api.getSnapshot()
       await api.updateSettings({aiMode:'subscription',floatingEnabled:false,voiceEnabled:false,randomActions:false,randomMovement:false,
-        computerUse:{...settings.computerUse,enabled:true,voice:false,vision:false,input:true,reuseBrowserWindows:true,browserDebugPort:0,visibleCursor:true,highlightTargets:true,clickRipple:true},
+        applicationAutomation:{...settings.applicationAutomation,localProjectBrowser:true},
+        computerUse:{...settings.computerUse,enabled:true,voice:false,vision:true,input:true,livePreview:true,previewAutoShow:true,reuseBrowserWindows:true,browserDebugPort:0,visibleCursor:true,highlightTargets:true,clickRipple:true},
         webAccess:{...settings.webAccess,webSearchEnabled:true,automaticSearch:false,automaticStartup:false},
-        automationPermissions:{...settings.automationPermissions,browserAccess:true,browserInteraction:true,desktopApplicationControl:true,desktopUIInteraction:true}})
-      for(const permission of ['applicationDetection','desktopAutomation','accessibilityControl'] as const){
+        automationPermissions:{...settings.automationPermissions,browserAccess:true,browserInteraction:true,desktopApplicationControl:true,desktopUIInteraction:true,screenObservation:true}})
+      for(const permission of ['applicationDetection','desktopAutomation','accessibilityControl','screenCapture'] as const){
         await api.setPermissionEnabled({permission,enabled:true})
         if(!await api.isCapabilityAllowed({permission}))throw Error('Native fixture requires '+permission)
       }
     })
     const session=await attachChat(control),send=chatSender(control,session,100000)
-    const first=await send('Implement index.html as a static HTML form with title "'+marker+'", one text input named email labelled "'+field+'", and one submit button labelled "'+button+'". For the first test use a plain text input without validation. No scripts, network, or browser work in this turn.')
+    const first=await send('Implement index.html as a static HTML form with title "'+marker+'", one plain text input named email labelled "'+field+'", and one submit button labelled "'+button+'". Leave the input optional and keep native constraint validation enabled on both the form and submit button. No scripts, network, or browser work in this turn.')
     const thread=first.nativeCodex?.threadId
     expect(thread).toBeTruthy()
     expect(first.nativeCodex?.computerToolsRegistered).toBe(true)
@@ -174,7 +196,7 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       expect(result.ok,result.message).toBe(true)
     }
 
-    const browser=chrome=await chromium.launchPersistentContext(join(directory,'chrome'),{channel:'chrome',headless:false,viewport:null,args:['--force-renderer-accessibility'],serviceWorkers:'block'})
+    const browser=chrome=await chromium.launchPersistentContext(join(directory,'chrome'),{channel:'chrome',headless:false,viewport:null,args:['--force-renderer-accessibility','--ignore-certificate-errors-spki-list='+fixtureFingerprint],serviceWorkers:'block'})
     await browser.route('**/*',route=>{
       const request=route.request()
       const form=request.method()==='GET' && request.url()===url
@@ -210,29 +232,35 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
     expect(activation.ok,activation.message).toBe(true)
     const fixtureAppPid=application.process().pid
     let scopeState='Unknown',pinned:{window:string;tab:string}|undefined
-    const target=async()=>{
-      const state=workspaceStateSchema.parse(await workspace('observe')),win=state.windows[0],tabs=win?.tabs??[]
+    const target=async(requireFocus=true)=>{
+      const state=workspaceStateSchema.parse(await workspace('observe'))
+      const matches=state.windows.filter(w=>pinned?w.id===pinned.window:w.tabs?.some(t=>t.selected && t.title===marker))
+      const win=matches[0],tabs=win?.tabs??[]
       const check=(ok:boolean,name:string)=>{if(!ok)scopeState=name;return ok}
       if(!check(state.pid===pid,'Different native Chrome PID') ||
-          !check(state.foreground===pid,state.foreground===fixtureAppPid?'Disposable Athena is foreground':'Another process is foreground (PID '+state.foreground+')') ||
-          !check(state.focused && state.windows.length===1 && !!win?.focused && !win.minimized && !win.hidden,'The pinned Chrome window is no longer foreground or unique') ||
+          !check(!requireFocus || state.foreground===pid,state.foreground===fixtureAppPid?'Disposable Athena is foreground':'Another process is foreground (PID '+state.foreground+')') ||
+          !check(matches.length===1 && (!requireFocus || state.focused && !!win.focused) && !win.minimized && !win.hidden,'The pinned Chrome window is unavailable') ||
           !check(tabs.length===1 && !!tabs[0].selected && !!tabs[0].id,'Missing unique selected AX tab') ||
           !check(pinned ? win.id===pinned.window && tabs[0].id===pinned.tab : tabs[0].title===marker,'The native fixture window or selected tab changed') ||
           !check(browser.pages().length===1 && page.url()===url && await page.title()===marker,'Disposable page URL or title changed'))return
-      if(win.address && !check(win.address===url || 'http://'+win.address===url,'Reported AX address differs from fixture'))return
-      if(!check(await page.evaluate(()=>document.hasFocus() && document.visibilityState==='visible'),'Fixture lost document focus'))return
+      if(win.address && !check(win.address===url || 'https://'+win.address===url,'Reported AX address differs from fixture'))return
+      if(requireFocus && !check(await page.evaluate(()=>document.hasFocus() && document.visibilityState==='visible'),'Fixture lost document focus'))return
       scopeState='Pinned'
       return {window:win.id,tab:tabs[0].id}
     }
-    await expect.poll(target).toBeTruthy()
-    pinned=await target()
+    let observed:Awaited<ReturnType<typeof target>>
+    await expect.poll(async()=>{
+      observed=await target()
+      return observed
+    }).toBeTruthy()
+    pinned=observed
     if(!pinned)throw Error('The disposable tab is no longer focused')
     const focusedTarget=async()=>{
       const existing=await target()
       if(existing)return existing
       const state=workspaceStateSchema.parse(await workspace('observe'))
-      const win=state.windows[0],tab=win?.tabs?.find(t=>t.selected)
-      if(state.pid!==pid || !fixtureAppPid || state.foreground!==fixtureAppPid || state.windows.length!==1 || win.id!==pinned.window || win.minimized || win.hidden ||
+      const windows=state.windows.filter(w=>w.id===pinned.window),win=windows[0],tab=win?.tabs?.find(t=>t.selected)
+      if(state.pid!==pid || !fixtureAppPid || state.foreground!==fixtureAppPid || windows.length!==1 || win.minimized || win.hidden ||
           win.tabs?.length!==1 || tab?.id!==pinned.tab || browser.pages().length!==1 || page.url()!==url || await page.title()!==marker)return
       const restored=await workspace('activate',{...pinned,foreground:fixtureAppPid})
       return restored.ok?target():undefined
@@ -240,16 +268,27 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
     let expectedValue=invalid
     const approved:string[]=[],denials:string[]=[]
     await control.exposeFunction('reviewFormFixture',async({title,message,detail}:{title:string;message:string;detail:string})=>{
-      const current=await focusedTarget()
-      if(current?.window!==pinned.window || current.tab!==pinned.tab){denials.push(scopeState==='Pinned'?'Native window or tab identifier changed':scopeState);return false}
+      // Native dialog presentation and Chrome window activation are asynchronous.
+      // Keep the original exact PID, selected tab, URL and focus requirements.
+      try { await expect.poll(focusedTarget,{timeout:3500,intervals:[100,200,400]}).toEqual(pinned) }
+      catch {
+        const state=workspaceStateSchema.parse(await workspace('observe'))
+        denials.push(JSON.stringify({title,reason:scopeState,correctProcess:state.pid===pid,foreground:state.foreground===pid?'chrome':state.foreground===fixtureAppPid?'athena':'other',focused:state.focused,windows:state.windows.length,windowFocused:state.windows[0]?.focused}))
+        return false
+      }
       const share='Google Chrome selected window and tab'
       const firstLine=detail.split('\n')[0]
       let allow=title==='Open this local project preview?' && firstLine===url ||
-        title==='Share this context with Codex?' && [share,share+' at '+origin].includes(firstLine)
+        title==='Share this context with Codex?' && [share,share+' at '+origin].includes(firstLine) ||
+        title==='Authorize Google Chrome at '+origin+' for this chat?' && detail.includes('Share its accessible text and controls') && !detail.includes('images of')
+      if(title==='Allow this computer action?'){
+        if(detail==='Replace the value of “'+field+'” in Google Chrome?')allow=await page.getByRole('textbox',{name:field,exact:true}).count()===1
+        if(detail==='Click “'+button+'” in Google Chrome?')allow=await page.getByRole('button',{name:button,exact:true}).count()===1 && await page.getByRole('textbox',{name:field,exact:true}).inputValue()===expectedValue
+      }
       if(title==='Allow browser interaction?'){
         const input=page.getByRole('textbox',{name:field,exact:true})
-        if(message==='Allow set-text on “'+field+'” at 127.0.0.1?')allow=await input.count()===1
-        if(message==='Allow click on “'+button+'” at 127.0.0.1?')allow=await page.getByRole('button',{name:button,exact:true}).count()===1 && await input.inputValue()===expectedValue
+        if(message==='Allow set-text on “'+field+'” at localhost?')allow=await input.count()===1
+        if(message==='Allow click on “'+button+'” at localhost?')allow=await page.getByRole('button',{name:button,exact:true}).count()===1 && await input.inputValue()===expectedValue
       }
       if(allow)approved.push(title)
       else denials.push(['Open this local project preview?','Share this context with Codex?','Allow browser interaction?'].includes(title)?'Mismatched fixture details for '+title:'Unexpected dialog')
@@ -275,35 +314,48 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       app.once('will-quit',()=>clearInterval(timer))
     })
 
+    await setMode('read-only')
+    const initialLoads=pageLoads
+    const existing=await send('Use desktop automation to continue developing the mini-app from its current version. I already have it open in Chrome. Use that existing tab and show its live preview in this chat as you work. For this step, read the version reference visible on the page and report it exactly. Keep the current version open.')
+    const answer=existing.messages.at(-1)?.content
+    expect(answer).toContain(versionReference)
+    expect(pageLoads).toBe(initialLoads)
+    await expect.poll(()=>target(false)).toEqual(pinned)
+    expect(await control.evaluate(()=>(window as unknown as {projectPreviewEvidence:{images:number}}).projectPreviewEvidence.images)).toBeGreaterThan(0)
     const exercise=async(value:string,event:FixtureReceipt['event'])=>{
       await setMode('read-only')
       expectedValue=value
       expect(await focusedTarget(),'Exact fixture tab focus before request').toEqual(pinned)
       const count=receipts.length,sent=submissions.length,when=Date.now()
-      const chat=await send('Open the reviewed local project preview '+url+' using athena_open_project_preview in the current Chrome tab. Use only athena_browser_action to inspect the page, type "'+value+'" into "'+field+'", inspect again, click "'+button+'" once, and read the resulting page status. Use the registered browser tools for every browser interaction. Leave the active tab selected.',async()=>{expect(await focusedTarget(),scopeState).toEqual(pinned)})
+      const chat=await send('Open the reviewed local project preview '+url+' using athena_open_project_preview in the current Chrome tab. Use the registered cua_browser control to inspect the page, type "'+value+'" into "'+field+'", inspect again, click "'+button+'" once, and read the resulting page status. Use the registered browser tools for every browser interaction. Leave the active tab selected.',async()=>{expect(await focusedTarget(),scopeState).toEqual(pinned)})
       expect(chat.nativeCodex?.threadId).toBe(thread)
       const activities=chat.messages.at(-1)?.execution?.activities??[]
       const review=await application.evaluate(()=>(globalThis as unknown as {fixtureConsent?:string[]}).fixtureConsent??[])
-      const diagnostics=JSON.stringify({review,denials,activities:activities.filter(a=>a.tool==='codex.dynamicToolCall').map(a=>[a.label,a.status])})
+      const audit=JSON.parse(await readFile(join(profile,'automation','audit.json'),'utf8').catch(()=>'{}')) as {entries?:{diagnostics?:{requestedAction?:string;failureReason?:string}}[]}
+      const failures=audit.entries?.filter(e=>e.diagnostics?.failureReason).map(e=>[e.diagnostics!.requestedAction,e.diagnostics!.failureReason?.slice(0,250)])
+      const diagnostics=JSON.stringify({review,denials,failures,answer:chat.messages.at(-1)?.content?.slice(-650),activities:activities.map(a=>[a.tool,a.label,a.status,a.summary?.slice(0,180)])})
       expect(activities.some(a=>a.label==='athena_open_project_preview'&&a.status==='complete'),diagnostics).toBe(true)
-      expect(activities.filter(a=>a.label==='athena_browser_action'&&a.status==='complete').length,diagnostics).toBeGreaterThanOrEqual(5)
+      expect(activities.filter(a=>(a.label==='athena_browser_action' || a.tool==='codex.computer_use.cua_browser' || a.tool==='codex.cua_repl.js') && a.status==='complete').length,diagnostics).toBeGreaterThanOrEqual(5)
       expect(receipts.slice(count)).toEqual([{event,value,time:expect.any(Number)}])
       expect(submissions.slice(sent)).toEqual(event==='submit'?[value]:[])
       const receipt=receipts[count]
       await expect(page.locator('#verified-outcome')).toHaveText((event==='submit'?'Submitted ':'Rejected ')+value)
       expect(paints.some(p=>p.time>=when && p.time<=receipt.time && /click/i.test(p.action)),'Native target outline and Athena pointer before the form event').toBe(true)
-      expect(await target()).toEqual(pinned)
+      await expect.poll(()=>target(false)).toEqual(pinned)
       return chat.nativeCodex?.turnId
     }
     const before=await exercise(invalid,'submit')
     await setMode('ask')
-    const fix=await send('The running form submitted the malformed string. Fix that defect by changing only the existing email field in index.html to required type=email. Preserve its name and both accessible labels. Verify the source. The browser will be retested separately.')
+    const fix=await send('The running form submitted the malformed string. In index.html make the existing email field required with type=email and ensure the form and submit button use native constraint validation. Preserve the field name and both accessible labels. Verify the source. The browser will be retested separately.')
     expect(fix.nativeCodex?.threadId).toBe(thread)
     const afterInvalid=await exercise(invalid,'invalid')
     const afterValid=await exercise(valid,'submit')
     expect(new Set([first.nativeCodex?.turnId,before,fix.nativeCodex?.turnId,afterInvalid,afterValid]).size).toBe(5)
-    expect(approved.filter(title=>title==='Allow browser interaction?')).toHaveLength(6)
-    console.info(JSON.stringify({test:'visible-native-chat-form',thread,turns:[first.nativeCodex?.turnId,before,fix.nativeCodex?.turnId,afterInvalid,afterValid],receipts:receipts.map(r=>r.event),targetCursorBeforeSubmission:true}))
+    expect(denials).toEqual([])
+    expect(approved.filter(title=>title==='Authorize Google Chrome at '+origin+' for this chat?')).toHaveLength(1)
+    const evidence=await control.evaluate(()=>(window as unknown as {projectPreviewEvidence:{images:number;marks:number}}).projectPreviewEvidence)
+    expect(evidence.images).toBeGreaterThan(0)
+    console.info(JSON.stringify({test:'visible-native-chat-form',thread,turns:[first.nativeCodex?.turnId,before,fix.nativeCodex?.turnId,afterInvalid,afterValid],receipts:receipts.map(r=>r.event),targetCursorBeforeSubmission:true,preview:evidence}))
   }finally{
     await Promise.allSettled([app?.close(),chrome?.close()])
     server.closeAllConnections()
@@ -345,8 +397,8 @@ test('signed subscription chat uses native CUA in the existing Chrome window',as
       let granted=false
       dialog.showMessageBox=async(first:Electron.BaseWindow|Electron.MessageBoxOptions,second?:Electron.MessageBoxOptions)=>{
         const cfg=second??first as Electron.MessageBoxOptions
-        const tabRequest=cfg.title==='Allow routine control of this browser tab?' || cfg.title==='Share this context with Codex?'
-        const matching=cfg.detail?.includes('Google Chrome') && /https:\/\/(?:www\.)?youtube\.com(?:\n|\/| |$)/i.test(cfg.detail)
+        const tabRequest=cfg.title==='Authorize Google Chrome at https://www.youtube.com for this chat?'
+        const matching=tabRequest && cfg.detail?.includes('Share its accessible text and controls') && !cfg.detail.includes('images of')
         const allow=!granted && tabRequest && matching && cfg.buttons?.[0]==='Deny'
         diagnostics.push((cfg.title??'untitled')+' · matched requested site '+!!matching+' · '+(allow?'accepted':'declined'))
         if(allow)granted=true
@@ -362,7 +414,7 @@ test('signed subscription chat uses native CUA in the existing Chrome window',as
     }
     const send=chatSender(page,session,80000)
     let thread:string|undefined,firstVideo:string|undefined
-    for(const [text,step] of [
+    const steps = [
       ['Use Chrome and search YouTube for relaxing piano music','search'],
       ['Play the first video result and verify that it is playing.','first'],
       ['Pause it and verify that playback is paused.','pause'],
@@ -370,10 +422,16 @@ test('signed subscription chat uses native CUA in the existing Chrome window',as
       ['Go back to the search results.','back'],
       ['Play the second video result and verify that it is playing.','second'],
       ['Pause the video and verify.','pause'],
-    ]){
-      await check()
+    ]
+    const stepLimit = Number(process.env.ATHENA_CUA_CHAT_STEPS ?? steps.length)
+    if (!Number.isSafeInteger(stepLimit) || stepLimit < 1 || stepLimit > steps.length) throw Error('Invalid CUA acceptance step limit.')
+    for(const [text,step] of steps.slice(0, stepLimit)){
+      // The packaged app or a permission dialog can take focus during startup.
+      // Re-activate only the fixture's existing window and verify its tab.
+      await jxa("const c=Application('Google Chrome');if(c.running())c.activate()")
+      await expect.poll(async()=> (await check()).origin).toBe('https://www.youtube.com')
       console.info('Submitting signed CUA chat turn',step)
-      const chat=await send(text)
+      const chat=await send('Use cua_browser for each browser interaction. '+text)
       const turn=chat.messages.at(-1),activities=turn?.execution?.activities??[]
       const native=activities.filter(a=>a.tool==='codex.cua_repl.js' && a.status==='complete')
       const consent=await app.evaluate(()=>(globalThis as unknown as {athenaCuaTestConsent:string[]}).athenaCuaTestConsent)

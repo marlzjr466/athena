@@ -74,7 +74,7 @@ it('a standing spoken-search permission is limited to the selected site, active 
     expect(manager.allowsVoiceBrowser('voice:someone-else',target)).toBe(false)
     await expect(dispatch({action:'click',label:'Send'})).rejects.toThrow(/dictated search/)
     await expect(turn.execute('athena_capture_window',{app:'chrome'},signal)).rejects.toThrow(/separate instruction/)
-    await expect(dispatch({action:'type',label:'Search',text:'different query'})).rejects.toThrow(/exact query/)
+    await expect(dispatch({action:'type',label:'Search',text:'different query'})).rejects.toThrow(/search topic/)
     expect(capture).not.toHaveBeenCalled()
     target.focused=false
     await dispatch({action:'type',label:'Search',text:'relaxing piano music'})

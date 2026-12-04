@@ -72,6 +72,7 @@ if($q.operation -eq 'scroll'){
  if($q.scrollX){Check $p;[PointerTarget]::MoveOrPress($p.X,$p.Y,4096,[int]$q.scrollX)}
  exit
 }
+if($q.operation -eq 'right_click'){Check $p;[PointerTarget]::MoveOrPress($p.X,$p.Y,8,0);[PointerTarget]::MoveOrPress($p.X,$p.Y,16,0);exit}
 if($q.operation -eq 'double_click'){Check $p;[PointerTarget]::MoveOrPress($p.X,$p.Y,2,0);[PointerTarget]::MoveOrPress($p.X,$p.Y,4,0)}
 $pressed=$false
 try{Check $p;[PointerTarget]::MoveOrPress($p.X,$p.Y,2,0);$pressed=$true;foreach($pt in $path){Check $pt;[PointerTarget]::MoveOrPress($pt.X,$pt.Y,0,0);$p=$pt}}

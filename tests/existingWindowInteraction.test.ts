@@ -202,6 +202,47 @@ describe('existing browser window routing',()=>{
     await expect(api.run({action:'inspect'},signal,'inspect this page')).rejects.toThrow(/authorized public page/)
     expect(confirm).not.toHaveBeenCalled()
   })
+  it('identifies the exact selected tab when checking an existing HTTPS project page',async()=>{
+    const url='https://localhost:20443/versions/1?view=detail#artifacts'
+    const selected={app:'chrome',pid:8,window:'right',tab:'tab1',url}
+    const state=structuredClone(before)
+    const {api,page}=setup(state,{publicURL:async(value,target)=>value===url && target?.app===selected.app &&
+      target.pid===selected.pid && target.window===selected.window && target.tab===selected.tab && target.url===url})
+    page.pageURL=url
+    await expect(api.run({action:'inspect'},signal,'inspect this page')).resolves.toMatchObject({ok:true})
+    state.windows[1].tabs![0].id='another'
+    await expect(api.run({action:'inspect'},signal,'inspect this page')).rejects.toThrow(/authorized public page/)
+  })
+  it('reads the authorized project document behind Athena without moving focus',async()=>{
+    const url='https://localhost:20443/versions/1',capture='window:9:0'
+    const state={...before,focused:false,foreground:51,windows:[{...win,focused:false,address:url,captureId:capture}]}
+    const target={app:'chrome' as const,pid:8,window:win.id,tab:'tab1',url,capture,allowed:()=>true}
+    const {api,invoke,nativePage,page}=setup(state)
+    nativePage.mockResolvedValue({...page,pageURL:url,pageReference:'doc'} as typeof page)
+    await expect(api.run({action:'inspect'},signal,'Inspect my project',target)).resolves.toMatchObject({ok:true})
+    expect(nativePage.mock.calls).toEqual([
+      ['chrome',{action:'background-bind',token:expect.any(String)},signal],
+      ['chrome',{action:'background-inspect',token:expect.stringContaining('"document":"doc"')},signal],
+    ])
+    expect(invoke.mock.calls.every(([,request])=>request.operation==='observe')).toBe(true)
+    nativePage.mockClear()
+    state.windows[0].address='https://localhost:20443/other'
+    await expect(api.run({action:'inspect'},signal,'Inspect my project',target)).rejects.toThrow(/project window, tab, page/)
+    expect(nativePage).not.toHaveBeenCalled()
+  })
+  it('withholds project input when authorization ends or another application is in front',async()=>{
+    const url='https://localhost:20443/versions/1'
+    const state={...before,focused:false,foreground:72,windows:[{...win,focused:false,address:url}]}
+    const {api,nativePage,invoke}=setup(state,{athenaPid:51})
+    let authorized=true
+    const target={app:'chrome' as const,pid:8,window:win.id,tab:'tab1',url,allowed:()=>authorized}
+    const click=()=>api.run({action:'click',label:'Run'},signal,'Test the form',target)
+    await expect(click()).rejects.toThrow(/foreground application changed/)
+    authorized=false
+    await expect(click()).rejects.toThrow(/authorization changed/)
+    expect(nativePage).not.toHaveBeenCalled()
+    expect(invoke.mock.calls.every(([,request])=>request.operation==='observe')).toBe(true)
+  })
   it('keeps static page text and actionable names in native inspection while withholding field values',async()=>{
     const actual=[
       {role:'AXWebArea',label:'web area',enabled:true}, {role:'AXGroup',label:'group',enabled:true},

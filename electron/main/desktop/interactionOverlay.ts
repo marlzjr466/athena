@@ -6,10 +6,11 @@ import type { DesktopRect } from '../../../shared/desktopActions'
 import { setTimeout as delay } from 'node:timers/promises'
 
 type Options=Settings['computerUse']
-type Mark={id:number;owner?:string;label:string;rect?:DesktopRect;display:Display;release:()=>void;timer?:ReturnType<typeof setTimeout>;suspended?:boolean}
+type Shape='arrow'|'rectangle'|'circle'
+type Mark={shape?:Shape;id:number;owner?:string;label:string;rect?:DesktopRect;display:Display;release:()=>void;timer?:ReturnType<typeof setTimeout>;suspended?:boolean}
 const TARGET_APPROACH_MS=400
 const VERIFIED_TARGET_MS=1100
-export interface InteractionTarget { bounds?:DesktopRect; displayBounds?:DesktopRect; nativePixels?:boolean; label:string; click?:boolean }
+export interface InteractionTarget { shape?:Shape; bounds?:DesktopRect; displayBounds?:DesktopRect; nativePixels?:boolean; label:string; click?:boolean }
 export interface InteractionHandle { status?:string; suspend?():void; finish(verified:boolean):void }
 export function screenRect(bounds:DesktopRect,nativePixels=false):DesktopRect {
   if(!nativePixels || process.platform!=='win32')return bounds
@@ -28,7 +29,7 @@ export class InteractionOverlay {
   private display?:number
   private readonly reporter=new AsyncLocalStorage<{report:(status:string)=>void;owner?:string}>()
   reportTo<T>(report:(status:string)=>void,run:()=>Promise<T>,owner?:string):Promise<T>{return this.reporter.run({report,owner},run)}
-  constructor(private settings:()=>Options){}
+  constructor(private settings:()=>Options,private preview?:(target:InteractionTarget)=>((verified:boolean)=>void)|undefined){}
   private readonly moved=()=>this.hide()
   private create(display:Display) {
     if(!this.window || this.window.isDestroyed()){
@@ -70,7 +71,7 @@ export class InteractionOverlay {
     const label=(sameOwner?activity?.label:undefined)??target?.label??task?.label??''
     const r=target?.rect
     const data={id:target?.id??0,r:r&&{...r,x:r.x-display.bounds.x,y:r.y-display.bounds.y},
-      label,cursor:settings.visibleCursor,highlight:settings.highlightTargets,
+      label,shape:target?.shape,cursor:settings.visibleCursor,highlight:settings.highlightTargets,
       speed:settings.smoothCursor?Math.round(140/settings.animationSpeed):0}
     this.painting=(async()=>{
       await this.ready
@@ -95,6 +96,13 @@ export class InteractionOverlay {
     void this.update().catch(()=>{})
   }
   async begin(target:InteractionTarget,signal:AbortSignal):Promise<InteractionHandle> {
+    const finish=this.preview?.(target)
+    try{
+      const mark=await this.beginOverlay(target,signal)
+      return finish?{...mark,finish:ok=>{finish(ok);mark.finish(ok)}}:mark
+    }catch(error){finish?.(false);throw error}
+  }
+  private async beginOverlay(target:InteractionTarget,signal:AbortSignal):Promise<InteractionHandle> {
     const settings=this.settings(),context=this.reporter.getStore()
     const noop={status:'Disabled or superseded',finish:()=>{}}
     if(signal.aborted || !settings.enabled || !settings.visibleCursor && !(target.bounds && settings.highlightTargets))return noop
@@ -111,7 +119,7 @@ export class InteractionOverlay {
       this.drop(layer)
       void this.update().catch(()=>{})
     }
-    const mark:Mark={id:++this.sequence,owner,label:target.label.slice(0,64),rect,display,release:()=>signal.removeEventListener('abort',abort)}
+    const mark:Mark={id:++this.sequence,owner,shape:target.shape,label:target.label.slice(0,64),rect,display,release:()=>signal.removeEventListener('abort',abort)}
     this[layer]=mark
     signal.addEventListener('abort',abort,{once:true})
     try{
@@ -142,7 +150,7 @@ export class InteractionOverlay {
             return win.webContents.executeJavaScript('('+ripple.toString()+')('+mark.id+')')
         }).catch(()=>{})
         if(!rect){mark.label='Completed '+mark.label;void this.update().catch(()=>{})}
-        mark.timer=setTimeout(abort,rect?VERIFIED_TARGET_MS:900)
+        mark.timer=setTimeout(abort,target.shape?3000:rect?VERIFIED_TARGET_MS:900)
       }}
     }catch(error){abort();throw error}
   }
@@ -155,7 +163,7 @@ export class InteractionOverlay {
   hide(){this.revision++;this.drop('target');this.drop('activity');this.task=undefined;if(!this.window?.isDestroyed())this.window?.hide()}
   dispose(){this.hide();this.window?.destroy();this.window=undefined}
 }
-function draw({id,r,label,cursor,highlight,speed}:{id:number;r?:DesktopRect;label:string;cursor:boolean;highlight:boolean;speed:number}) {
+function draw({id,r,label,shape,cursor,highlight,speed}:{id:number;r?:DesktopRect;label:string;shape?:Shape;cursor:boolean;highlight:boolean;speed:number}) {
   const frame=document.getElementById('frame')!, pointer=document.getElementById('pointer')!, activity=document.getElementById('activity')!,pulse=document.getElementById('pulse')!
   activity.hidden=!cursor
   activity.textContent='Athena · '+label
@@ -165,6 +173,7 @@ function draw({id,r,label,cursor,highlight,speed}:{id:number;r?:DesktopRect;labe
   pointer.dataset.target=key
   frame.hidden=!r || !highlight;pointer.hidden=!r || !cursor;pointer.style.display=r && cursor?'flex':'none';pulse.hidden=true
   if(!r)return
+  frame.dataset.shape=shape??'rectangle'
   Object.assign(frame.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px'})
   const x=Math.max(0,Math.min(innerWidth-1,r.x+r.width/2)),y=Math.max(0,Math.min(innerHeight-1,r.y+r.height/2))
   pointer.style.transition=pointer.style.transform?'transform '+speed+'ms ease-out':'none'

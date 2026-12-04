@@ -79,15 +79,16 @@ export class VoiceBrowser {
       if (deadline.aborted) abort()
     })
   }
-  async run(input: unknown, signal: AbortSignal, utterance=''): Promise<Record<string, unknown>> {
+  async run(input: unknown, signal: AbortSignal, utterance='', projectTab?:import('./existingBrowser').ProjectBrowserTab): Promise<Record<string, unknown>> {
     let command = voiceBrowserActionSchema.parse(input)
     this.check(signal)
     if (this.busy) throw new ChatError('Another browser action is running. Wait for its verified result.')
     this.busy = true
     try {
       const deadline=AbortSignal.any([signal,this.lifetime.signal,AbortSignal.timeout(30000)])
-      const existing=await this.existing?.run(command,deadline,utterance)
+      const existing=await this.existing?.run(command,deadline,utterance,projectTab)
       if(existing)return existing
+      if(projectTab)throw new ChatError('The selected project tab is unavailable.')
       if(command.action==='window')throw new ChatError('The existing browser window is unavailable. Select an authorized window and retry.')
       if(command.action==='submit-search')throw new ChatError('Verified Enter submission requires an existing browser with native search-field support. In the dedicated browser inspect and activate its search button.')
       if (this.engine() === 'playwright') {
@@ -166,6 +167,12 @@ export class VoiceBrowser {
   status() { return this.existing?.status() ?? (this.engine() === 'playwright' ? this.structured?.status() ?? 'Dedicated browser closed · check status to inspect existing windows' : this.windows.size + ' Athena browser pages open') }
   async refresh(signal:AbortSignal){await this.existing?.refresh(signal)}
   backgroundTarget(signal:AbortSignal){return this.existing?.backgroundTarget(signal)}
+  operateYouTube(...args:Parameters<import('./existingBrowser').ExistingBrowser['operateYouTube']>){
+    if(!this.existing || !this.allowed())throw new ChatError('Chrome window control is unavailable.')
+    return this.existing.operateYouTube(...args)
+  }
+  forgetYouTube(owner?:string){this.existing?.forgetYouTube(owner)}
+  hasYouTube(owner:string){return this.existing?.hasYouTube(owner)===true}
   initialSearchTarget(browser:BrowserApp|undefined,destination:string|undefined,signal:AbortSignal){
     return this.existing?.initialSearchTarget(browser,destination,signal)
   }

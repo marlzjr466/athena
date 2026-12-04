@@ -1,14 +1,15 @@
-import { app, BrowserWindow, desktopCapturer, nativeImage, screen, session as electronSession, systemPreferences } from 'electron'
+import { app, BrowserWindow, desktopCapturer, screen, session as electronSession, systemPreferences } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { APPLICATIONS } from '../../../shared/desktopActions'
 import type { WindowInput } from './screenCapturePlatform'
+import { readWindowFrames, type WindowFrameSink } from './windowFrames'
 import { ChatError } from '../ai/AIProvider'
 import { MAX_CAPTURE_DISPLAYS, MAX_SCREEN_IMAGE_BYTES, SCREEN_CAPTURE_SIZE, type CaptureDisplay, type ScreenCapturePlatform, type ScreenImage } from './screenCapturePlatform'
 
@@ -97,7 +98,7 @@ export class MacOSScreenCapture implements ScreenCapturePlatform {
       }
       const projection=await perform(true)
       timeout.throwIfAborted()
-      const mark=await this.feedback?.begin({label:operation.replace('_',' '),click:operation==='click'||operation==='double_click',nativePixels:true,bounds:{x:projection.point.x-5,y:projection.point.y-5,width:10,height:10}},timeout)
+      const mark=await this.feedback?.begin({label:operation.replace('_',' '),click:['click','double_click','right_click'].includes(operation),nativePixels:true,bounds:{x:projection.point.x-5,y:projection.point.y-5,width:10,height:10}},timeout)
       let applied=false
       try{
         timeout.throwIfAborted()
@@ -112,29 +113,39 @@ export class MacOSScreenCapture implements ScreenCapturePlatform {
       await rm(dir,{recursive:true,force:true})
     }
   }
+  private latest?:{image:ScreenImage;pid:number}
+  async snapshotTarget(id:string,pid:number,signal:AbortSignal){
+    if(this.platform!=='darwin' || systemPreferences.getMediaAccessStatus('screen')!=='granted')throw new ChatError('Screen Recording access is unavailable.')
+    const current=this.latest
+    if(current?.pid===pid && current.image.display.id===id && Date.now()-current.image.capturedAt<300)return current.image
+    const lifetime=AbortSignal.any([signal,this.abort.signal,AbortSignal.timeout(8000)])
+    let captured:ScreenImage|undefined
+    await readWindowFrames({id,name:'Selected window',width:0,height:0},pid,'single',SCREEN_CAPTURE_SIZE,1,lifetime,{image:v=>{captured=v}})
+    if(!captured)throw new ChatError('The selected application returned no window image.')
+    return captured
+  }
+  async streamWindow(source:CaptureDisplay,pid:number,quality:'low'|'balanced'|'high',signal:AbortSignal,sink:WindowFrameSink){
+    if(this.platform!=='darwin' || systemPreferences.getMediaAccessStatus('screen')!=='granted')throw new ChatError('Window streaming requires macOS Screen Recording permission.')
+    const lifetime=AbortSignal.any([signal,this.abort.signal])
+    const [size,fps]=quality==='high'?[1280,8]:quality==='low'?[640,2]:[960,4]
+    try{
+      await readWindowFrames(source,pid,'stream',size,fps,lifetime,{geometry:sink.geometry,image:image=>{
+        lifetime.throwIfAborted()
+        this.latest={image,pid};sink.image(image)
+      }})
+    }finally{if(this.latest?.pid===pid && this.latest.image.display.id===source.id)this.latest=undefined}
+  }
   async captureWindow(window: CaptureDisplay, signal: AbortSignal): Promise<ScreenImage[]> {
     const deadline = AbortSignal.any([signal, this.abort.signal, AbortSignal.timeout(10_000)])
     const current = (await this.windows(deadline)).find(item => item.id === window.id && item.name === window.name)
     if (!current) throw new ChatError('The authorized window changed or closed. Select it again; no capture was sent.')
     if (this.platform === 'darwin') {
-      const id = /^window:([1-9]\d*):\d+$/.exec(current.id)?.[1]
-      if (!id) throw new ChatError('This window has no supported native capture identifier.')
-      const scratch = await mkdtemp(join(tmpdir(), 'athena-window-capture-'))
-      try {
-        const path = join(scratch, 'window.png')
-        await promisify(execFile)('/usr/sbin/screencapture', ['-x', '-o','-l', id, '-t', 'png', path], { timeout: 10_000, signal: deadline, maxBuffer: 16 * 1024 })
-        if (!(await this.windows(deadline)).some(item => item.id === current.id && item.name === current.name)) throw new ChatError('The target window changed during capture. No image was sent.')
-        let image = nativeImage.createFromBuffer(await readFile(path))
-        if (image.isEmpty()) throw new ChatError('macOS returned no image for that window.')
-        const size = image.getSize(), scale = Math.min(1, SCREEN_CAPTURE_SIZE / Math.max(size.width, size.height))
-        if (scale < 1) image = image.resize({ width: Math.round(size.width * scale), height: Math.round(size.height * scale) })
-        const bytes = image.toJPEG(80)
-        if (!bytes.length || bytes.length > MAX_SCREEN_IMAGE_BYTES) throw new ChatError('The selected window image exceeded the safe size limit.')
-        return [{ display: current, ...image.getSize(), capturedAt: Date.now(), dataURL: `data:image/jpeg;base64,${bytes.toString('base64')}` }]
-      } catch (error) {
-        if (error instanceof ChatError) throw error
-        throw new ChatError(deadline.aborted ? 'Window capture cancelled or timed out. No image was sent.' : 'macOS could not capture the selected window. Check Screen Recording access; protected windows cannot be captured.')
-      } finally { await rm(scratch, { recursive: true, force: true }) }
+      const fresh=this.latest?.image
+      if(fresh && fresh.display.id===current.id && Date.now()-fresh.capturedAt<300)return [fresh]
+      let image:ScreenImage|undefined
+      await readWindowFrames(current,0,'single',SCREEN_CAPTURE_SIZE,1,deadline,{image:value=>{image=value}})
+      if(!image || !(await this.windows(deadline)).some(w=>w.id===current.id && w.name===current.name))throw new ChatError('The selected window changed during capture.')
+      return [image]
     }
     const partition = electronSession.fromPartition(`athena-window-capture-${randomUUID()}`)
     const worker = new BrowserWindow({ title: 'Athena — Capture selected window', width: 1, height: 1, show: false, focusable: false, skipTaskbar: true, frame: false, opacity: 0, webPreferences: { session: partition, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, backgroundThrottling: false } })

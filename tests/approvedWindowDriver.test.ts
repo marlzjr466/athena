@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { approvedWindowDriver } from '../electron/main/desktop/approvedWindowDriver'
+import { approvedWindowDriver, type WindowDriverServices } from '../electron/main/desktop/approvedWindowDriver'
 import { APPLICATIONS } from '../shared/desktopActions'
 
-function fixture(codexWindowGrants?:Set<string>) {
+function fixture(codexWindowGrants?:Set<string>,scoped?:WindowDriverServices['scoped']) {
   const signal=new AbortController().signal
   const display={id:'window:11:0',name:'Disposable window',width:300,height:200}
-  const win={id:'front',captureId:display.id,focused:true,minimized:false,hidden:false,maximized:false,tabs:[{id:'tab-1',title:'First tab',selected:true}]}
+  const win={id:'front',address:'https://example.org/',captureId:display.id,focused:true,minimized:false,hidden:false,maximized:false,tabs:[{id:'tab-1',title:'First tab',selected:true}]}
   const state={running:true,focused:true,pid:40,foreground:40,windows:[win]}
   let pixels='before'
   const point=vi.fn(async()=>{pixels='after'})
@@ -18,7 +18,7 @@ function fixture(codexWindowGrants?:Set<string>) {
     if(request.operation==='activate'){state.foreground=40;state.focused=true}
     return structuredClone(state)
   })
-  const services={athenaPid:70,allowed,confirm,workspace,...(codexWindowGrants?{recipient:'codex' as const,codexWindowGrants}:{}),
+  const services={athenaPid:70,allowed,confirm,workspace,scoped,...(codexWindowGrants?{recipient:'codex' as const,codexWindowGrants}:{}),
     desktop:{inspectAccessibleUI:vi.fn(),setAccessibleText:vi.fn(),pressShortcut:vi.fn()},
     platform:{captureWindow,point,windows:async()=>[{...display}],capture:vi.fn(),displays:()=>[],dispose:vi.fn()}}
   return {display,state,point,allowed,confirm,captureWindow,workspace,signal,
@@ -27,6 +27,21 @@ function fixture(codexWindowGrants?:Set<string>) {
 }
 const click={type:'click',button:'left',x:110,y:60} as const
 describe('authorized window driver',()=>{
+  it('reuses authorized snapshot and control scopes for pointer movement but reviews an unclassified click',async()=>{
+    let active=true
+    const authorize=vi.fn(async()=>{})
+    const f=fixture(undefined,{authorize,check:()=>active})
+    const driver=await f.open()
+    await driver.capture(f.signal)
+    await expect(driver.run({type:'move',x:110,y:60},f.signal)).resolves.toMatchObject({applied:true})
+    expect(authorize).toHaveBeenCalledOnce()
+    expect(f.confirm).not.toHaveBeenCalled()
+    await driver.run(click,f.signal)
+    expect(f.confirm).toHaveBeenCalledOnce()
+    active=false
+    await expect(driver.run({type:'move',x:110,y:60},f.signal)).rejects.toThrow(/not authorized/)
+    expect(f.point).toHaveBeenCalledTimes(2)
+  })
   it('captures an updated title in the same native window and tab after input',async()=>{
     const f=fixture(),driver=await f.open()
     await driver.capture(f.signal)

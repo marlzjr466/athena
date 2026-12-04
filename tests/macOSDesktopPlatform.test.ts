@@ -35,6 +35,18 @@ describe('macOS desktop action adapters', () => {
     expect(run).toHaveBeenCalledOnce()
     platform.dispose()
   })
+  it.each([true,false])('recognizes a matching launch race without sending more input: %s',async targetFocused=>{
+    const state=(focused:boolean)=>JSON.stringify({running:true,focused,pid:42,foreground:focused?42:17,windows:[]})
+    const run=vi.fn().mockResolvedValueOnce({stdout:state(false)})
+      .mockResolvedValueOnce({stdout:JSON.stringify({error:'The foreground application changed.'})})
+      .mockResolvedValueOnce({stdout:state(targetFocused)})
+    const platform=new MacOSDesktopPlatform('darwin',run)
+    const action=platform.focusApplication('textedit',new AbortController().signal)
+    if(targetFocused)await expect(action).resolves.toMatchObject({ok:true,status:'completed'})
+    else await expect(action).rejects.toThrow('foreground application changed')
+    expect(run.mock.calls.map(call=>JSON.parse(call[1][2]).operation)).toEqual(['observe','activate','observe'])
+    platform.dispose()
+  })
   it('does not report a launch before a running process is observed',async()=>{
     const run=vi.fn(async()=>({stdout:JSON.stringify({running:false,focused:false,pid:0,foreground:10,windows:[]})}))
     const platform=new MacOSDesktopPlatform('darwin',run)

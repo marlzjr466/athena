@@ -1,13 +1,17 @@
+import { ComputerScopeNotGranted } from './voiceComputerAuthorization'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { APPLICATIONS, appIdentifierSchema, visualPointSchema, type AppIdentifier } from '../../../shared/desktopActions'
-import { parseBrowserSearchRequest, parseBrowserTabRequest, splitBrowserActivationPrefix, type BrowserSearchRequest } from '../../../shared/applicationAutomation'
+import { canonicalSiteURL, matchesSearchTopic, parseBrowserSearchRequest, parseBrowserTabRequest, splitBrowserActivationPrefix, type BrowserSearchRequest } from '../../../shared/applicationAutomation'
 import { voiceBrowserActionSchema } from '../../../shared/voiceBrowser'
+import { isProjectPreviewAddress } from '../../../shared/chatAutomation'
+import { realtimeBrowserIntent } from '../../../shared/realtimeBrowserIntent'
 import { resolveVoiceActionPlan } from '../ai/voiceActionPlan'
 import { dictatedBrowserText } from '../ai/voiceDesktopActions'
 import { ChatError, type ProjectTools, type ProjectToolDefinition } from '../ai/AIProvider'
 import type { VisualDriver } from '../ai/openAIAutomation'
 import { BrowserFocusRequired,browserApps, type BrowserApp, type WorkspaceState } from './desktopContext'
+import type { VoiceComputerScope } from './voiceComputerAuthorization'
 
 export interface CodexBrowserTarget {
   app: AppIdentifier
@@ -33,13 +37,16 @@ export interface CodexComputerTurnOptions {
   listWindows?(app: AppIdentifier, signal: AbortSignal): Promise<WorkspaceState>
   browserTarget?(signal: AbortSignal,initialSearch?:Pick<BrowserSearchRequest,'browser'|'destination'>): Promise<CodexBrowserTarget | undefined>
   authorizeBrowserObservation?(target: CodexBrowserTarget, signal: AbortSignal): Promise<void>
+  authorizeScope?(target:CodexBrowserTarget,scopes:readonly VoiceComputerScope[],signal:AbortSignal):Promise<void>
   bindTarget?(target:CodexBrowserTarget|undefined):void
   hasUnverifiedInput?():boolean
   withTabSelection?<T>(target:{app:BrowserApp;pid:number;window:string;tab:string},run:()=>Promise<T>):Promise<T>
   handsFreeSearch?(): boolean
-  openProjectPreview?(url: string, signal: AbortSignal): Promise<Record<string, unknown>>
+  canReopenProjectPreview?(selected:CodexBrowserTarget,url:string):boolean
+  openProjectPreview?(url: string, signal: AbortSignal, selected?:CodexBrowserTarget): Promise<Record<string, unknown>>
 }
 export type CodexComputerTurn = ProjectTools & {
+  canRunLocalPlayback?(threadId:string):boolean
   verifiedResults(): string[]
   verifiedActions(): string[]
   verifiedSearchSubmission?(): boolean
@@ -137,9 +144,10 @@ function requestedBrowserAction(setup:BrowserSetup,name:string,args:Record<strin
     if(setup.query && ['inspect','read','type','submit-search'].includes(String(args.action)))return 'search'
     const op=args.action==='open'?'navigate':args.action==='window'?args.operation:undefined
     if(op==='current' && !args.url && (!setup.browser || !args.browser || args.browser===setup.browser))return 'current'
-    if(args.browser && args.browser!==setup.browser)throw new ChatError('Use the browser named in this request, or omit the browser argument to use the current browser.')
-    if(op==='new-tab' && setup.newTab && (args.url===undefined || setup.destination && destinationURL(args.url)?.href===setup.destination))return 'new-tab'
-    if(op==='navigate' && setup.destination && destinationURL(args.url)?.href===setup.destination)return 'navigate'
+    if(setup.browser && args.browser && args.browser!==setup.browser)throw new ChatError('Use the browser named in this request, or omit the browser argument to use the current browser.')
+    const destination=typeof args.url==='string'?canonicalSiteURL(args.url):undefined
+    if(op==='new-tab' && setup.newTab && (args.url===undefined || setup.destination && destination===setup.destination))return 'new-tab'
+    if(op==='navigate' && setup.destination && destination===setup.destination)return 'navigate'
   }
   throw new ChatError(setup.query
     ? 'For this dictated search, use only the requested browser setup, inspect the current tab, type in its search field, then submit-search. Screenshots and other actions require a separate instruction.'
@@ -151,15 +159,40 @@ function verifiedTabDestination(actual:string|undefined,expected:string){
   return !!observed && !!wanted && (wanted.pathname==='/'?observed.origin===wanted.origin:observed.href===wanted.href)
 }
 
-function intendedRoutineAction(objective:string,args:Record<string,unknown>){
+export function routineBrowserAction(objective:string):Record<string,unknown>|undefined{
   const plan=resolveVoiceActionPlan(objective,{})
   const step=plan?.steps.length===1 && plan.steps[0]
-  if(!step || step.name!=='athena_browser_action' || typeof step.input==='function')return false
+  if(!step || step.name!=='athena_browser_action' || typeof step.input==='function'){
+    const intent=realtimeBrowserIntent(objective)
+    if(intent.search || intent.site)return
+    if(intent.index)return intent.index===1?{action:'first-video'}:{action:'video-result',index:intent.index}
+    if(intent.media)return {action:'media',operation:intent.media}
+    if(intent.navigation)return {action:intent.navigation}
+    return
+  }
   const wanted=step.input
-  if(!['read','inspect','scroll','back','forward','media','first-video','video-result'].includes(String(wanted.action)))return false
+  if(['read','inspect','scroll','back','forward','first-video','video-result'].includes(String(wanted.action)) ||
+    wanted.action==='media' && ['play','pause'].includes(String(wanted.operation)))return wanted
+}
+
+function matchesRoutineAction(wanted:Record<string,unknown>|undefined,args:Record<string,unknown>){
+  if(!wanted)return false
   if(wanted.action==='first-video' && args.action==='video-result')return args.index===1
   if(wanted.action==='video-result' && wanted.index===1 && args.action==='first-video')return true
   return Object.entries(wanted).every(([key,value])=>args[key]===value)
+}
+
+// Delegation supplies the actual utterance. A planner can select an observed
+// search field, but it cannot invent the text of a routine unreviewed query.
+export function containsSpokenSearchText(objective:string,candidate:unknown){
+  if(typeof candidate!=='string' || candidate.length>500 || /[\r\n\u0000]/.test(candidate) ||
+    /\b(?:password|passcode|token|secret|credential|credit card|pin number)\b/i.test(candidate) ||
+    /\b(?:do not|don['’]t|never|instead of|hypothetically)\b/i.test(objective))return false
+  const words=(text:string)=>text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ')??''
+  const search=parseBrowserSearchRequest(objective)
+  if(search)return matchesSearchTopic(search.query,candidate,objective)
+  const query=words(candidate)
+  return !!query && (' '+words(objective)+' ').includes(' '+query+' ')
 }
 
 function browserGrant(target:CodexBrowserTarget|undefined) {
@@ -171,9 +204,8 @@ function browserGrant(target:CodexBrowserTarget|undefined) {
 
 function localPreview(value: string) {
   const url = new URL(value)
-  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-      || !url.port || url.username || url.password || url.search || url.hash)
-    throw new ChatError('Use an HTTP loopback project preview with an explicit port and no credentials or query string.')
+  if (!isProjectPreviewAddress(url) || url.search || url.hash)
+    throw new ChatError('Use an HTTP or HTTPS loopback project preview on an explicit port of 1024 or higher, without credentials, a query string or a fragment.')
   return url.href
 }
 
@@ -183,7 +215,7 @@ function localPreview(value: string) {
 function hasActionPostcondition(name: string, args: Record<string, unknown>, result: Record<string, unknown>) {
   if (result.verified !== true) return false
   if (name === 'athena_browser_action') {
-    if (args.action === 'click' || args.action === 'click-observed') return result.verifiedDestination === true
+    if (args.action === 'click' || args.action === 'click-observed') return result.verifiedDestination === true || result.verifiedPlayback === true && result.executionMethod==='Codex cua_repl.js'
     return ['window', 'open', 'select', 'other-tab', 'back', 'forward', 'close-tab', 'media', 'type', 'submit-search', 'choose', 'scroll', 'video-result', 'first-video'].includes(String(args.action))
   }
   if(name==='athena_desktop_click_accessible_element' && result.executionMethod==='Codex cua_repl.js')return true
@@ -248,6 +280,7 @@ export class CodexComputerTools {
     const receipts: string[] = []
     const actions: string[] = []
     const voiceSession = owner.startsWith('voice:')
+    const routine = voiceSession && options.handsFreeSearch?.() ? routineBrowserAction(options.objective) : undefined
     const searchQuery=voiceSession ? parseBrowserSearchRequest(options.objective)?.query : undefined
     let submittedSearch=false
     const setup=options.handsFreeSearch?.() ? browserSetupRequest(options.objective) : undefined
@@ -384,6 +417,12 @@ export class CodexComputerTools {
           throw new ChatError('The preceding computer input has an unverified outcome. Inspect the target before giving a new instruction.')
         const followupObservation=setupComplete && setup && !setup.query && name==='athena_browser_action' && ['inspect','read'].includes(String(args.action))
         const requested=setup && !followupObservation ? requestedBrowserAction(setup,name,args) : undefined
+        if(options.authorizeScope && name==='athena_browser_action' && args.action==='window' &&
+          ['new-tab','new-window'].includes(String(args.operation)) && requested!=='new-tab'){
+          const plan=resolveVoiceActionPlan(options.objective,{})
+          if(!plan?.steps.some(step=>step.name===name && typeof step.input!=='function' && step.input.action==='window' && step.input.operation===args.operation))
+            throw new ChatError('The user has not asked for a separate browser tab or window. Use the selected existing tab, or ask the user to focus it.')
+        }
         if(retry && !['search','current','preflight'].includes(String(requested)))
           throw new ChatError('This retry is limited to the original search in its selected browser tab.')
         if(options.handsFreeSearch && !options.handsFreeSearch()){
@@ -391,18 +430,23 @@ export class CodexComputerTools {
           if(setup)throw new ChatError('Hands-free browser search permission was turned off.')
         }
         if(requested==='search' && (args.action==='type' || args.action==='submit-search') && !dictatedBrowserText(options.objective,args.text,true))
-          throw new ChatError('Use the exact query from this search. No input was sent.')
+          throw new ChatError('The proposed search topic differs from this request. No input was sent.')
         const isBrowser = name === 'athena_browser_action' || name === 'athena_open_project_preview'
         const inventory=name==='athena_list_windows' && browserApps.includes(args.app as BrowserApp) || name==='athena_browser_action' && args.action==='tabs'
-        const redactedInventory=requested==='preflight' || !setup && options.handsFreeSearch?.() && inventory && !/\b(?:list|read|show|name)\b.{0,35}\b(?:all|titles|tabs|windows)\b/i.test(options.objective)
+        const redactedInventory=requested==='preflight' || !setup && (options.handsFreeSearch?.() || options.authorizeScope) && inventory &&
+          !/\b(?:list|read|show|name)\b.{0,35}\b(?:all|titles|tabs|windows)\b/i.test(options.objective)
         const needsTarget = redactedInventory ? !setup?.browser || !!retry : isBrowser
         const resolvingCurrent=requested==='current' && !!setup?.query
         const initial=setup?.query && !setup.newTab && (requested==='search' || resolvingCurrent) && (!retry || retry.target?.url)
           ? {browser:setup.browser,destination:setup.destination} : undefined
         const before = needsTarget ? await options.browserTarget?.(signal,initial) : undefined
         let nativeWindow:CodexBrowserTarget|undefined
-        if(options.bindTarget && options.listWindows && ['athena_desktop_inspect_accessible_ui','athena_desktop_click_accessible_element','athena_desktop_set_accessible_text','athena_desktop_scroll'].includes(name)){
-          const app=appInput.shape.app.parse(args.app),state=await options.listWindows(app,signal)
+        const namedCurrent=name==='athena_desktop_select_window' && args.selection==='current' && typeof args.name==='string'
+          ? Object.entries(APPLICATIONS).find(([id,entry])=>!browserApps.includes(id as BrowserApp) && [id,entry.name.toLowerCase()].includes(String(args.name).trim().toLowerCase()))?.[0]:undefined
+        if(options.bindTarget && options.listWindows && (namedCurrent && options.authorizeScope || ['athena_desktop_inspect_accessible_ui','athena_desktop_click_accessible_element','athena_desktop_set_accessible_text','athena_desktop_scroll'].includes(name))){
+          const app=appInput.shape.app.parse(namedCurrent??args.app),state=await options.listWindows(app,signal)
+          if(options.authorizeScope && browserApps.includes(app as BrowserApp))
+            throw new ChatError('Use the scoped browser tool to observe or control the selected browser tab.')
           const w=state.windows.find(w=>w.focused && !w.minimized && !w.hidden)
           if(!w)throw new ChatError('Select the intended application window so Codex can verify it.')
           nativeWindow={app,pid:state.pid,window:w.id}
@@ -424,13 +468,15 @@ export class CodexComputerTools {
           if(!options.listWindows)throw new ChatError('Browser window detection is unavailable.')
           const state=await options.listWindows(app,signal)
           await check(signal)
-          recheckStanding()
+          if(setup || !options.chatSession || !options.authorizeScope)recheckStanding()
           const message=APPLICATIONS[app].name+' is '+(state.focused?'focused':state.running?'running in the background':'closed')+'.'
           observedThisTurn=true
           remember(message)
           const matches=setup?.tabQuery?state.windows.flatMap(w=>(w.tabs??[]).filter(t=>t.title.toLowerCase().includes(setup.tabQuery!.toLowerCase()))).length:undefined
           const win=state.focused && state.windows.find(w=>w.focused && !w.hidden && !w.minimized)
           const tab=win && win.tabs?.find(t=>t.selected)
+          const selectedInBackground=options.chatSession && before?.tab && before.app===app && state.pid===before.pid &&
+            state.windows.some(w=>w.id===before.window && !w.hidden && !w.minimized && w.tabs?.some(t=>t.selected && t.id===before.tab))
           const atDestination=!!(win && tab && !setup?.newTab && setup?.destination && verifiedTabDestination(win.address,setup.destination))
           if(atDestination && win && tab && options.handsFreeSearch?.()){
             const target={app,pid:state.pid,window:win.id,tab:tab.id,url:win.address,focused:true}
@@ -438,9 +484,11 @@ export class CodexComputerTools {
             this.rememberBrowser(owner,target)
             setupComplete=true
           }
-          return JSON.stringify({ok:true,message,app,running:state.running,focused:state.focused,windowCount:state.windows.length,selectedTab:!!tab,matchingTabCount:matches,atRequestedSite:setup?.destination?atDestination:undefined})
+          return JSON.stringify({ok:true,message,app,running:state.running,focused:state.focused,windowCount:state.windows.length,selectedTab:!!tab || !!selectedInBackground,matchingTabCount:matches,atRequestedSite:setup?.destination?atDestination:undefined})
         }
         if(setup && isBrowser){
+          if(!setup.browser && args.browser && args.browser!==before?.app)
+            throw new ChatError('Use the currently verified browser. Selecting another browser requires a separate instruction.')
           if(setup.browser && before?.app!==setup.browser)
             throw new ChatError('Activate the requested browser with athena_desktop_open_application before using its tab.')
           if(args.browser && args.browser!==before?.app)throw new ChatError('Use the selected browser for this request.')
@@ -508,13 +556,14 @@ export class CodexComputerTools {
         }
         if (name === 'athena_list_windows') {
           const { app } = appInput.parse(input)
-          await allowSharing('window-list:' + app, APPLICATIONS[app].name + ' window and tab titles', signal)
+          const includeTitles=!options.authorizeScope || /\b(?:all|titles?|tabs?)\b|\b(?:list|show|which|read)\b.{0,40}\bwindows?\b/i.test(options.objective) || browserApps.includes(app as BrowserApp)
+          if(includeTitles)await allowSharing('window-list:' + app, APPLICATIONS[app].name + ' window and tab titles', signal)
           const state = await options.listWindows!(app, signal)
           await check(signal)
           observedThisTurn = true
           const message = 'Observed ' + state.windows.length + ' windows in ' + APPLICATIONS[app].name + '.'
           remember(message)
-          return JSON.stringify({ ok: true, message, running: state.running, focused: state.focused, windows: state.windows.map(({ id, focused, minimized, hidden, tabs }) => ({ id, focused, minimized, hidden, tabs: tabs?.map(({ id, title, selected }) => ({ id, title, selected })) })) })
+          return JSON.stringify({ ok: true, message, running: state.running, focused: state.focused, windows: includeTitles?state.windows.map(({ id, focused, minimized, hidden, tabs }) => ({ id, focused, minimized, hidden, tabs: tabs?.map(({ id, title, selected }) => ({ id, title, selected })) })):undefined })
         }
         // A structured instruction invalidates the previous visual input token.
         if (observed) observed.id = undefined
@@ -524,8 +573,8 @@ export class CodexComputerTools {
         const scope = before ? 'browser:' + [before.app, before.pid, before.window, before.tab, site].join(':') : nativeWindow ? 'window:'+JSON.stringify([nativeWindow.app,nativeWindow.pid,nativeWindow.window]) : 'app:' + (app ?? namedInstalled ?? name)
         if (name === 'athena_open_project_preview') {
           const url = localPreview(previewInput.parse(input).url)
-          await confirm('Open this local project preview?', url + '\nReview the development server and port before opening it in your browser.', signal)
-          const result = await options.openProjectPreview!(url, signal)
+          if(!before || !options.canReopenProjectPreview?.(before,url))await confirm('Open this local project preview?', url + '\nReview the development server and port before opening it in your browser.', signal)
+          const result = await options.openProjectPreview!(url, signal, before)
           await check(signal)
           if (result.ok && result.verified === true) remember(result.message, true)
           const target = await options.browserTarget?.(signal)
@@ -534,15 +583,27 @@ export class CodexComputerTools {
         }
         const revealsPage=name==='athena_browser_action' && !['window','open','tabs','select','other-tab','close-tab','back','forward'].includes(String(args.action))
         const routineScope=(voiceSession || setup || options.chatSession) && isBrowser ? browserGrant(before) : undefined
+        const unifiedTarget=options.authorizeScope && (routineScope ? before : nativeWindow)
+        const observeOnly=['read','inspect'].includes(String(args.action)) || currentTabQuery || name==='athena_desktop_inspect_accessible_ui'
+        if(unifiedTarget){
+          const scopes:VoiceComputerScope[]=observeOnly ? ['structured'] : ['control']
+          if(isBrowser && !observeOnly && !['media','scroll','back','forward','first-video','video-result'].includes(String(args.action)))scopes.push('structured')
+          // Start a normal structured browser workflow with both scopes in one interaction.
+          if(observeOnly && !/^(?:what|which|read|inspect|show|describe|tell me)\b/i.test(options.objective.trim()))scopes.unshift('control')
+          await options.authorizeScope!(unifiedTarget,scopes,signal)
+        }
         if (currentTabQuery) {
           if (!routineScope || !before) throw new ChatError('The selected browser tab or site could not be verified.')
-          await options.authorizeBrowserObservation?.(before, signal)
         }
-        const trustedFollowup=!!routineScope && grants.searchTab===routineScope && options.handsFreeSearch?.()===true && !!before &&
+        const hasRoutineGrant=!!routineScope && (grants.searchTab===routineScope || grants.structured.has(routineScope))
+        const matchesRoutine=name==='athena_browser_action' && matchesRoutineAction(routine,args)
+        const trustedFollowup=hasRoutineGrant && options.handsFreeSearch?.()===true && !!before &&
           (before.focused || this.allowsVoiceBrowser(owner,before)) &&
-          name==='athena_browser_action' && (['read','inspect'].includes(String(args.action)) || intendedRoutineAction(options.objective,args))
+          name==='athena_browser_action' && (['read','inspect'].includes(String(args.action)) || matchesRoutine)
+        if(routine && name==='athena_browser_action' && ['click','click-observed','media','first-video','video-result'].includes(String(args.action)) && !matchesRoutine)
+          throw new ChatError('Use the exact browser operation for this instruction: '+JSON.stringify(routine)+'. No input was sent.')
         if(requested==='search' || resolvingCurrent){
-          if(!routineScope || !before || (before.focused!==true && grants.searchTab!==routineScope && !grants.structured.has(routineScope) &&
+          if(!routineScope || !before || (!unifiedTarget && before.focused!==true && grants.searchTab!==routineScope && !grants.structured.has(routineScope) &&
             !(before.backgroundVerified===true && before.capture && before.document))){
             recoverable={target:before && {...before}}
             throw new BrowserFocusRequired('Focus the browser tab once so Athena can identify where to run this search.')
@@ -553,12 +614,17 @@ export class CodexComputerTools {
         }else if(requested){
           if(attemptedSetup.has(requested) || requested==='new-tab' && createdTab)
             throw new ChatError('This browser setup action has already been attempted. Inspect its state before requesting another operation.')
+        }else if(unifiedTarget || options.authorizeScope && name==='athena_desktop_open_application' && named.success &&
+            options.objective.toLowerCase().includes(APPLICATIONS[named.data].name.toLowerCase())){
+          // Opening an explicitly named app returns its name and launch status.
+          // Its window and controls have their own subsequent sharing decision.
+          await check(signal)
         }else if(routineScope && before){
           const chatGrant=options.chatSession && this.chatTabGrants.get(options.chatSession)
           const grantedChat=chatGrant && chatGrant.tab===routineScope && chatGrant.expires>Date.now()
           if(!grants.structured.has(routineScope) && !trustedFollowup && !grantedChat){
             await confirm('Allow routine control of this browser tab?',
-              APPLICATIONS[before.app].name+' · '+site+(options.chatSession?'\nAllow this chat to share this tab’s controls with Codex and perform routine interactions. Permission expires after ten minutes of inactivity.':'\nDuring this voice session, Athena can share this tab’s page controls with Codex and run searches you dictate. Closing the voice session ends this permission.'),signal)
+              APPLICATIONS[before.app].name+' · '+site+(options.chatSession?'\nAllow this chat to share this tab’s controls with Codex and perform routine interactions. Permission expires after ten minutes of inactivity.':'\nDuring this voice session, Athena can share this tab’s page controls with Codex and carry out routine browser commands you give, including searches and playback. Closing the voice session ends this permission.'),signal)
             const current=await options.browserTarget?.(signal)
             if(!current || !samePage(before,current))throw new ChatError('The selected tab changed during approval. Select the intended tab again.')
             grants.structured.add(routineScope)
@@ -568,6 +634,8 @@ export class CodexComputerTools {
             }
           }
           if(grantedChat)chatGrant.expires=Date.now()+600_000
+        }else if (revealsPage && options.authorizeScope && !unifiedTarget) {
+          throw new ChatError('The selected browser tab or site could not be verified for sharing.')
         }else if (revealsPage && options.browserTarget && !site) {
           if(!before?.tab)throw new ChatError('The selected browser tab could not be identified. Select the intended tab before sharing its page.')
           // Empty pages and some accessibility providers have no committed URL.
@@ -682,11 +750,11 @@ export class CodexComputerTools {
           || isBrowser && ['inspect', 'read', 'tabs'].includes(String(args.action))
         if (inspected) observedThisTurn = true
         if (result.verified === true || inspected) remember(result.message, hasActionPostcondition(name, args, result))
-        if(searchQuery && name==='athena_browser_action' && args.action==='submit-search' && args.text===searchQuery && result.verified===true)submittedSearch=true
+        if(searchQuery && name==='athena_browser_action' && args.action==='submit-search' && matchesSearchTopic(searchQuery,args.text,options.objective) && result.verified===true)submittedSearch=true
         return raw
       } catch (error) {
         if(error instanceof BrowserFocusRequired && !recoverable)recoverable={}
-        if (error instanceof Error && /was declined|not approved|permission denied/i.test(error.message)) dispose()
+        if (!(error instanceof ComputerScopeNotGranted) && error instanceof Error && /was declined|not approved|permission denied/i.test(error.message)) dispose()
         throw error
       } finally {
         busy = false
@@ -700,6 +768,13 @@ export class CodexComputerTools {
     if((setup?.query || voiceSession && grants.searchTab) && options.handsFreeSearch)this.activeSearches.set(owner,options.handsFreeSearch)
     return {
       definitions, assertAccess: registry.assertAccess.bind(registry), execute, dispose,
+      policy: routine && !['read','inspect'].includes(String(routine.action))
+        ? 'For this voice request, call the browser tool with '+JSON.stringify(routine)+'. This action observes its own target and verifies its effect. Use its verified receipt to finish. Only inspect separately if the tool reports that it needs a fresh observation.'
+        : voiceSession && setup?.query && !setup.newTab
+          ? 'If the requested site is already selected, begin with inspect in the existing tab. Then type and submit the exact query with the same field. A verified submit-search receipt is sufficient; avoid a new tab or additional observations unless they are needed.'
+          : options.authorizeScope
+            ? 'Use the selected existing browser tab. If it cannot be verified, ask the user to focus it. Only create another tab or window when the user explicitly asks. For a search, resolve the requested topic, then submit the same verified field and text.'
+            : undefined,
       verifiedResults: () => [...receipts],
       verifiedActions: () => [...actions],
       verifiedSearchSubmission: () => submittedSearch,
