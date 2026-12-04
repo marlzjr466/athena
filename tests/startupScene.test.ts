@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Group } from 'three'
+import { makeRobotGeometry } from '../src/three/robotGeometry'
+import { makeRobotMaterials } from '../src/three/robotMaterials'
 import { createSplashScene } from '../src/startup/splashScene'
 
 const mock = vi.hoisted(() => ({
-  load: vi.fn(), disposeModel: vi.fn(), renderers: [] as any[], controllers: [] as any[], observers: [] as any[],
+  createRenderer: vi.fn(), renderers: [] as any[], observers: [] as any[],
 }))
-vi.mock('../src/three/vroidAssets', () => ({ loadVroidInstance: mock.load, disposeVroid: mock.disposeModel }))
-vi.mock('../src/three/vroidAnimation', () => ({ VroidAnimationController: class {
-  activeName = 'idle'
-  dispose = vi.fn()
-  update = vi.fn()
-  play = vi.fn()
-  constructor() { mock.controllers.push(this) }
-} }))
+vi.mock('../src/three/robotGeometry', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/three/robotGeometry')>()
+  return { ...actual, makeRobotGeometry: vi.fn((...args: Parameters<typeof actual.makeRobotGeometry>) => {
+    const geometry = actual.makeRobotGeometry(...args)
+    for (const mesh of Object.values(geometry)) vi.spyOn(mesh, 'dispose')
+    return geometry
+  }) }
+})
+vi.mock('../src/three/robotMaterials', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/three/robotMaterials')>()
+  return { ...actual, makeRobotMaterials: vi.fn(() => {
+    const materials = actual.makeRobotMaterials()
+    vi.spyOn(materials, 'dispose')
+    return materials
+  }) }
+})
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof import('three')>(), WebGLRenderer: class {
   domElement = document.createElement('canvas')
   renderLists = { dispose: vi.fn() }
@@ -23,50 +32,65 @@ vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof impor
   render = vi.fn()
   dispose = vi.fn()
   forceContextLoss = vi.fn()
-  constructor() { mock.renderers.push(this) }
+  constructor() { mock.createRenderer(); mock.renderers.push(this) }
 } }))
 beforeEach(() => {
-  vi.clearAllMocks(); mock.renderers.length = 0; mock.controllers.length = 0; mock.observers.length = 0
+  vi.clearAllMocks(); mock.renderers.length = 0; mock.observers.length = 0
   vi.stubGlobal('ResizeObserver', class { observe = vi.fn(); disconnect = vi.fn(); constructor() { mock.observers.push(this) } })
 })
 afterEach(() => vi.unstubAllGlobals())
-const instance = () => ({ vrm: { scene: new Group(), update: vi.fn() }, fit: { scale: 1, offsetY: 0 }, animationExpressionNames: {} })
 const options = (signal: AbortSignal) => ({ signal, reduced: false, presentation: () => ({ durationMs: 6000, startedAt: Date.now(), stage: 'intro' as const }) })
 
 describe('startup scene resource ownership', () => {
-  it('loads only idle/wave once and releases the scene, mixer, GPU, and observer on abort', async () => {
-    const model = instance(); mock.load.mockResolvedValue(model)
+  it('renders the robot and releases its resources exactly once on abort', () => {
     const abort = new AbortController(), host = document.createElement('div')
     const cleanup = createSplashScene(host, options(abort.signal))
-    await Promise.resolve()
-    expect(mock.load).toHaveBeenCalledExactlyOnceWith(false, undefined, 'vroid-athena', { animations: ['idle', 'goodbye'], signal: abort.signal })
-    expect(host.dataset.model).toBe('ready')
+    const renderer = mock.renderers[0]
+    renderer.setAnimationLoop.mock.calls[0][0](16)
+    expect(renderer.render).toHaveBeenCalledOnce()
+    expect(host.dataset.model).toBe('robot')
     abort.abort(); cleanup()
-    expect(mock.controllers[0].dispose).toHaveBeenCalledOnce()
-    expect(mock.disposeModel).toHaveBeenCalledExactlyOnceWith(model.vrm)
-    expect(mock.renderers[0].setAnimationLoop).toHaveBeenLastCalledWith(null)
-    expect(mock.renderers[0].dispose).toHaveBeenCalledOnce()
-    expect(mock.renderers[0].forceContextLoss).toHaveBeenCalledOnce()
+    const geometry = vi.mocked(makeRobotGeometry).mock.results[0]
+    const materials = vi.mocked(makeRobotMaterials).mock.results[0]
+    if (geometry.type !== 'return' || materials.type !== 'return') throw new Error('The robot resources were not created.')
+    for (const mesh of Object.values(geometry.value)) expect(mesh.dispose).toHaveBeenCalledOnce()
+    expect(materials.value.dispose).toHaveBeenCalledOnce()
+    expect(renderer.setAnimationLoop).toHaveBeenLastCalledWith(null)
+    expect(renderer.renderLists.dispose).toHaveBeenCalledOnce()
+    expect(renderer.dispose).toHaveBeenCalledOnce()
+    expect(renderer.forceContextLoss).toHaveBeenCalledOnce()
     expect(mock.observers[0].disconnect).toHaveBeenCalledOnce()
     expect(host.querySelector('canvas')).toBeNull()
   })
-  it('disposes a model whose decode completes after the splash has closed', async () => {
-    let resolve!: (value: unknown) => void
-    mock.load.mockImplementation(() => new Promise(done => { resolve = done }))
-    const cleanup = createSplashScene(document.createElement('div'), options(new AbortController().signal))
+  it('does not start an animation on an already aborted splash', () => {
+    const abort = new AbortController(), host = document.createElement('div')
+    abort.abort()
+    const cleanup = createSplashScene(host, options(abort.signal))
     cleanup()
-    const model = instance(); resolve(model); await Promise.resolve()
-    expect(mock.disposeModel).toHaveBeenCalledExactlyOnceWith(model.vrm)
-    expect(mock.controllers).toHaveLength(0)
+    expect(mock.renderers[0].setAnimationLoop).toHaveBeenCalledExactlyOnceWith(null)
     expect(mock.renderers[0].dispose).toHaveBeenCalledOnce()
+    expect(host.querySelector('canvas')).toBeNull()
   })
-  it('leaves the HTML presentation intact and releases WebGL after asset failure', async () => {
-    mock.load.mockRejectedValue(new Error('Missing idle animation'))
+  it('leaves the HTML presentation intact and releases resources after losing WebGL', () => {
     const host = document.createElement('div')
+    const fallback = document.createElement('p')
+    host.append(fallback)
     createSplashScene(host, options(new AbortController().signal))
-    await Promise.resolve(); await Promise.resolve()
+    const loss = new Event('webglcontextlost', {cancelable:true})
+    mock.renderers[0].domElement.dispatchEvent(loss)
+    expect(loss.defaultPrevented).toBe(true)
     expect(host.dataset.fallback).toBe('true')
+    expect(host.firstChild).toBe(fallback)
     expect(host.querySelector('canvas')).toBeNull()
     expect(mock.renderers[0].dispose).toHaveBeenCalledOnce()
+  })
+  it('uses the HTML fallback when the renderer cannot be created', () => {
+    mock.createRenderer.mockImplementationOnce(() => { throw new Error('WebGL unavailable') })
+    const host = document.createElement('div')
+    const cleanup = createSplashScene(host, options(new AbortController().signal))
+    cleanup()
+    expect(host.dataset.fallback).toBe('true')
+    expect(host.querySelector('canvas')).toBeNull()
+    expect(makeRobotGeometry).not.toHaveBeenCalled()
   })
 })
