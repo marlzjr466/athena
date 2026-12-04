@@ -1,16 +1,20 @@
 import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import { MathUtils, PerspectiveCamera, Vector3 } from 'three'
+import { AthenaRobot } from './AthenaRobot'
+import { robotStates, type RobotActivity } from './robotAnimation'
+import { AvatarRenderClock } from './AvatarRenderClock'
+import { desktop } from '../services/desktop'
+import { receiveAvatarMeter } from './voiceAmplitude'
 import { AthenaModel } from './AthenaModel'
 import { VroidAvatar } from './VroidAvatar'
 import { useVroidInstance } from './useVroidInstance'
 import { VROID_AVATAR, type VroidInstance } from './vroidAssets'
-import vroidThumbnail from '../assets/avatars/vroid-athena/thumbnail-transparent.png'
 import { getModelPortrait, modelCommand } from './importAvatar'
 import { FloatingAvatarTransition } from './FloatingAvatarTransition'
 import { ShowcaseParticles } from './ShowcaseParticles'
 import { AvatarSpawnEffect } from './AvatarSpawnEffect'
-import { showcasePreviewCameraPose, vroidPreviewCameraPose, showcaseRenderPolicy, type AvatarVariant } from './showcaseMotion'
+import { coreRenderPolicy, showcasePreviewCameraPose, vroidPreviewCameraPose, showcaseRenderPolicy, type AvatarVariant } from './showcaseMotion'
 import { avatarName, isVrmAvatar, type ImportedAvatar } from '../../shared/avatarModels'
 import type { Settings } from '../../shared/settings'
 import type { Snapshot } from '../../shared/contracts'
@@ -22,22 +26,11 @@ const SHOW_AVATAR_SPAWN_EFFECT = false
 interface SceneProps {
   selected: AvatarVariant; energyFX: boolean; greeting: boolean
   settings: Settings; reduced: boolean; economy: boolean; active: boolean
-  activity?: Pick<Snapshot, 'state' | 'flight' | 'taskVisual' | 'vroidActions' | 'importedAvatars' | 'floatingVoiceActive'>
+  activity?: RobotActivity & Pick<Snapshot, 'state' | 'flight' | 'taskVisual' | 'vroidActions' | 'importedAvatars' | 'floatingVoiceActive'>
   onVroidError?: (message: string | null) => void
 }
 
-function PreviewClock({ active, fps }: { active: boolean; fps: number }) {
-  const invalidate = useThree(s => s.invalidate)
-  useEffect(() => {
-    if (!active) return
-    invalidate()
-    const interval = window.setInterval(invalidate, 1000 / fps)
-    return () => window.clearInterval(interval)
-  }, [active, fps, invalidate])
-  return null
-}
-
-function PreviewCamera({ vroidWidth, instance }: { vroidWidth?: number; instance?: VroidInstance }) {
+function PreviewCamera({ robot, robotZoom = 1, vroidWidth, instance }: { robot?: boolean; robotZoom?: number; vroidWidth?: number; instance?: VroidInstance }) {
   const { camera, size, invalidate } = useThree()
   const aspect = size.width / Math.max(1, size.height)
   const baseline = useRef(0)
@@ -46,14 +39,15 @@ function PreviewCamera({ vroidWidth, instance }: { vroidWidth?: number; instance
   useLayoutEffect(() => {
     if (!(camera instanceof PerspectiveCamera)) return
     const height = VROID_AVATAR.presentation.targetHeight * VROID_AVATAR.presentation.showcaseScale
-    const pose = vroidWidth !== undefined ? vroidPreviewCameraPose(aspect, height, vroidWidth) : showcasePreviewCameraPose(aspect)
+    const pose = robot ? {x:0,y:.1,targetY:.1,z:4.10 / Math.min(1,Math.max(.05,aspect)),fov:35} : vroidWidth !== undefined ? vroidPreviewCameraPose(aspect, height, vroidWidth) : showcasePreviewCameraPose(aspect)
     camera.position.set(pose.x, pose.y, pose.z)
     baseline.current = pose.z
     camera.fov = pose.fov
+    camera.zoom = robot ? robotZoom : 1
     camera.lookAt(0, pose.targetY, 0)
     camera.updateProjectionMatrix()
     invalidate()
-  }, [camera, aspect, invalidate, vroidWidth])
+  }, [camera, aspect, invalidate, vroidWidth, robot, robotZoom])
   useFrame((_state, delta) => {
     if (!instance || !(camera instanceof PerspectiveCamera)) return
     // Cheap skeletal envelope extends the measured Idle bounds during gestures.
@@ -100,50 +94,55 @@ class ShowcaseBoundary extends Component<{ children: ReactNode }, { failed: bool
 }
 
 export function CompanionShowcaseScene(props: SceneProps) {
+  useEffect(() => props.selected === 'classic' && props.active ? desktop.onSpeechLevel(receiveAvatarMeter) : undefined,[props.selected,props.active])
   const { instance, error, getInstance, displayed, status } = useVroidInstance(isVrmAvatar(props.selected), false, props.selected)
   const name = avatarName(props.selected, props.activity?.importedAvatars)
   useEffect(() => props.onVroidError?.(isVrmAvatar(props.selected) ? error : null), [error, props.selected, props.onVroidError])
   const policy = showcaseRenderPolicy(props.settings.renderQuality, props.reduced, props.economy)
+  const state=robotStates(props.activity)
+  const robot=props.selected==='classic' ? coreRenderPolicy(props.settings.renderQuality,props.reduced,props.economy,state.thinking||state.speaking||state.listening||state.executing||props.greeting||!!props.activity?.idleAction||!!props.activity?.flight,window.devicePixelRatio) : undefined
   const accent = useMemo(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#77d7ed', [])
-  return <ShowcaseBoundary>{isVrmAvatar(props.selected) && !instance && !error && <p className="showcase-unavailable" role="status">{status === 'animations' ? `Preparing ${name} animations…` : `Loading ${name}…`}</p>}{error && <p className="showcase-unavailable" role="alert">{name} could not load: {error}</p>}{instance?.unavailable.length ? <p className="showcase-unavailable" role="status">Some VRoid animations could not load: {instance.unavailable.map(name => `${name} (${instance.animationErrors[name]})`).join(', ')}</p> : null}<Canvas camera={{ position: [0, 1.05, 8.7], fov: 35, near: .1, far: 45 }} frameloop="demand" dpr={policy.dpr} gl={{ alpha: true, antialias: props.settings.renderQuality !== 'performance', powerPreference: 'low-power' }} onCreated={({ gl }) => gl.setClearColor(0x000000, 0)} fallback={<p className="showcase-unavailable">WebGL is unavailable. Avatar selection is still available.</p>} aria-label="3D preview of the selected Athena avatar">
-    <PreviewClock active={props.active} fps={policy.fps} />
-    <AvatarLights accent={accent} vroid={isVrmAvatar(props.selected)} />
-    <ShowcaseParticles count={policy.particles} color={accent} />
+  return <ShowcaseBoundary>{isVrmAvatar(props.selected) && !instance && !error && <p className="showcase-unavailable" role="status">{status === 'animations' ? `Preparing ${name} animations…` : `Loading ${name}…`}</p>}{error && <p className="showcase-unavailable" role="alert">{name} could not load: {error}</p>}{instance?.unavailable.length ? <p className="showcase-unavailable" role="status">Some VRoid animations could not load: {instance.unavailable.map(name => `${name} (${instance.animationErrors[name]})`).join(', ')}</p> : null}<Canvas camera={{ position: [0, 1.05, 8.7], fov: 35, near: .1, far: 45 }} frameloop="demand" dpr={robot?.dpr ?? policy.dpr} gl={{ alpha: true, antialias: props.settings.renderQuality !== 'performance', powerPreference: 'low-power' }} onCreated={({ gl }) => gl.setClearColor(0x000000, 0)} fallback={<p className="showcase-unavailable">WebGL is unavailable. Avatar selection is still available.</p>} aria-label="3D preview of the selected Athena avatar">
+    <AvatarRenderClock active={props.active} fps={robot?.fps ?? policy.fps} maxDpr={robot?.dpr} />
+    {props.selected !== 'classic' && <AvatarLights accent={accent} vroid={isVrmAvatar(props.selected)} />}
+    {props.active && policy.particles > 0 && <ShowcaseParticles count={policy.particles} color={accent} compact={props.selected === 'classic'} />}
     {SHOW_AVATAR_SPAWN_EFFECT && (!isVrmAvatar(props.selected) || instance) && <AvatarSpawnEffect key={props.selected} groundY={isVrmAvatar(props.selected) ? -VROID_AVATAR.presentation.targetHeight * VROID_AVATAR.presentation.showcaseScale / 2 - .015 : -1.55} reduced={props.reduced} economy={props.economy || props.settings.renderQuality === 'performance'} active={props.active} />}
     <FloatingAvatarTransition variant={props.selected} reduced={props.reduced} ready={!isVrmAvatar(props.selected) || Boolean(instance)} onDisplayedChange={displayed}>{variant => { const shownInstance = getInstance(variant); return (
-      <group name={`showcase-${variant}`} position={[0, 0, 0]} scale={isVrmAvatar(variant) ? VROID_AVATAR.presentation.showcaseScale : variant === 'enhanced' ? 1.58 : 1.55}>
-        <PreviewCamera instance={isVrmAvatar(variant) ? shownInstance : undefined} vroidWidth={isVrmAvatar(variant) && shownInstance ? shownInstance.fit.sourceWidth * shownInstance.fit.scale * VROID_AVATAR.presentation.showcaseScale : undefined} />
+      <group name={`showcase-${variant}`} position={[0, 0, 0]} scale={isVrmAvatar(variant) ? VROID_AVATAR.presentation.showcaseScale : variant === 'enhanced' ? 1.58 : 1}>
+        <PreviewCamera robot={variant === 'classic'} robotZoom={.8} instance={isVrmAvatar(variant) ? shownInstance : undefined} vroidWidth={isVrmAvatar(variant) && shownInstance ? shownInstance.fit.sourceWidth * shownInstance.fit.scale * VROID_AVATAR.presentation.showcaseScale : undefined} />
         {isVrmAvatar(variant)
           ? shownInstance && <VroidAvatar key={variant} instance={shownInstance} faceForward session={variant === props.selected ? props.activity?.vroidActions?.session : null} voiceSession={variant === props.selected && props.activity?.floatingVoiceActive ? props.activity?.vroidActions?.voiceSession : null} state={props.activity?.floatingVoiceActive && props.activity.vroidActions?.voiceSession?.phase === 'talking' ? 'speaking' : props.activity?.floatingVoiceActive && props.activity.vroidActions?.voiceSession?.phase === 'thinking' ? 'thinking' : props.activity?.floatingVoiceActive && props.activity.vroidActions?.voiceSession?.phase === 'listening' ? 'listening' : props.activity?.state ?? 'idle'} taskMode={props.activity?.floatingVoiceActive ? 'idle' : props.activity?.taskVisual?.mode ?? 'idle'} flight={props.activity?.flight} intensity={props.settings.animationIntensity * (props.economy ? .4 : 1)} reduced={props.reduced} hover={props.settings.hoverAnimation} />
-          : <AthenaModel faceForward variant={variant} energyFX={props.energyFX} state={variant === props.selected && props.greeting ? 'happy' : 'idle'} glow={props.settings.glowIntensity} intensity={props.settings.animationIntensity * (props.economy ? .4 : 1)} reduced={props.reduced} hover={props.settings.hoverAnimation} />}
+          : variant === 'classic'
+            ? <AthenaRobot activity={props.activity} greeting={props.greeting} settings={props.settings} reduced={props.reduced} economy={props.economy} active={props.active} />
+            : <AthenaModel faceForward variant={variant} energyFX={props.energyFX} state={variant === props.selected && props.greeting ? 'happy' : 'idle'} glow={props.settings.glowIntensity} intensity={props.settings.animationIntensity * (props.economy ? .4 : 1)} reduced={props.reduced} hover={props.settings.hoverAnimation} />}
       </group>
     ) }}</FloatingAvatarTransition>
   </Canvas></ShowcaseBoundary>
 }
 
-function VrmPortrait({ variant, model }: { variant: string; model?: ImportedAvatar }) {
+function VrmPortrait({ model }: { model: ImportedAvatar }) {
   const [portrait, setPortrait] = useState<string>()
   const [error, setError] = useState('')
   useEffect(() => {
     let live = true
     setPortrait(undefined); setError('')
-    if (model && (model.importStatus !== 'ready' || model.thumbnailVersion === 2)) return
-    void getModelPortrait(variant).then(async image => {
+    if (model.importStatus !== 'ready' || model.thumbnailVersion === 2) return
+    void getModelPortrait(model.id).then(async image => {
       if (!live) return
       setPortrait(image)
-      if (model) await modelCommand({ action: 'thumbnail', id: model.id, thumbnail: image })
+      await modelCommand({ action: 'thumbnail', id: model.id, thumbnail: image })
     }).catch(cause => { if (live) setError(`Portrait: ${cause instanceof Error ? cause.message : String(cause)}`) })
     return () => { live = false }
-  }, [variant, model?.id, model?.importStatus, model?.thumbnailVersion])
-  const source = portrait ?? model?.thumbnail ?? (variant === 'vroid-athena' ? vroidThumbnail : undefined)
+  }, [model.id, model.importStatus, model.thumbnailVersion])
+  const source = portrait ?? model.thumbnail
   return <>{source && <span className="showcase-portrait-clip"><img className="showcase-vroid-thumbnail" src={source} alt="" draggable={false} /></span>}{error && <span className="portrait-error" role="status" title={error}>Portrait update unavailable</span>}</>
 }
 
-export function CompanionAvatarThumbnail({ variant, glow, model }: { variant: AvatarVariant; glow: number; model?: ImportedAvatar }) {
-  if (isVrmAvatar(variant)) return <VrmPortrait variant={variant} model={model} />
+export function CompanionAvatarThumbnail({ variant, settings, model }: { variant: AvatarVariant; settings: Settings; model?: ImportedAvatar }) {
+  if (isVrmAvatar(variant)) return model ? <VrmPortrait model={model} /> : null
   return <ShowcaseBoundary><Canvas camera={{ position: [0, .5, 2.45], fov: 35, near: .1, far: 15 }} frameloop="demand" dpr={1} gl={{ alpha: true, antialias: true, powerPreference: 'low-power' }} onCreated={({ gl }) => gl.setClearColor(0x000000, 0)} aria-hidden="true">
-    <ThumbnailCamera />
-    <AvatarLights accent="#77d7ed" thumbnail />
-    <group scale={.8}><AthenaModel faceForward variant={variant} energyFX={false} state="idle" glow={glow} intensity={0} reduced hover={false} /></group>
+    {variant==='classic' ? <PreviewCamera robot /> : <ThumbnailCamera />}
+    {variant !== 'classic' && <AvatarLights accent="#77d7ed" thumbnail />}
+    {variant==='classic' ? <AthenaRobot settings={settings} reduced portrait /> : <group scale={.8}><AthenaModel faceForward variant={variant} energyFX={false} state="idle" glow={settings.glowIntensity} intensity={0} reduced hover={false} /></group>}
   </Canvas></ShowcaseBoundary>
 }

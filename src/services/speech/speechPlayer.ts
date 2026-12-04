@@ -15,7 +15,7 @@ export class SpeechPlayer {
   private retryAfterAdvance = false
   private releaseRoute?: () => void
   private meter: PlaybackAmplitude
-  constructor(private api: SpeechAPI, private changed: (status: SpeechStatus) => void, private volume: () => number, private speed: () => number = () => 1, onLevel: (level: number) => void = () => {}) {
+  constructor(private api: SpeechAPI, private changed: (status: SpeechStatus) => void, private volume: () => number, private speed: () => number = () => 1, onLevel: (level: number,bands?:import('../../../shared/speech').AudioBands) => void = () => {}) {
     this.meter = new PlaybackAmplitude(onLevel)
   }
 

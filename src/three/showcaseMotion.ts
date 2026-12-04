@@ -1,7 +1,6 @@
 import type { Settings } from '../../shared/settings'
 
 export type AvatarVariant = Settings['avatarVariant']
-export const AVATAR_LABELS: Record<AvatarVariant, string> = { classic: 'Athena Classic', enhanced: 'Athena Enhanced', 'vroid-athena': 'Athena' }
 
 // Keep the full body in view as the preview column narrows.
 export function showcasePreviewCameraPose(aspect: number) {
@@ -20,4 +19,10 @@ export function vroidPreviewCameraPose(aspect: number, height: number, width: nu
 
 export function showcaseRenderPolicy(quality: Settings['renderQuality'], reduced: boolean, economy: boolean) {
   return { fps: reduced ? 8 : economy ? 15 : { performance: 20, balanced: 30, quality: 45 }[quality], dpr: economy || quality === 'performance' ? 1 : quality === 'quality' ? 1.75 : 1.5, particles: reduced || economy ? 0 : quality === 'performance' ? 8 : 24 }
+}
+
+export function coreRenderPolicy(quality: Settings['renderQuality'], reduced:boolean, economy:boolean, busy:boolean, deviceDpr:number) {
+  const fps = busy ? {performance:24,balanced:40,quality:60} : {performance:15,balanced:24,quality:30}
+  const limit = economy || quality==='performance' ? 1 : quality==='quality' ? 2 : 1.5
+  return { fps:reduced ? 8 : economy ? 15 : fps[quality], dpr:Math.min(limit,Math.max(1,deviceDpr)) }
 }

@@ -3,6 +3,8 @@ import { VROID_ACTION_IDS } from './vroidActions'
 
 export const importedAvatarId = z.string().regex(/^imported-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
 export const avatarIdSchema = z.union([z.enum(['classic', 'enhanced', 'vroid-athena']), importedAvatarId])
+export const DEFAULT_AVATAR = 'classic'
+export const MAX_IMPORTED_AVATARS = 2
 export const isVrmAvatar = (id: string | undefined) => id === 'vroid-athena' || Boolean(id?.startsWith('imported-'))
 export const MODEL_NAME_LIMIT = 60
 export const modelNameSchema = z.string().trim().min(1, 'Enter a model name.').max(MODEL_NAME_LIMIT, 'Use at most 60 characters.').refine(name => !/[\p{Cc}\p{Cf}]/u.test(name), 'Control characters are not allowed in model names.')
@@ -32,7 +34,7 @@ export type ModelCommand =
   | { action: 'finish'; id: string; thumbnail: string; clips: ImportedAvatar['compatibleAnimations']; scale: number }
   | { action: 'preferences'; id: string; enabledActions: ImportedAvatar['enabledActions']; random: boolean }
 export interface ModelResult { ok: boolean; error?: string; pick?: ModelPick; model?: ImportedAvatar }
-export const BUNDLED_NAMES: Record<string, string> = { classic: 'Athena Classic', enhanced: 'Athena Enhanced', 'vroid-athena': 'Athena' }
+export const BUNDLED_NAMES: Record<string, string> = { classic: 'Athena', enhanced: 'Athena Enhanced' }
 export function avatarName(id: string, models: readonly ImportedAvatar[] = []) { return models.find(model => model.id === id)?.name ?? BUNDLED_NAMES[id] ?? 'Unavailable model' }
 export function validateModelName(input: string, models: readonly Pick<ImportedAvatar, 'id' | 'name'>[], excludeId?: string): string {
   const parsed = modelNameSchema.safeParse(input)

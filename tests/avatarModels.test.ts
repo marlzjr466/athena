@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { access, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { AvatarModelRepository, validateVrmBytes } from '../electron/main/avatarModelRepository'
@@ -40,7 +40,7 @@ describe('imported model names and identities', () => {
     expect(restored.name).toBe('Mia')
     expect(restored.thumbnail).toBe(png)
     expect(restored.importStatus).toBe('ready')
-    const saved = mergeSettings(defaultSettings, { avatarVariant: model.id })
+    const saved = mergeSettings(defaultSettings, { avatarVariant: model.id, vroidAvatarsEnabled: true })
     expect(restoreSettings(JSON.parse(JSON.stringify(saved))).avatarVariant).toBe(model.id)
     expect(avatarName(model.id, [restored])).toBe('Mia')
     expect(isVrmAvatar(model.id)).toBe(true)
@@ -71,6 +71,36 @@ describe('imported model names and identities', () => {
     expect(repo.get(retried.id).importError).toMatch(/reloaded/)
     const good = await repo.import(repo.pick(source).token, 'Good model')
     expect(new AvatarModelRepository(root).get(good.id).importStatus).toBe('error')
+  })
+  it('reserves only two slots across overlapping imports and reopens a slot after removal', async () => {
+    const { repo } = await repository()
+    const first = repo.import(repo.pick(source).token, 'Luna')
+    const second = repo.import(repo.pick(source).token, 'Nova')
+    const third = repo.pick(source)
+    await expect(repo.import(third.token, 'Mia')).rejects.toThrow(/up to 2/)
+    const [luna, nova] = await Promise.all([first, second])
+    expect(repo.list().map(model => model.id)).toEqual([luna.id, nova.id])
+    await repo.finish(luna.id, png, [{ id: 'idle', duration: 2 }], 1)
+    repo.delete(luna.id)
+    await expect(repo.import(third.token, 'Mia')).resolves.toMatchObject({ name: 'Mia' })
+    expect(repo.list()).toHaveLength(2)
+  })
+  it('keeps all models in an older library with more than two imported avatars', async () => {
+    const { root, repo } = await repository()
+    const luna = await repo.import(repo.pick(source).token, 'Luna')
+    await repo.import(repo.pick(source).token, 'Nova')
+    const id = 'imported-00000000-0000-4000-8000-000000000001'
+    await mkdir(join(root, id))
+    await copyFile(source, join(root, id, 'model.vrm'))
+    const registry = join(root, 'registry.json')
+    const records = JSON.parse(await readFile(registry, 'utf8'))
+    const legacy = { ...luna, id, name: 'Mia', importStatus: 'ready', stage: 'Ready to use' }
+    await writeFile(registry, JSON.stringify([...records, legacy]))
+    const restored = new AvatarModelRepository(root)
+    expect(restored.list().map(model => model.name)).toEqual(['Luna', 'Nova', 'Mia'])
+    expect((await restored.read(id)).byteLength).toBeGreaterThan(0)
+    await expect(restored.import(restored.pick(source).token, 'Another model')).rejects.toThrow(/up to 2/)
+    expect(restored.get(id).importStatus).toBe('ready')
   })
   it('preserves corrupt registry bytes instead of crashing or overwriting existing data', async () => {
     const { root } = await repository()

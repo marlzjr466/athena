@@ -181,7 +181,11 @@ describe('supplied VRoid assets', () => {
       expect(moved, `${id}: timestamped playback must deform the actual skeleton`).toBe(true)
     }
     controller.dispose()
+    const rig = skinnedMeshes[0].skeleton
+    rig.computeBoneTexture()
+    expect(rig.boneTexture).toBeInstanceOf(Texture)
     disposeVroid(vrm)
+    expect(rig.boneTexture).toBeNull()
     expect(close).toHaveBeenCalled()
   })
   it('keeps the original portrait and uses a transparent head-and-shoulders thumbnail', async () => {

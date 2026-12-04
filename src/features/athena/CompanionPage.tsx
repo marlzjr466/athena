@@ -1,4 +1,4 @@
-import { ArrowDownLeft, ArrowUpRight, Check, Fingerprint, Monitor, MoreHorizontal, MoveUpRight, Pin, SlidersHorizontal, Sparkles, WandSparkles } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, Check, Fingerprint, Monitor, MoreHorizontal, MoveUpRight, Pin, SlidersHorizontal, Sparkles, UserRound, WandSparkles } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { CompanionShowcase } from './CompanionShowcase'
 import './companionShowcase.css'
@@ -23,6 +23,7 @@ export function CompanionPage() {
           <SettingRow title={`Floating ${name}`} description="A little life above your windows" icon={<Sparkles size={17} />}><Toggle label={`Floating ${name}`} checked={visible} onChange={(value) => void command(value ? 'show' : 'hide')} /></SettingRow>
           <SettingRow title="Free to wander" description={settings.pinned ? 'Paused while pinned' : settings.doNotDisturb ? 'Paused · Do not disturb' : settings.reducedMotion || snapshot.reducedMotion ? 'Paused · Reduced motion' : `A new spot every ${settings.wanderIntervalSeconds} seconds`} icon={<MoveUpRight size={17} />}><Toggle label="Random movement" checked={settings.randomMovement} onChange={(value) => void update({ randomMovement: value })} /></SettingRow>
           <SettingRow title="Stay here" description={`Pin ${name} in one spot`} icon={<Pin size={17} />}><Toggle label={`Pin ${name}`} checked={settings.pinned} onChange={(value) => void command(value ? 'pin' : 'unpin')} /></SettingRow>
+          <SettingRow title="Enable VRoid Avatars" description="Use custom VRM models" icon={<UserRound size={17} />}><Toggle label="Enable VRoid Avatars" checked={settings.vroidAvatarsEnabled} onChange={(value) => void update({ vroidAvatarsEnabled: value })} /></SettingRow>
           </section>
           <div className="companion-section-divider" role="separator" />
           <section><div className="card-title"><h2>Just the right size</h2><ArrowDownLeft size={16} /></div><Slider label={`${name} size`} value={settings.size} min={SIZE.min} max={SIZE.max} unit=" px" onChange={(size) => void update({ size })} ends={['Small', 'Large']} /><div className="size-presets">{[{ label: 'Small', value: 120 }, { label: 'Medium', value: 180 }, { label: 'Large', value: 280 }].map(({ label, value }) => <button key={label} className={settings.size === value ? 'selected' : ''} onClick={() => void update({ size: value })}>{label}{settings.size === value && <Check size={12} />}</button>)}</div></section>

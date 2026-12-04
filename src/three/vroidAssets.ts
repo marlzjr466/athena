@@ -182,6 +182,7 @@ export async function loadVroidInstance(thumbnail = false, onProgress?: (stage: 
 
 export function disposeVroid(vrm: VRM): void {
   const geometries = new Set<Mesh['geometry']>()
+  const skeletons = new Set<SkinnedMesh['skeleton']>()
   const materials = new Set<Material>()
   const textures = new Set<Texture>()
   const bitmaps = new Set<{ close: () => void }>()
@@ -195,6 +196,7 @@ export function disposeVroid(vrm: VRM): void {
   ] as const
   vrm.scene.traverse(object => {
     if (!(object instanceof Mesh)) return
+    if (object instanceof SkinnedMesh && object.skeleton) skeletons.add(object.skeleton)
     geometries.add(object.geometry)
     for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
       if (!material) continue
@@ -206,6 +208,7 @@ export function disposeVroid(vrm: VRM): void {
       }
     }
   })
+  skeletons.forEach(skeleton => skeleton.dispose())
   geometries.forEach(geometry => geometry.dispose())
   materials.forEach(material => material.dispose())
   textures.forEach(texture => {

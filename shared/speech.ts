@@ -2,6 +2,11 @@ import { z } from 'zod'
 import { stripTrailingSourcesSection } from './chat'
 import type { AIOwnership } from './aiOwnership'
 
+const meterValue=z.number().min(0).max(1)
+export const avatarMeterSchema=z.object({level:meterValue,bands:z.tuple([meterValue,meterValue,meterValue,meterValue]).optional(),source:z.enum(['playback','microphone']).optional(),cue:z.enum(['wake','interrupted']).optional()}).strict()
+export type AvatarMeter=z.infer<typeof avatarMeterSchema>
+export type AudioBands=NonNullable<AvatarMeter['bands']>
+
 export const SPEECH_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] as const
 export const speechVoiceSchema = z.enum(SPEECH_VOICES)
 export type SpeechVoice = z.infer<typeof speechVoiceSchema>

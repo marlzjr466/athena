@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CompanionPage } from '../src/features/athena/CompanionPage'
+import { SettingsPage } from '../src/features/settings/SettingsPage'
 import { CompanionShowcase } from '../src/features/athena/CompanionShowcase'
 import { useAthena } from '../src/store/athenaStore'
 import { defaultSettings, mergeSettings, restoreSettings } from '../shared/settings'
@@ -25,19 +26,35 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); useAthena.setState(initialStore) })
 
 describe('companion selection', () => {
-  it('shows only VRoid for now while keeping the older variants in saved settings', async () => {
-    useAthena.setState({ snapshot: { ...snapshot, settings: { ...snapshot.settings, avatarVariant: 'classic' } } })
-    render(<CompanionPage />)
-    expect(screen.getAllByTestId('avatar-thumbnail')).toHaveLength(1)
-    expect(screen.getByRole('button', { name: 'Add Model' })).toBeEnabled()
-    expect(screen.queryByRole('button', { name: 'Athena Classic' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Athena Enhanced' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Use Athena/ })).not.toBeInTheDocument()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Athena' })) })
-    expect(update).toHaveBeenLastCalledWith({ avatarVariant: 'vroid-athena' })
+  it('shows the named Athena preview with no picker until VRoid is enabled', async () => {
+    const page = render(<CompanionPage />)
+    expect(screen.getByText('Athena is active')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Wave to Athena' })).toBeEnabled()
+    expect(screen.queryByRole('complementary', { name: 'Choose your Avatar' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add Model' })).not.toBeInTheDocument()
+    expect(defaultSettings.vroidAvatarsEnabled).toBe(false)
+    page.rerender(<SettingsPage page="appearance" />)
+    const toggle = screen.getByRole('switch', { name: 'Enable VRoid Avatars' })
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    await act(async () => { fireEvent.click(toggle) })
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
+    page.rerender(<CompanionPage />)
+    expect(screen.getByRole('group', { name: 'Default Avatars' })).toContainElement(screen.getByRole('button', { name: 'Athena' }))
     expect(screen.getByRole('button', { name: 'Athena' })).toHaveAttribute('aria-pressed', 'true')
-    expect(restoreSettings({ avatarVariant: 'classic' }).avatarVariant).toBe('classic')
-    expect(restoreSettings({ avatarVariant: 'enhanced' }).avatarVariant).toBe('enhanced')
+    expect(screen.getByText('Default')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'VRoid Avatars' })).toContainElement(screen.getByRole('button', { name: 'Add Model' }))
+    expect(screen.getAllByTestId('avatar-thumbnail')).toHaveLength(1)
+    expect(screen.queryByRole('heading', { name: 'Available avatars' })).not.toBeInTheDocument()
+  })
+  it('migrates the retired model and restricts imported selection to enabled profiles', () => {
+    const saved = { avatarVariant: 'classic', size: 280, pinned: true, position: { x: 103, y: 202 } }
+    expect(restoreSettings(saved)).toMatchObject(saved)
+    expect(restoreSettings({ ...saved, avatarVariant: 'vroid-athena', vroidAvatarsEnabled: true })).toMatchObject({ ...saved, vroidAvatarsEnabled: true })
+    const importedId = 'imported-00000000-0000-4000-8000-000000000001'
+    expect(restoreSettings({ avatarVariant: importedId }).avatarVariant).toBe('classic')
+    const enabled = restoreSettings({ ...saved, avatarVariant: importedId, vroidAvatarsEnabled: true })
+    expect(enabled.avatarVariant).toBe(importedId)
+    expect(mergeSettings(enabled, { vroidAvatarsEnabled: false })).toMatchObject({ ...saved, vroidAvatarsEnabled: false })
   })
   it('hides Energy FX without changing its saved value and retains the desktop controls', () => {
     const view = render(<CompanionPage />)
@@ -62,22 +79,22 @@ describe('companion selection', () => {
     render(<CompanionPage />)
     expect(useAthena.getState().snapshot!.settings.avatarVariant).toBe('enhanced')
     expect(useAthena.getState().snapshot!.settings.avatarEnergyFX).toBe(false)
-    expect(restoreSettings({ avatarVariant: 'invalid' }).avatarVariant).toBe('vroid-athena')
-    expect(restoreSettings({ avatarVariant: 'vroid-athena' }).avatarVariant).toBe('vroid-athena')
+    expect(restoreSettings({ avatarVariant: 'invalid' }).avatarVariant).toBe('classic')
+    expect(restoreSettings({ avatarVariant: 'vroid-athena' }).avatarVariant).toBe('classic')
   })
   it('keeps failed saves from displaying a false applied state', async () => {
-    useAthena.setState({ snapshot: { ...snapshot, settings: { ...snapshot.settings, avatarVariant: 'classic' } } })
+    useAthena.setState({ snapshot: { ...snapshot, settings: { ...snapshot.settings, avatarVariant: 'enhanced', vroidAvatarsEnabled: true } } })
     useAthena.setState({ update: vi.fn(async () => { useAthena.setState({ error: 'Unable to save this setting.' }) }) })
     render(<CompanionPage />)
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Athena' })) })
     expect(screen.getByRole('button', { name: 'Athena' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByRole('button', { name: 'Athena' })).toBeEnabled()
-    expect(useAthena.getState().snapshot!.settings.avatarVariant).toBe('classic')
+    expect(useAthena.getState().snapshot!.settings.avatarVariant).toBe('enhanced')
   })
   it('cleans up pending selection and greeting timers when leaving the showcase', async () => {
     const before = vi.getTimerCount()
-    const view = render(<CompanionShowcase snapshot={{ ...snapshot, settings: { ...snapshot.settings, avatarVariant: 'classic' } }} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Wave to Athena Classic' }))
+    const view = render(<CompanionShowcase snapshot={{ ...snapshot, settings: { ...snapshot.settings, avatarVariant: 'enhanced' } }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Wave to Athena Enhanced' }))
     expect(vi.getTimerCount()).toBe(before + 1)
     view.unmount()
     expect(vi.getTimerCount()).toBe(before)

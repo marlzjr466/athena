@@ -3,7 +3,7 @@ import { existsSync, lstatSync, realpathSync, mkdirSync, readFileSync, renameSyn
 import { lstat, mkdir, readFile, realpath, writeFile, rename, unlink } from 'node:fs/promises'
 import { basename, extname, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
-import { avatarRecordSchema, importedAvatarId, validateModelName, type ImportedAvatar, type ModelPick } from '../../shared/avatarModels'
+import { MAX_IMPORTED_AVATARS, avatarRecordSchema, importedAvatarId, validateModelName, type ImportedAvatar, type ModelPick } from '../../shared/avatarModels'
 
 export const MAX_VRM_BYTES = 150 * 1024 * 1024
 /** Inspect the GLB envelope before allowing its content into a renderer. Imported
@@ -38,7 +38,7 @@ export class AvatarModelRepository {
   constructor(private root: string, private changed: () => void = () => {}) {
     this.file = join(root, 'registry.json')
     try { if (existsSync(this.file)) {
-      // A corrupt registry is not silently replaced, which could orphan models.
+      // Preserve older libraries above the import cap. Corrupt registries are left untouched.
       this.records = z.array(avatarRecordSchema).max(100).parse(JSON.parse(readFileSync(this.file, 'utf8')))
       const ids = new Set<string>()
       for (const model of this.records) {
@@ -81,7 +81,7 @@ export class AvatarModelRepository {
     const name = validateModelName(inputName, this.records)
     const pick = this.picks.get(token)
     if (!pick || pick.expires < Date.now()) throw new Error('File selection expired. Choose the VRM file again.')
-    if (this.records.length >= 100) throw new Error('The local model limit (100) has been reached.')
+    if (this.records.length >= MAX_IMPORTED_AVATARS) throw new Error(`You can add up to ${MAX_IMPORTED_AVATARS} VRoid avatars. Remove an imported model to free a slot.`)
     this.picks.delete(token)
     const id = `imported-${randomUUID()}`
     const model: ImportedAvatar = { id, name, sourceFileName: basename(pick.path), modelPath: join(id, 'model.vrm'), importStatus: 'processing', stage: 'Importing VRM file', compatibleAnimations: [], enabledActions: [], animationSettings: { random: true, idleMs: 3000 }, scale: 1, configuration: {} }

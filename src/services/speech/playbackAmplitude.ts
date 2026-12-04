@@ -1,3 +1,5 @@
+import type { AudioBands } from '../../../shared/speech'
+import { spectrumReader } from './avatarSpectrum'
 // A small, playback-only meter. It never captures the microphone or generates audio.
 export function audioRms(samples: Uint8Array): number {
   if (!samples.length) return 0
@@ -18,6 +20,7 @@ export class PlaybackAmplitude {
   private context?: AudioContext
   private analyser?: AnalyserNode
   private source?: MediaElementAudioSourceNode
+  private readBands?: () => AudioBands
   private samples?: Uint8Array<ArrayBuffer>
   private timer?: ReturnType<typeof setInterval>
   private generation = 0
@@ -33,7 +36,7 @@ export class PlaybackAmplitude {
     if (generation === this.generation) await context.resume()
   }
 
-  constructor(private readonly onLevel: (level: number) => void) {}
+  constructor(private readonly onLevel: (level: number,bands?:AudioBands) => void) {}
 
   async prepare(audio: HTMLAudioElement, sinkId: string): Promise<void> {
     this.stop()
@@ -49,6 +52,7 @@ export class PlaybackAmplitude {
     check()
     this.analyser ??= this.context.createAnalyser()
     this.analyser.fftSize = 512
+    this.readBands = spectrumReader(this.analyser,this.context.sampleRate)
     this.samples ??= new Uint8Array(this.analyser.fftSize)
     this.source = this.context.createMediaElementSource(audio)
     this.source.connect(this.analyser)
@@ -56,13 +60,15 @@ export class PlaybackAmplitude {
     await this.context.resume()
   }
 
-  start(_audio?: HTMLAudioElement): void {
+  start(audio?: HTMLAudioElement): void {
     const generation = this.generation
     clearInterval(this.timer)
     this.timer = setInterval(() => {
       if (generation !== this.generation || !this.analyser || !this.samples) return
       this.analyser.getByteTimeDomainData(this.samples)
-      this.onLevel(this.context?.state === 'running' ? speechLevel(audioRms(this.samples)) : 0)
+      const level=this.context?.state==='running' && !audio?.muted && !audio?.paused ? speechLevel(audioRms(this.samples))*(audio?.volume??1) : 0
+      if(level)this.onLevel(level,this.readBands?.())
+      else this.onLevel(level)
     }, 40)
   }
 

@@ -9,3 +9,5 @@
 .task-holograms.is-hidden *, .task-holograms-reduced * { animation-play-state: paused !important; }
 @keyframes holo-ring { 15% { opacity: .8; } to { opacity: 0; transform: translate(-50%, -50%) scale(3); } }
 @media (prefers-reduced-motion: reduce) { .task-holograms * { animation: none !important; } }
+
+.floating-surface[data-robot="true"] .task-holo-orbit { display: none; }
