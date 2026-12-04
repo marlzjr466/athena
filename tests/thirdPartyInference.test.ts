@@ -32,6 +32,120 @@ beforeEach(() => { mock.keychain.clear(); mock.logs.mockClear(); directories = [
 afterEach(() => { vi.unstubAllGlobals(); for (const directory of directories) rmSync(directory, { recursive: true, force: true }) })
 
 describe('third-party inference configuration', () => {
+  it('verifies unknown project models once per connection and restores only main-process receipts', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = await new Request(input, init).json()
+      calls.push(body.model)
+      expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['athena_inference_probe'])
+      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [
+        { id: 'probe', type: 'function', function: { name: 'athena_inference_probe', arguments: '{}' } },
+      ] } }] })
+    }))
+    const service = makeService(), input = connectionInput()
+    const models = ['default-model', 'same-model'].map(id => ({ id, enabled: true, source: 'manual' as const, reportedCapabilities: { toolCalling: true } }))
+    const connection = { ...input, models, defaultModel: models[0].id }
+    await service.command({ action: 'save', connection }, defaultSettings, vi.fn())
+    const profile = (await service.active(input.id))!
+    expect(service.runtimeCapabilities(profile, 'same-model').toolCalling).toBe(false)
+    await Promise.all([service.verifyProjectTools(profile, 'same-model'), service.verifyProjectTools(profile, 'same-model')])
+    expect(calls).toEqual(['same-model'])
+    expect(service.runtimeCapabilities(profile, 'default-model').toolCalling).toBe(false)
+    const reopened = new ThirdPartyInferenceService(directories[0])
+    await reopened.verifyProjectTools((await reopened.active(input.id))!, 'same-model')
+    expect(calls).toEqual(['same-model'])
+
+    const duplicate = await service.command({ action: 'duplicate', id: profile.id }, defaultSettings, vi.fn())
+    const other = (await service.active(duplicate.connections.find(item => item.id !== profile.id)!.id))!
+    expect(service.runtimeCapabilities(other, 'same-model').toolCalling).toBe(false)
+    await service.verifyProjectTools(other, 'same-model')
+    expect(calls).toEqual(['same-model', 'same-model'])
+    const exported = await service.command({ action: 'export' }, defaultSettings, vi.fn())
+    expect(JSON.stringify(exported.export)).not.toContain('toolChecks')
+    const imported = await service.command({ action: 'import', config: {
+      format:'athena-third-party-inference', version:1, connections:[{ ...profile, toolChecks:[{model:'same-model',streaming:true}] }],
+    } }, defaultSettings, vi.fn())
+    expect(imported.ok).toBe(true)
+    const importedProfile = imported.connections.at(-1)!
+    expect(service.runtimeCapabilities(importedProfile, 'same-model').toolCalling).toBe(false)
+    const changed = await service.command({ action: 'save', connection: { ...connection, baseUrl: 'http://127.0.0.1:43124/v1' } }, defaultSettings, vi.fn())
+    expect(service.runtimeCapabilities(changed.connections.find(item=>item.id===profile.id)!, 'same-model').toolCalling).toBe(false)
+  })
+
+  it('rejects prose, incomplete tool calls and forged metadata, and can recheck after failure', async () => {
+    const service = makeService(), input = connectionInput()
+    const connection = { ...input, models: [{ id: 'selected', enabled: true, source: 'manual' as const, configuredCapabilities: { toolCalling: true } }], defaultModel: 'selected' }
+    await service.command({ action: 'save', connection }, defaultSettings, vi.fn())
+    const profile = (await service.active(input.id))!
+    const proof = { id:'p',type:'function',function:{ name:'athena_inference_probe',arguments:'{}' } }
+    const result = (finish_reason: string, message: object) => Response.json({choices:[{finish_reason,message}]})
+    vi.stubGlobal('fetch',vi.fn()
+      .mockResolvedValueOnce(result('stop',{content:JSON.stringify(proof)}))
+      .mockResolvedValueOnce(result('length',{tool_calls:[proof]}))
+      .mockResolvedValueOnce(result('tool_calls',{tool_calls:[{...proof,function:{...proof.function,arguments:'{broken'}}]}))
+      .mockResolvedValueOnce(new Response('', {status:402}))
+      .mockResolvedValueOnce(result('tool_calls',{tool_calls:[proof]})))
+    for (const reason of [/completed native tool_calls/, /completed native tool_calls/, /completed native tool_calls/, /HTTP 402/]) {
+      await expect(service.verifyProjectTools(profile, 'selected')).rejects.toThrow(reason)
+      expect(service.runtimeCapabilities(profile,'selected').toolCalling).toBe(false)
+    }
+    await service.verifyProjectTools(profile, 'selected')
+    expect(service.runtimeCapabilities(profile, 'selected').toolCalling).toBe(true)
+    const disabled = { ...connection.models[0], configuredCapabilities: { toolCalling:false } }
+    await service.command({action:'save',connection:{...connection,models:[disabled]}},defaultSettings,vi.fn())
+    await expect(service.verifyProjectTools((await service.active(input.id))!, 'selected')).rejects.toThrow('disabled')
+    expect(fetch).toHaveBeenCalledTimes(5)
+  })
+
+  it('retains inline pastes that fit and rejects oversized data without a usable attachment reader', async () => {
+    const service = makeService(), input = connectionInput(), model = 'fixture-model'
+    const saved = await service.command({action:'save', connection:{...input, defaultModel:model, models:[{id:model,enabled:true,source:'manual'}]}}, defaultSettings, vi.fn())
+    const profile = {...saved.connections[0], toolChecks:[{model, streaming:false}]}
+    const provider = new ThirdPartyAIProvider(service, profile, model)
+    const bodies: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input:RequestInfo|URL, init?:RequestInit) => {
+      bodies.push(await new Request(input, init).text())
+      return Response.json({choices:[{finish_reason:'stop',message:{content:'OK'}}]})
+    }))
+    const send = async (data:string, reader:boolean, origin:'file'|'paste') => {
+      const attachment = {id:randomUUID(), name:'fixture.txt', kind:'text' as const, mime:'text/plain', size:Buffer.byteLength(data), characters:data.length, origin}
+      const projectTools = {assertAccess() {}, execute:vi.fn(), definitions:reader ? [{name:'open_file',description:'Read an attached snapshot',parameters:{type:'object'}}] : []}
+      const messages = [{id:randomUUID(), role:'user' as const, status:'complete' as const, createdAt:1, content:'Review the fixture.', attachments:[attachment]}]
+      for await (const _ of provider.streamMessage(messages, {modelContextWindow:16_000, context:{attachments:[{...attachment, data}], sources:[], repositoryText:'', projectTools}})) { /* consume the whole turn */ }
+    }
+    await send('SMALL_INLINE_FIXTURE', true, 'paste')
+    expect(bodies[0]).toContain('SMALL_INLINE_FIXTURE')
+    const long = 'short line\n'.repeat(8_000)
+    await expect(send(long, false, 'paste')).rejects.toThrow('safe input limit')
+    await expect(send(long, true, 'file')).rejects.toThrow('safe input limit')
+    await expect(send('x'.repeat(90_000), true, 'paste')).rejects.toThrow('safe input limit')
+    expect(bodies).toHaveLength(1)
+  })
+
+  it.each([false, true])('requires native Anthropic streaming tool events before enabling streamed project tools (valid = %s)', async valid => {
+    const service = makeService(), input = connectionInput()
+    const connection = { ...input, protocol:'anthropic-messages' as const, auth:'api-key' as const,
+      models:[{id:'selected', enabled:true, source:'manual' as const, configuredCapabilities:{streaming:true}}], defaultModel:'selected' }
+    await service.command({action:'save', connection}, defaultSettings, vi.fn())
+    const tool = {type:'tool_use', id:'probe', name:'athena_inference_probe', input:{}}
+    const text = {type:'content_block_delta', index:0, delta:{type:'text_delta', text:JSON.stringify(tool)}}
+    const events = [
+      {type:'content_block_start', index:0, content_block:tool},
+      {type:'content_block_delta', index:0, delta:{type:'input_json_delta',partial_json:'{}'}},
+      {type:'content_block_stop', index:0}, {type:'message_delta', delta:{stop_reason:'tool_use'}}, {type:'message_stop'},
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (input:RequestInfo|URL, init?:RequestInit) => {
+      const body = await new Request(input, init).json()
+      if (body.stream) {
+        const frames = body.tools && valid ? events : [text, {type:'message_stop'}]
+        return new Response(frames.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {headers:{'content-type':'text/event-stream'}})
+      }
+      return Response.json(body.tools ? {stop_reason:'tool_use',content:[tool]} : {content:[{type:'text',text:'OK'}]})
+    }))
+    const result = await service.command({action:'test',id:input.id,model:'selected'},defaultSettings,vi.fn())
+    expect(result.ok).toBe(true)
+    expect(service.runtimeCapabilities(result.connections[0], 'selected')).toMatchObject({toolCalling:true,streamingToolCalling:valid})
+  })
   it.each(['openai-chat-completions','openai-responses'] as const)('continues truncated %s responses without executing partial tools', async protocol => {
     const requests: Record<string, unknown>[] = [], execute = vi.fn()
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -132,7 +246,7 @@ describe('third-party inference configuration', () => {
     expect(secretEntryFor(duplicateId)?.[0]).not.toBe(secretEntryFor(profileId)?.[0])
 
     const copied = duplicate.connections.find(profile => profile.id === duplicateId)!
-    const { credentialConfigured: _credentialConfigured, customHeaders: _customHeaders, createdAt: _createdAt, updatedAt: _updatedAt, status: _status, statusMessage: _statusMessage, lastTestedAt: _lastTestedAt, lastSuccessfulTestAt: _lastSuccessfulTestAt, lastDiscoveryAt: _lastDiscoveryAt, usage: _usage, ...input } = copied
+    const { toolChecks: _toolChecks, credentialConfigured: _credentialConfigured, customHeaders: _customHeaders, createdAt: _createdAt, updatedAt: _updatedAt, status: _status, statusMessage: _statusMessage, lastTestedAt: _lastTestedAt, lastSuccessfulTestAt: _lastSuccessfulTestAt, lastDiscoveryAt: _lastDiscoveryAt, usage: _usage, ...input } = copied
     const replaced = await service.command({ action: 'save', connection: { ...input, credentials: { apiKey: 'independent-secret' } } }, defaultSettings, updateSettings)
     expect(replaced.connections.find(profile => profile.id === duplicateId)?.status).toBe('not-tested')
     expect(secretEntryFor(profileId)?.[1]).toContain('secret-gateway-key')
@@ -284,6 +398,12 @@ describe('third-party inference configuration', () => {
     const requests:Record<string,unknown>[]=[]
     vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
       const request=input instanceof Request?input:new Request(input,init),body=JSON.parse(await request.clone().text()) as Record<string,unknown>
+      if (JSON.stringify(body.tools).includes('athena_inference_probe')) {
+        const proof = protocol === 'anthropic-messages'
+          ? {stop_reason:'tool_use',content:[{type:'tool_use',id:'probe',name:'athena_inference_probe',input:{}}]}
+          : {choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'probe',type:'function',function:{name:'athena_inference_probe',arguments:'{}'}}]}}]}
+        return Response.json(proof)
+      }
       requests.push(body)
       if(protocol==='anthropic-messages'){
         const messages=body.messages as {role:string;content:unknown}[],hasResult=messages.some(message=>message.role==='user'&&JSON.stringify(message.content).includes('tool_result'))
@@ -301,6 +421,7 @@ describe('third-party inference configuration', () => {
     const id=randomUUID(),service=makeService(),input={...connectionInput(id),name:'Selora test',provider:protocol==='anthropic-messages'?'anthropic-compatible' as const:'openai-compatible' as const,protocol,auth:protocol==='anthropic-messages'?'api-key' as const:'bearer' as const,baseUrl:'http://127.0.0.1:43123/v1',models:[{id:'claude-opus-5-5',enabled:true,source:'manual' as const,reportedCapabilities:{toolCalling:true},configuredCapabilities:{toolCalling:true,streaming:false,parallelToolCalling:true}}],defaultModel:'claude-opus-5-5',generation:{timeoutSeconds:20,streaming:false},credentials:{apiKey:'selora-test-key',bearerToken:'selora-test-key'}}
     const saved=await service.command({action:'save',connection:input},defaultSettings,vi.fn()),profile=(await service.active(id))!
     expect(saved.ok).toBe(true)
+    await service.verifyProjectTools(profile, 'claude-opus-5-5')
     const execute=vi.fn(async(_name:string,args:{path:string})=>readFileSync(join(root,args.path),'utf8'))
     const projectTools={definitions:[{name:'read_file',description:'Read a file in the authorized project.',parameters:{type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}}],assertAccess:vi.fn(),parallelSafe:()=>true,execute}
     const chunks=[]
@@ -341,7 +462,7 @@ describe('third-party inference configuration', () => {
     const service=makeService(),id=randomUUID(),saved=await service.command({action:'save',connection:{...connectionInput(id),provider:'openai-compatible',protocol:'openai-responses',auth:'bearer',models:[{id:'agent-model',enabled:true,source:'manual',reportedCapabilities:{toolCalling:true},configuredCapabilities:{toolCalling:true,streaming:false}}],defaultModel:'agent-model',credentials:{bearerToken:'responses-key'}}},defaultSettings,vi.fn())
     const execute=vi.fn(async()=>'{"ok":true,"content":"fixture"}'),projectTools={definitions:[{name:'read_file',description:'Read a file.',parameters:{type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}}],assertAccess:vi.fn(),parallelSafe:()=>true,execute}
     const chunks=[]
-    for await(const chunk of new ThirdPartyAIProvider(service,saved.connections[0],'agent-model').streamMessage([{id:'u1',role:'user',content:'Read source.ts',status:'complete',createdAt:1}],{context:{attachments:[],repositoryText:'',sources:[],projectName:'fixture',projectTools}}))chunks.push(chunk)
+    for await(const chunk of new ThirdPartyAIProvider(service,{...saved.connections[0],toolChecks:[{model:'agent-model',streaming:false}]},'agent-model').streamMessage([{id:'u1',role:'user',content:'Read source.ts',status:'complete',createdAt:1}],{context:{attachments:[],repositoryText:'',sources:[],projectName:'fixture',projectTools}}))chunks.push(chunk)
     expect(execute).toHaveBeenCalledWith('read_file',{path:'source.ts'},expect.any(AbortSignal))
     expect(chunks).toContainEqual({type:'text',text:'Read completed.'})
     expect(requests).toHaveLength(2)
@@ -363,7 +484,7 @@ describe('third-party inference configuration', () => {
     const service=makeService(),id=randomUUID(),saved=await service.command({action:'save',connection:{...connectionInput(id),provider:'openai-compatible',auth:'bearer',models:[{id:'agent-model',enabled:true,source:'manual',reportedCapabilities:{toolCalling:true,streaming:true,streamingToolCalling:true},configuredCapabilities:{toolCalling:true,streaming:true,streamingToolCalling:true}}],defaultModel:'agent-model',generation:{timeoutSeconds:20,streaming:true},credentials:{bearerToken:'stream-key'}}},defaultSettings,vi.fn())
     const execute=vi.fn(async()=>'{"ok":true}'),projectTools={definitions:[{name:'read_file',description:'Read a file.',parameters:{type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}}],assertAccess:vi.fn(),parallelSafe:()=>true,execute}
     const chunks=[]
-    for await(const chunk of new ThirdPartyAIProvider(service,saved.connections[0],'agent-model').streamMessage([{id:'u1',role:'user',content:'Read source.ts',status:'complete',createdAt:1}],{context:{attachments:[],repositoryText:'',sources:[],projectName:'fixture',projectTools}}))chunks.push(chunk)
+    for await(const chunk of new ThirdPartyAIProvider(service,{...saved.connections[0],toolChecks:[{model:'agent-model',streaming:true}]},'agent-model').streamMessage([{id:'u1',role:'user',content:'Read source.ts',status:'complete',createdAt:1}],{context:{attachments:[],repositoryText:'',sources:[],projectName:'fixture',projectTools}}))chunks.push(chunk)
     expect(execute).toHaveBeenCalledTimes(1)
     expect(execute).toHaveBeenCalledWith('read_file',{path:'source.ts'},expect.any(AbortSignal))
     expect(chunks).toContainEqual({type:'text',text:'Read completed.'})
