@@ -1,0 +1,9 @@
+.chat-preview-anchor.automation-preview-anchor { position:absolute; inset:4px 12px auto; z-index:5 }
+.chat-preview-controls, .chat-preview-still { position:absolute; top:6px; right:6px; display:flex; gap:2px; border-radius:5px; background:var(--starry-surface, light-dark(color-mix(in srgb, var(--theme-surface) 91%, transparent), #182028e8)); color:var(--starry-text, light-dark(var(--theme-text), white)) }
+.chat-preview-controls { opacity:0; transition:opacity .12s }
+.automation-preview-image:hover .chat-preview-controls, .automation-preview-image:focus-within .chat-preview-controls { opacity:1 }
+.chat-preview-controls button, .chat-preview-reopen { display:grid; place-items:center; width:26px; height:26px; padding:0; border:0; border-radius:4px; background:transparent; color:inherit; cursor:pointer }
+.chat-preview-controls button:hover { background:var(--starry-hover, light-dark(color-mix(in srgb, var(--theme-hover) 17%, transparent), #ffffff2b)) }
+.chat-preview-reopen { position:absolute; z-index:5; top:8px; right:12px; background:var(--bg-elevated,var(--starry-surface, light-dark(var(--theme-surface), #20252a))); color:var(--text-primary,var(--starry-text, light-dark(var(--theme-text), #eef4f6))) }
+.chat-preview-still { padding:3px 6px; font-size:11px }
+@media (hover:none) { .chat-preview-controls { opacity:1 } }

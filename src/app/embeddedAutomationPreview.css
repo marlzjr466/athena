@@ -1,0 +1,16 @@
+.automation-preview-anchor { position:absolute;inset:78px 12px 12px;pointer-events:none;container-type:size;z-index:6 }
+.automation-preview-image { position:absolute;top:0;right:0;overflow:hidden;isolation:isolate;border-radius:7px;box-shadow:0 3px 16px light-dark(color-mix(in srgb, var(--theme-shadow) 12%, transparent), #0005);pointer-events:auto;user-select:none }
+.automation-preview-image img { display:block;width:100%;height:100%;pointer-events:none }
+.automation-preview-marks { position:absolute;inset:0;pointer-events:none;color:var(--starry-text-accent,#58d6e5) }
+.automation-preview-marks i { position:absolute;box-sizing:border-box;border:1.5px solid currentColor;border-radius:4px }
+.automation-preview-marks b { position:absolute;width:15px;height:21px;background:#fff;filter:drop-shadow(0 0 1px #122);clip-path:polygon(0 0,100% 60%,57% 63%,81% 92%,61% 100%,38% 71%,8% 93%) }
+.automation-preview-marks[data-phase=failed] { color:#ee9387 }
+.automation-preview-marks[data-phase=verified][data-click=true] i { animation:preview-press .32s ease-out }
+.automation-preview-marks[data-scroll=true] i { border-style:dashed }
+@keyframes preview-press { from {box-shadow:0 0 0 5px var(--starry-accent-border, light-dark(color-mix(in srgb, var(--theme-accent-border) 24%, transparent), #58d6e599))} to {box-shadow:0 0 0 13px transparent} }
+.preview-resize { position:absolute;min-width:0;min-height:0;border:0;padding:0;border-radius:0;background:transparent;touch-action:none;appearance:none }
+.preview-resize.left { inset:0 auto 12px 0;width:7px;cursor:ew-resize }
+.preview-resize.bottom { inset:auto 0 0 12px;height:7px;cursor:ns-resize }
+.preview-resize.corner { bottom:0;left:0;width:16px;height:16px;cursor:nesw-resize }
+.automation-preview-image:hover .preview-resize.corner,.preview-resize.corner:focus-visible {background:repeating-linear-gradient(135deg,transparent 0 3px,var(--starry-accent-hover, light-dark(var(--theme-accent-hover), #cce0eb)) 4px 5px) bottom left / 10px 10px no-repeat}
+@media (prefers-reduced-motion:reduce){.automation-preview-marks i{animation:none!important}}
