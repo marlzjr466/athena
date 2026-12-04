@@ -164,4 +164,15 @@ export class AttachmentService {
     const bytes = await this.readStored(sessionId, attachment.id, attachment.kind === 'image' ? 'bin' : 'txt', requirePermission)
     return { id: attachment.id, name: attachment.name, kind: attachment.kind, data: attachment.kind === 'image' ? `data:image/png;base64,${bytes.toString('base64')}` : new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
   }
+  async prepareForCodex(sessionId: string, attachment: Attachment): Promise<PreparedAttachment> {
+    if (attachment.kind !== 'image') return { ...await this.prepare(sessionId, attachment), byteSize: attachment.size }
+    const path = this.path(sessionId, attachment.id, 'bin')
+    this.gate()
+    await this.checkStorage(path)
+    const info = await lstat(path)
+    if (!info.isFile() || !info.size || info.size > MAX_ATTACHMENT_BYTES || info.size !== attachment.size)
+      throw new ChatError('The saved image is missing or has changed. Attach the image again.')
+    this.gate()
+    return { id: attachment.id, name: attachment.name, kind: 'image', data: '', localImagePath: path, byteSize: info.size }
+  }
 }

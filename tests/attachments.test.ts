@@ -8,11 +8,31 @@ import { AttachmentService } from '../electron/main/ai/attachmentService'
 import { WorkspaceService } from '../electron/main/ai/workspaceService'
 import { ChatContextService, relevantText } from '../electron/main/ai/chatContextService'
 import { ChatController } from '../electron/main/ai/chatController'
+import { sessionSchema } from '../electron/main/ai/conversationRepository'
+import { MAX_ATTACHMENTS, type Attachment } from '../shared/conversations'
 import { defaultSettings } from '../shared/settings'
 vi.mock('../electron/main/logger', () => ({ log: vi.fn() }))
 const encoder = new TextEncoder()
 const hooks = () => ({ provider: async () => ({ testConnection: async () => true, streamMessage: async function* () { yield { type: 'done' as const } } }), changed: vi.fn(), phase: vi.fn() })
 describe('local attachments and session authorization', () => {
+  it('accepts, persists, and prepares 25 chat attachments while rejecting a 26th', async () => {
+    const attachments: Attachment[] = Array.from({ length: MAX_ATTACHMENTS }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      name: `fixture-${index + 1}.txt`, mime: 'text/plain', size: 1, kind: 'text', characters: 1, origin: 'file',
+    }))
+    const service = new AttachmentService(await mkdtemp(join(tmpdir(), 'athena-attachment-limit-')), () => true, () => { throw new Error() })
+    vi.spyOn(service, 'prepare').mockImplementation(async (_sessionId, attachment) => ({ id: attachment.id, name: attachment.name, kind: 'text', data: attachment.name }))
+    const chat = new ChatController(hooks()), session = chat.current()
+    chat.addAttachments(session.id, attachments)
+    expect(chat.snapshot().attachments).toHaveLength(25)
+    expect(sessionSchema.safeParse(session).success).toBe(true)
+    const context = new ChatContextService(chat, service, new WorkspaceService(() => false), { files: async () => [], folder: async () => undefined }, () => true)
+    const prepared = await context.prepare(session, [{ id: randomUUID(), role: 'user', content: 'Review every attached fixture.', status: 'complete', createdAt: 1, attachments }], new AbortController().signal)
+    expect(prepared.attachments).toHaveLength(25)
+    expect(() => chat.addAttachments(session.id, [{ ...attachments[0], id: randomUUID(), name: 'fixture-26.txt' }])).toThrow('Attach up to 25 files per message.')
+    chat.dispose()
+  })
+
   it('stores long pasted text locally without file permission and preserves it through provider preparation', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'athena-pasted-text-'))
     const service = new AttachmentService(directory, () => false, () => { throw new Error() })
@@ -91,7 +111,11 @@ describe('local attachments and session authorization', () => {
     const service = new AttachmentService(await mkdtemp(join(tmpdir(), 'athena-image-')), () => allowed, decode), id = randomUUID()
     const image = await service.import(id, 'test.png', bytes)
     expect((await service.preview(id, image)).preview).toContain('data:image/png;base64,')
+    const native = await service.prepareForCodex(id, image)
+    expect(native).toMatchObject({ data: '', byteSize: bytes.length, name: 'test.png' })
+    expect(await readFile(native.localImagePath!)).toEqual(bytes)
     allowed = false; await expect(service.prepare(id, image)).rejects.toThrow('Personal File Access')
+    await expect(service.prepareForCodex(id, image)).rejects.toThrow('Personal File Access')
     allowed = true; decode.mockReturnValue({ png: bytes, width: 10000, height: 10000 })
     await expect(service.import(id, 'too-large.png', bytes)).rejects.toThrow('32 megapixels')
   })

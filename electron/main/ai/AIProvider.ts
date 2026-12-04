@@ -10,7 +10,7 @@ import type { AgentMode, ChangePreview } from '../../../shared/agent'
 import type { LocalInferenceTrace } from '../../../shared/handsFree'
 import type { ContinuationController } from './continuationController'
 
-export interface PreparedAttachment { id: string; name: string; kind: 'image' | 'pdf' | 'text'; data: string }
+export interface PreparedAttachment { id: string; name: string; kind: 'image' | 'pdf' | 'text'; data: string; localImagePath?: string; byteSize?: number }
 export interface ProjectToolDefinition { name: string; description: string; parameters: Record<string, unknown> }
 export interface ProjectTools {
   bindComputerTurn?(binding: import('./codexCua').CuaBinding, pluginDisabled: boolean): void
