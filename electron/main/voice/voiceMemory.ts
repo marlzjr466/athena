@@ -14,7 +14,7 @@ const fresh=()=>({id:randomUUID(),updated:Date.now(),recent:[] as VoiceEntry[],s
 const secret=/\b(?:password|passcode|access token|api key|secret key|credit card|social security|verification code|private key|bearer\s+\S+)\b|\b(?:sk-|ghp_|AKIA)[\w-]{8,}|https?:\/\/\S+\?\S+/i
 export const newVoiceChat=/^(?:(?:hey )?athena[, ]+)?(?:please )?(?:start|create|begin) (?:a )?new (?:voice )?conversation[.!?]*$/i
 const privateRequest=/\b(?:don['’]?t|do not|never) (?:remember|save|store|record)\b|\bforget (?:that|this|what i just said|my last)\b/i
-type Cipher={seal(text:string):string;open(text:string):string}
+type Cipher={prepare?():Promise<void>;seal(text:string):string;open(text:string):string}
 
 export class VoiceMemory {
   private db?:DB
@@ -28,6 +28,10 @@ export class VoiceMemory {
       writeFileSync(this.file+'.tmp',this.cipher.seal(JSON.stringify(this.db)),{mode:0o600})
       renameSync(this.file+'.tmp',this.file)
     }catch{throw new ChatError('Voice history could not be saved securely.')}
+  }
+  async prepare(account:string,days:number){
+    if(days)await this.cipher?.prepare?.()
+    this.open(account,days)
   }
   open(account:string,days:number){
     const key=createHash('sha256').update(account).digest('hex')
@@ -101,6 +105,20 @@ export class VoiceMemory {
       }
     }
     this.persist()
+  }
+  recall(query:string,from?:string,through?:string){
+    const db=this.db!
+    const terms=query.toLowerCase().split(/\s+/).filter(Boolean)
+    const start=from?new Date(from+'T00:00:00').getTime():0
+    const end=through?new Date(through+'T23:59:59.999').getTime():Infinity
+    const rows=db.chats.flatMap(c=>c.recent.filter(e=>!e.partial && e.offset>=start && e.offset<=end).map(e=>({text:e.text,at:e.offset})))
+    if(!from && !through){
+      rows.push(...db.notes.map(n=>({text:n.text,at:0})))
+      for(const c of db.chats)rows.push(...c.summary.map(text=>({text,at:c.updated})))
+    }
+    return rows.map(r=>({...r,score:terms.filter(t=>r.text.toLowerCase().includes(t)).length}))
+      .filter(r=>!terms.length || r.score).sort((a,b)=>b.score-a.score || b.at-a.at).slice(0,5)
+      .map(({text,at})=>({text:text.slice(0,320),at}))
   }
   /** Only returned to the local main process. No chat history is read from other accounts. */
   seed(initial?:string):InitialItem[]{

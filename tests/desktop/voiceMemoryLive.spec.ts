@@ -1,71 +1,68 @@
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, realpath, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, writeFile, mkdir, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { liveVoiceDefaults } from '../../shared/liveVoice'
 
-type Fixture = {
-  speak(wav:string):Promise<void>
-  drop():void
-  started:number
-  bargeIns:number
-  seededName:boolean
-  outputs:number
-  timeline: {kind:string;start?:number;end?:number;received:number}[]
-}
-declare global { interface Window { syntheticMemoryInput:Fixture } }
-
-async function installSyntheticInput(page:Page){
-  await page.evaluate(async()=>{
-    const audio=new AudioContext()
-    const mic=audio.createMediaStreamDestination()
-    await audio.resume()
-    navigator.mediaDevices.getUserMedia=async()=>mic.stream.clone()
-    let liveChannel:RTCDataChannel|undefined
-    let origin=performance.now(), sampleAt=0
-    const fixture:Fixture={
-      started:0,outputs:0,bargeIns:0,seededName:false,timeline:[],
-      async speak(wav){
-        const source=audio.createBufferSource()
-        source.buffer=await audio.decodeAudioData(Uint8Array.from(atob(wav),c=>c.charCodeAt(0)).buffer)
-        source.connect(mic)
-        await new Promise<void>(done=>{source.onended=()=>{source.disconnect();done()};source.start()})
-      },
-      drop(){if(!liveChannel || liveChannel.readyState!=='open')throw new Error('No connected data channel');liveChannel.close()},
-    }
-    const mute=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'muted')!
-    Object.defineProperty(HTMLMediaElement.prototype,'muted',{...mute,set(value:boolean){
-      if(value && !this.muted && !this.paused && this.srcObject instanceof MediaStream)fixture.bargeIns++
-      mute.set!.call(this,value)
-    }})
-    const read=AnalyserNode.prototype.getByteTimeDomainData
-    AnalyserNode.prototype.getByteTimeDomainData=function(data){
-      read.call(this,data)
-      const now=performance.now()
-      if(fixture.started && now-sampleAt>150 && data.some(x=>Math.abs(x-128)>3)){
-        fixture.timeline.push({kind:'playout',received:Math.round(now-origin)});sampleAt=now
-      }
-    }
-    const create=RTCPeerConnection.prototype.createDataChannel
-    RTCPeerConnection.prototype.createDataChannel=function(...args){
-      const channel=create.apply(this,args)
-      if(channel.label==='oai-events'){
-        liveChannel=channel
-        channel.addEventListener('message',e=>{
-          const {type,start_ms,end_ms,session}=JSON.parse(e.data)
-          if(type==='session.started'){fixture.started++;fixture.seededName=/blue moon/i.test(JSON.stringify(session?.input || []));origin=performance.now()}
-          if(type.includes('transcript.delta'))fixture.timeline.push({kind:type,start:start_ms,end:end_ms,received:Math.round(performance.now()-origin)})
-          if(type==='session.output_transcript.delta')fixture.outputs++
-        })
-      }
-      return channel
-    }
-    window.syntheticMemoryInput=fixture
-  })
-}
+import { installSyntheticInput } from './fixtures/spokenVoice'
 
 test.use({trace:'off'})
+for(const engine of ['realtime','live'] as const)test('signed spoken chat creation with '+engine,async()=>{
+  test.skip(process.env.ATHENA_PAID_CHAT_CREATION!=='authorized','Requires access to the signed app and paid OpenAI voice.')
+  test.setTimeout(130000)
+  const profile=await mkdtemp(join(tmpdir(),'athena-voice-chat-acceptance-'))
+  const binary=resolve('release/mac-arm64/Athena.app/Contents/MacOS/Athena')
+  const settings={voiceEnabled:true,floatingEnabled:false,voiceMuted:false,randomActions:false,randomMovement:false,
+    computerUse:{enabled:true,voice:true},automationPermissions:{internalNavigation:true,conversationManagement:true},
+    webAccess:{webSearchEnabled:false,automaticStartup:false},liveVoice:{...liveVoiceDefaults,engine,fallback:false,cloudAllowed:true,maxSeconds:65,idleSeconds:25,monthlyUSD:0.25,historyDays:0}}
+  await writeFile(join(profile,'settings.json'),JSON.stringify(settings))
+  const app=await electron.launch({executablePath:binary,args:['--use-fake-device-for-media-stream','--mute-audio','--autoplay-policy=no-user-gesture-required','--user-data-dir='+profile]})
+  try{
+    expect(await realpath(await app.evaluate(({app})=>app.getPath('userData')))).toBe(await realpath(profile))
+    await expect.poll(()=>app.windows().filter(w=>/surface=(control|floating)/.test(w.url())).length).toBe(2)
+    const control=app.windows().find(w=>w.url().includes('surface=control'))!
+    const floating=app.windows().find(w=>w.url().includes('surface=floating'))!
+    await installSyntheticInput(floating)
+    await control.evaluate(async model=>{
+      const api=window.athena!,{settings}=await api.getSnapshot()
+      if(!(await api.liveVoice({action:'status'})).credential)throw Error('No verified OpenAI credential')
+      await api.setPermissionEnabled({permission:'microphone',enabled:true})
+      await api.updateSettings({localAI:{...settings.localAI,speechEngine:'whisper-cli',speechModelPath:model},floatingEnabled:true,voiceInteraction:{...settings.voiceInteraction,handsFreeEnabled:true,autoVoiceResponse:true}})
+    },join(homedir(),'.athena/models/whisper/ggml-small.bin'))
+    await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().includes('surface=floating'))?.showInactive())
+    await expect.poll(()=>control.evaluate(async()=>(await window.athena!.getSnapshot()).handsFreeState?.state),{timeout:45000}).toBe('standby')
+    const before=await control.evaluate(()=>window.athena!.getChat())
+    const say=async(text:string)=>{
+      const path=join(profile,'input.wav')
+      execFileSync('/usr/bin/say',['-v','Samantha','-r','155','--file-format=WAVE','--data-format=LEI16@16000','-o',path,text])
+      await floating.evaluate(wav=>window.syntheticMemoryInput.speak(wav),(await readFile(path)).toString('base64'))
+    }
+    const warm=process.env.ATHENA_VOICE_WORKFLOW_WARM==='1'
+    const request='Please open a new chat in Online AI Chat.'
+    await say(warm?'Hey Athena.':'Hey Athena, '+request)
+    await expect.poll(()=>floating.evaluate(()=>window.syntheticMemoryInput.started),{timeout:35000}).toBe(1)
+    if(warm){
+      if(engine==='realtime')await expect.poll(()=>floating.evaluate(()=>window.syntheticMemoryInput.timeline.some(v=>v.kind==='output_audio_buffer.stopped')),{timeout:12000}).toBe(true)
+      await say(request)
+    }
+    const waitStarted=performance.now()
+    await expect.poll(()=>control.evaluate(async()=>(await window.athena!.getChat()).sessions?.length),{timeout:25000}).toBe((before.sessions?.length??0)+1)
+    expect((await control.evaluate(()=>window.athena!.getChat())).sessionId).not.toBe(before.sessionId)
+    if(warm)console.info(engine,'ms from end of injected waveform to verified new session:',Math.round(performance.now()-waitStarted))
+    await expect.poll(()=>control.evaluate(async()=>(await window.athena!.liveVoice({action:'status'})).active),{timeout:45000}).toBe(false)
+    console.info(engine,'verified one chat creation through synthetic speech')
+  }finally{
+    try{
+      const floating=app.windows().find(w=>w.url().includes('surface=floating'))
+      console.info('Protocol events',await floating?.evaluate(()=>window.syntheticMemoryInput?.timeline.filter(v=>v.kind!=='playout').map(v=>v.kind).slice(-35)))
+      const rows=JSON.parse(await readFile(join(profile,'live-voice-usage.json'),'utf8'))
+      console.info(engine,'acceptance receipts',JSON.stringify(rows,(key,value)=>key==='request'?undefined:value))
+    }catch{/* Wake detection may fail before any session is created. */}
+    await app.close()
+    await rm(profile,{recursive:true,force:true})
+  }
+})
 test('signed floating voice remembers a spoken project across a transport loss, silence and an app restart',async()=>{
   test.skip(process.env.ATHENA_PAID_VOICE_MEMORY_TEST!=='authorized','Requires explicit authorization for a paid fictional speech test')
   test.setTimeout(420_000)
@@ -75,7 +72,7 @@ test('signed floating voice remembers a spoken project across a transport loss, 
   await mkdir(profile,{recursive:true})
   const binary=process.env.ATHENA_MEMORY_BINARY || resolve('release/mac-arm64/Athena.app/Contents/MacOS/Athena')
   const settings={floatingEnabled:false,randomActions:false,randomMovement:false,voiceEnabled:true,voiceMuted:false,webAccess:{webSearchEnabled:false,automaticStartup:false},
-    liveVoice:{...liveVoiceDefaults,cloudAllowed:true,fallback:false,maxSeconds:45,idleSeconds:10,monthlyUSD:0.18,historyDays:1}}
+    liveVoice:{...liveVoiceDefaults,engine:'live',cloudAllowed:true,fallback:false,maxSeconds:45,idleSeconds:10,monthlyUSD:0.18,historyDays:1}}
   let app:ElectronApplication|undefined
   let control!:Page,floating!:Page
   let passed=false
@@ -140,9 +137,11 @@ test('signed floating voice remembers a spoken project across a transport loss, 
     expect((await memory()).recent.filter(e=>e.role==='user' && /blue moon/i.test(e.text))).toHaveLength(1)
     console.info('Confirmed recall after idle shutdown and signed app restart', {idleSeconds:Math.floor((Date.now()-inactiveSince)/1000)})
     const beforeCount=await floating.evaluate(()=>window.syntheticMemoryInput.outputs)
+    const beforePlayout=await floating.evaluate(()=>window.syntheticMemoryInput.timeline.filter(e=>e.kind==='playout').length)
     const beforeInterrupt=await memory()
     await say('Please slowly count from one to thirty while I think about my project.')
     await expect.poll(()=>floating.evaluate(()=>window.syntheticMemoryInput.outputs),{timeout:9000,intervals:[100]}).toBeGreaterThan(beforeCount+1)
+    await expect.poll(()=>floating.evaluate(()=>window.syntheticMemoryInput.timeline.filter(e=>e.kind==='playout').length),{timeout:9000,intervals:[50]}).toBeGreaterThan(beforePlayout+1)
     await say('Wait, stop counting. What was my project name again?')
     await expectRecall(new Set(beforeInterrupt.recent.map(e=>e.id)))
     expect(await floating.evaluate(()=>window.syntheticMemoryInput.bargeIns)).toBeGreaterThan(0)
