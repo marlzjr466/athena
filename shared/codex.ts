@@ -20,7 +20,22 @@ export const nativeCodexThreadSchema = z.object({
   instructionSources: z.array(z.string()).optional(),
 })
 export type NativeCodexThread = z.infer<typeof nativeCodexThreadSchema>
-export const nativeCodexQuestionSchema = z.object({ requestId: z.string(), questions: z.array(z.object({ id: z.string(), question: z.string(), isSecret: z.boolean(), options: z.array(z.object({ label: z.string(), description: z.string() })).nullable() })) })
+export const questionAnswersSchema = z.record(z.string().max(200), z.object({ answers: z.array(z.string().max(12000)).max(100) }))
+export type QuestionAnswers = z.infer<typeof questionAnswersSchema>
+export const nativeCodexQuestionSchema = z.object({
+  requestId: z.string(), provider: z.enum(['Cursor','Copilot']).optional(),
+  threadId: z.string().optional(), turnId: z.string().optional(), itemId: z.string().optional(), isBlocking: z.boolean().optional(),
+  questions: z.array(z.object({
+    id: z.string(), question: z.string(), header: z.string().optional(), isSecret: z.boolean(), isOther: z.boolean().optional(),
+    allowMultiple: z.boolean().optional(), options: z.array(z.object({ value: z.string().optional(), label: z.string(), description: z.string() })).nullable(),
+  })),
+})
+export const questionRecordSchema = z.object({
+  request: nativeCodexQuestionSchema,
+  status: z.enum(['pending', 'submitted', 'answered', 'skipped', 'closed']),
+  answers: questionAnswersSchema.optional(), resolvedAt: z.number().optional(),
+})
+export type QuestionRecord = z.infer<typeof questionRecordSchema>
 export type NativeCodexQuestion = z.infer<typeof nativeCodexQuestionSchema>
 export interface CodexThreadSummary { id: string; title: string; cwd: string; model: string | null; updatedAt: number; status: string }
 
@@ -43,6 +58,10 @@ export interface CodexCLIStatus {
   checkedAt: number | null
   message: string
   plan?: string | null
+  phase?: 'checking' | 'ready' | 'runtime-unavailable' | 'sign-in-required' | 'account-unavailable' | 'models-unavailable'
+  modelCatalog?: 'verified' | 'stale' | 'unavailable'
+  failureCode?: string
+  revision?: number
 }
 
 export const emptyCodexCLIStatus = (): CodexCLIStatus => ({
@@ -53,6 +72,7 @@ export const emptyCodexCLIStatus = (): CodexCLIStatus => ({
   models: [],
   defaultModel: null,
   checkedAt: null,
-  message: 'Codex CLI has not been checked.',
+  phase: 'checking',
+  message: 'Checking the Codex runtime and restoring its sign-in…',
 })
 

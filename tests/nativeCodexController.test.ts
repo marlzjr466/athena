@@ -1,12 +1,94 @@
 // @vitest-environment node
 import { expect,it,vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { ChatController } from '../electron/main/ai/chatController'
-import type { AIProvider, StreamOptions } from '../electron/main/ai/AIProvider'
+import { ChatError, type AIProvider, type StreamOptions } from '../electron/main/ai/AIProvider'
 import type { AIChunk } from '../shared/chat'
 import { ConversationRepository } from '../electron/main/ai/conversationRepository'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { ThreadItemEntry } from '../electron/main/ai/codexProtocol/v2/ThreadItemEntry'
+import type { Turn } from '../electron/main/ai/codexProtocol/v2/Turn'
+
+it('keeps native activity between progress and final text when the turn completes', async () => {
+  const provider: AIProvider = { nativeCodex: true, testConnection: async () => true, async *streamMessage(_messages, options) {
+    yield { type: 'text', text: 'Reviewing', itemId: 'progress' }
+    yield { type: 'activity', id: 'command', tool: 'codex.commandExecution', label: 'npm test', status: 'running' }
+    yield { type: 'activity', id: 'command', tool: 'codex.commandExecution', label: 'npm test', status: 'complete' }
+    yield { type: 'text', text: 'Checking the tests.\n\n', itemId: 'progress', replace: true }
+    yield { type: 'text', text: 'Tests passed.\n\n', itemId: 'final' }
+    options?.nativeCodex?.finalText?.('Checking the tests.\n\nTests passed.')
+    yield { type: 'done' }
+  } }
+  const chat = new ChatController({ provider: async () => provider, nativeExecution: () => true,
+    prepareNative: async () => ({ cwd: '/fixture', writableRoots: [], context: { attachments: [], repositoryText: '', sources: [] } }), phase: () => {}, changed: () => {} })
+  try {
+    expect(chat.send({ text: 'Check the tests.' }).ok).toBe(true)
+    await vi.waitFor(() => expect(chat.current().messages.at(-1)?.status).toBe('complete'))
+    const reply = chat.current().messages.at(-1)
+    expect(reply?.content).toBe('Checking the tests.\n\nTests passed.')
+    expect(reply?.execution?.timeline?.filter(event => event.kind === 'text' || event.kind === 'activity')).toMatchObject([
+      { kind: 'text', text: 'Checking the tests.\n\n' },
+      { kind: 'activity', activityId: 'command' },
+      { kind: 'text', text: 'Tests passed.\n\n' },
+    ])
+  } finally { chat.dispose() }
+})
+
+it('restores old Codex turns from native item order and retains intact timeline IDs on refresh', async () => {
+  const turn = (id: string): Turn => ({ id, rootTurnId: null, items: [], itemsView: 'notLoaded', status: 'completed', error: null, startedAt: 1, completedAt: 4, durationMs: 3000 })
+  const entry = (item: ThreadItemEntry['item'], index: number, turnId = 'older'): ThreadItemEntry => ({ turnId, item, startedAtMs: index * 1000, completedAtMs: index * 1000 })
+  const text = (id: string, value: string): ThreadItemEntry['item'] => ({ type: 'agentMessage', id, text: value, phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null })
+  const items = [entry(text('progress', 'Checking the project.'), 1),
+    entry({ type: 'imageView', id: 'image', path: 'preview.png' }, 2), entry(text('final', 'The preview is ready.'), 3)]
+  const nativeHistory = vi.fn(async () => [{ turn: turn('recent'), items: [entry(text('one', 'Already saved.'), 1, 'recent')] }, { turn: turn('older'), items }])
+  const chat = new ChatController({ provider: async () => { throw new Error('History must not start a turn') }, nativeExecution: () => true, nativeHistory, phase: () => {}, changed: () => {} })
+  try {
+    const session = chat.current()
+    session.nativeCodex = { threadId: 'thread', cwd: '/fixture', account: 'fixture' }
+    session.messages = [
+      { id: randomUUID(), nativeTurnId: 'older', role: 'assistant', status: 'complete', createdAt: 1000, content: 'Checking the project.\n\nThe preview is ready.', execution: {
+        startedAt: 1000, updatedAt: 4000, status: 'complete', activities: [{ id: 'image', tool: 'codex.imageView', label: 'preview.png', startedAt: 2000, status: 'complete', summary: 'Saved receipt' }],
+      } },
+      { id: randomUUID(), nativeTurnId: 'recent', role: 'assistant', status: 'complete', createdAt: 1000, content: 'Already saved.', execution: {
+        startedAt: 1000, updatedAt: 1000, status: 'complete', activities: [], timeline: [{ id: 'saved-id', kind: 'text', createdAt: 1000, text: 'Already saved.' }],
+      } },
+    ]
+    await chat.refreshNativeHistory()
+    expect(session.messages[0].execution?.timeline).toMatchObject([
+      { kind: 'text', text: 'Checking the project.\n\n' }, { kind: 'activity', activityId: 'image' }, { kind: 'text', text: 'The preview is ready.\n\n' },
+    ])
+    expect(session.messages[0].execution?.activities).toMatchObject([{ id: 'image', summary: 'Saved receipt' }])
+    expect(session.messages[1].execution?.timeline).toMatchObject([{ id: 'saved-id', kind: 'text' }])
+  } finally { chat.dispose() }
+})
+
+it('returns an unsubmitted oversized native message to the composer for editing and retry', async () => {
+  const seen: string[][] = []
+  const provider: AIProvider = { nativeCodex: true, testConnection: async () => true, async *streamMessage(messages) {
+    const user = messages.findLast(message => message.role === 'user')!
+    seen.push((user.attachments ?? []).map(attachment => attachment.id))
+    if (seen.length === 1) throw new ChatError('This message is too large to send to Codex.', 'codex-input-size')
+    yield { type: 'done' }
+  } }
+  const chat = new ChatController({ provider: async () => provider, nativeExecution: () => true,
+    prepareNative: async () => ({ cwd: '/fixture', writableRoots: [], context: { attachments: [], sources: [], repositoryText: '' } }), phase: () => {}, changed: () => {} })
+  try {
+    const id = chat.current().id
+    const image = { id: randomUUID(), name: 'chart.png', size: 100, characters: 0, kind: 'image' as const, mime: 'image/png' }
+    const paste = { id: randomUUID(), name: 'Pasted.md', size: 100, characters: 100, kind: 'text' as const, mime: 'text/plain', origin: 'paste' as const }
+    chat.addAttachments(id, [image, paste])
+    expect(chat.send({ text: 'Inspect these attachments.' }).ok).toBe(true)
+    await vi.waitFor(() => expect(chat.snapshot().draft).toBe('Inspect these attachments.'))
+    expect(chat.snapshot()).toMatchObject({ attachments: [image, paste], messages: [], error: expect.stringContaining('too large') })
+    chat.current().attachments = [paste]
+    expect(chat.send({ text: 'Read the notes only.' }).ok).toBe(true)
+    await vi.waitFor(() => expect(chat.current().messages.at(-1)?.status).toBe('complete'))
+    expect(chat.current().messages.filter(message => message.role === 'user')).toHaveLength(1)
+    expect(seen).toEqual([[image.id, paste.id], [paste.id]])
+  } finally { chat.dispose() }
+})
 
 it('resumes an interrupted native task as new input on its existing thread with the newly selected model',async()=>{
   const calls:Array<{ids:string[];model:string;thread?:string;finish():void}>=[]
@@ -129,4 +211,67 @@ it('freezes native access at submission, preserves active approvals, and isolate
       expect(restored.getSession(second)!.config.codexFullAccessConfirmed).toBeUndefined()
     }finally{restored.dispose()}
   }finally{prepare();calls.forEach(c=>c.finish());chat.dispose()}
+})
+
+it('queues a follow-up on a provider without steering and delivers it once in its original chat', async () => {
+  const prompts: string[] = []
+  let finish!: () => void
+  const wait = new Promise<void>(resolve => { finish = resolve })
+  const provider: AIProvider = {testConnection:async () => true, async *streamMessage(messages) {
+    prompts.push(messages.findLast(m => m.role === 'user')!.content)
+    if (prompts.length === 1) await wait
+    yield {type:'text',text:'Done'}
+    yield {type:'done'}
+  }}
+  const chat = new ChatController({provider:async () => provider,phase:() => {},changed:() => {}})
+  try {
+    const id = chat.current().id
+    chat.send({text:'First request'})
+    await vi.waitFor(() => expect(prompts).toHaveLength(1))
+    const reply = chat.current().messages.at(-1)!
+    const command = {action:'turn-input' as const,id,executionId:reply.id,inputId:randomUUID(),text:'Follow-up for the original chat'}
+    expect(await chat.turnInput(command)).toEqual({ok:true})
+    expect((await chat.turnInput(command)).ok).toBe(true)
+    expect(reply.execution?.timeline?.filter(event => event.delivery === 'queued')).toHaveLength(1)
+    chat.command({action:'create'})
+    finish()
+    await vi.waitFor(() => expect(prompts).toEqual(['First request',command.text]))
+    expect(chat.current().messages).toHaveLength(0)
+    expect(reply.execution?.timeline?.filter(event => event.delivery === 'continued')).toHaveLength(1)
+    expect((await chat.turnInput({...command,inputId:randomUUID()})).ok).toBe(false)
+  } finally { finish(); chat.dispose() }
+})
+
+it('validates each native question and stores acknowledgment with secret answers masked', async () => {
+  let host!: NonNullable<StreamOptions['nativeCodex']>
+  const received = vi.fn()
+  const provider: AIProvider = { nativeCodex:true,testConnection:async () => true,async *streamMessage(_messages,options) {
+    host = options!.nativeCodex!
+    const answers = await host.requestUserInput({
+      requestId:'request',threadId:'thread',turnId:'turn',itemId:'item',isBlocking:true,questions:[
+        {id:'format',question:'Which format?',isSecret:false,isOther:false,options:[{label:'Compact',description:''}]},
+        {id:'secret',question:'What is the private value?',isSecret:true,options:null},
+      ],
+    },options!.signal!)
+    received(answers)
+    host.questionResolved!('thread','request')
+    yield {type:'done'}
+  }}
+  const chat = new ChatController({provider:async () => provider,nativeExecution:() => true,
+    prepareNative:async () => ({cwd:'/fixture',writableRoots:[],context:{attachments:[],repositoryText:'',sources:[]}}),changed:() => {},phase:() => {}})
+  try {
+    chat.send({text:'Ask for my preferences'})
+    const session = chat.current(), reply = session.messages.at(-1)!
+    await vi.waitFor(() => expect(reply.nativeCodexQuestion).toBeDefined())
+    const event = reply.execution!.timeline!.find(e => e.question)!
+    const answer = {action:'codex-answer',id:session.id,eventId:event.id,requestId:'request',answers:{format:{answers:['Compact']},secret:{answers:['private-example']}}}
+    expect(chat.command({...answer,answers:{format:{answers:['Invalid']}}}).ok).toBe(false)
+    expect(chat.command(answer).ok).toBe(true)
+    expect(event.question?.status).toBe('submitted')
+    expect(chat.command(answer).ok).toBe(false)
+    await vi.waitFor(() => expect(reply.status).toBe('complete'))
+    expect(received).toHaveBeenCalledExactlyOnceWith(answer.answers)
+    expect(event.question).toMatchObject({status:'answered',answers:{format:{answers:['Compact']},secret:{answers:['••••']}}})
+    expect(JSON.stringify(chat.snapshot())).not.toContain('private-example')
+  } finally { chat.dispose() }
 })

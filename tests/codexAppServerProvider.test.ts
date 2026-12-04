@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AIChunk, ChatMessage } from '../shared/chat'
 import type { NativeCodexThread } from '../shared/codex'
 import type { StreamOptions } from '../electron/main/ai/AIProvider'
-import { CodexAppServerProvider, nativeCodexPolicy, nativeItemActivity } from '../electron/main/ai/CodexAppServerProvider'
-import type { CodexCLIService, RpcReply } from '../electron/main/ai/codexCLIService'
+import { CodexAppServerProvider, nativeCodexPolicy, nativeItemActivity, preflightCodexTurn } from '../electron/main/ai/CodexAppServerProvider'
+import { codexRequest, type CodexCLIService, type RpcReply } from '../electron/main/ai/codexCLIService'
+import type { TurnStartParams } from '../electron/main/ai/codexProtocol/v2/TurnStartParams'
 const messages:ChatMessage[]=[{id:'u1',role:'user',content:'Inspect the fixture.',status:'complete',createdAt:1}]
 function fixture(state?:NativeCodexThread){
   const listeners=new Set<(e:RpcReply)=>void>(),requests=new Set<(e:RpcReply)=>void>()
@@ -25,6 +26,27 @@ function fixture(state?:NativeCodexThread){
   return {provider,options,collect,emit,rpc,service,connection,persist,requests,abort,requestUserInput}
 }
 describe('native Codex execution ownership',()=>{
+  it('sends mixed attachments in order using saved image references and complete prompt text', async () => {
+    const f = fixture()
+    const notes = 'Keep every line intact.\n'.repeat(3000)
+    f.options.context = { repositoryText: '', sources: [], attachments: [
+      { id: 'a', kind: 'image', name: 'first.jpg', localImagePath: '/fixture/a.bin', data: '', byteSize: 5_000_000 },
+      { id: 'b', kind: 'text', name: 'notes.md', data: notes },
+      { id: 'c', kind: 'image', name: 'last.webp', localImagePath: '/fixture/c.bin', data: '', byteSize: 5_000_000 },
+    ] }
+    await f.collect()
+    expect(f.rpc.request.mock.calls.find(([method]) => method === 'turn/start')?.[1]).toMatchObject({ input: [
+      { type: 'text', text: messages[0].content }, { type: 'text', text: 'Attached image: first.jpg' }, { type: 'localImage', path: '/fixture/a.bin' },
+      { type: 'text', text: `Attached file: notes.md\n${notes}` }, { type: 'text', text: 'Attached image: last.webp' }, { type: 'localImage', path: '/fixture/c.bin' },
+    ] })
+  })
+
+  it('accounts for multibyte text, escaping, input separators and the JSON-RPC envelope', () => {
+    const params: TurnStartParams = { threadId: 'fixture', input: [{ type: 'text', text: '🧪\n"\\é', text_elements: [] }, { type: 'localImage', path: '/fixture/画像.png' }] }
+    const bytes = Buffer.byteLength(JSON.stringify(codexRequest(Number.MAX_SAFE_INTEGER, 'turn/start', params)))
+    expect(() => preflightCodexTurn(params, {}, 'fixture', bytes)).not.toThrow()
+    expect(() => preflightCodexTurn(params, {}, 'fixture', bytes - 1)).toThrow('This message is too large to send to Codex')
+  })
   it('applies an authorized policy change to a loaded thread and verifies it after turn/start',async()=>{
     const previous=nativeCodexPolicy('ask',['/fixture'])
     const f=fixture({threadId:'thread-1',account:'fixture:fixture@example.com',cwd:'/fixture',model:'gpt-6-astra',sandbox:JSON.stringify(previous.sandboxPolicy),approvalPolicy:JSON.stringify(previous.approvalPolicy)})
@@ -247,6 +269,31 @@ describe('native Codex execution ownership',()=>{
     expect(nativeCodexPolicy('ask',[])).toMatchObject({sandbox:'workspace-write',approvalPolicy:'on-request'})
     expect(nativeCodexPolicy('full-access',[]).sandboxPolicy).toMatchObject({type:'dangerFullAccess'})
     expect(nativeItemActivity({type:'fileChange',id:'f',status:'completed',changes:[{path:'/fixture/a',diff:'+a',kind:{type:'add'}}]},true)?.changes?.[0]).toMatchObject({status:'applied',revertible:false})
+  })
+  it('keeps the action categories and original command for a compound shell operation', () => {
+    const command = 'cat docs/a.md && rg search src && cat docs/b.md && npm test'
+    const activity = nativeItemActivity({ type: 'commandExecution', id: 'cmd', command, cwd: '/fixture', source: 'agent', status: 'completed',
+      pluginId: null, scriptPath: null, processId: null, aggregatedOutput: 'fixture', exitCode: 0, durationMs: 200,
+      commandActions: [
+        { type: 'read', command: 'cat docs/a.md', name: 'a.md', path: '/fixture/docs/a.md' },
+        { type: 'search', command: 'rg search src', query: 'search', path: 'src' },
+        { type: 'read', command: 'cat docs/b.md', name: 'b.md', path: '/fixture/docs/b.md' },
+        { type: 'unknown', command: 'npm test' },
+      ] }, true)
+    expect(activity).toMatchObject({ label: command, commandActions: ['read', 'search', 'unknown'], fullOutput: 'fixture' })
+  })
+  it('correlates duplicate context compaction notifications in either event order', async () => {
+    const f = fixture(), run = f.collect()
+    await vi.waitFor(() => expect(f.persist.mock.calls.some(([state]) => state.turnId === 'turn-1')).toBe(true))
+    const params = { threadId: 'thread-1', turnId: 'turn-1' }
+    f.emit({ method: 'thread/compacted', params })
+    f.emit({ method: 'item/completed', params: { ...params, item: { type: 'contextCompaction', id: 'first' } } })
+    f.emit({ method: 'item/started', params: { ...params, item: { type: 'contextCompaction', id: 'second' } } })
+    f.emit({ method: 'thread/compacted', params })
+    f.emit({ method: 'item/completed', params: { ...params, item: { type: 'contextCompaction', id: 'second' } } })
+    const records = (await run).flatMap(chunk => chunk.type === 'activity' && chunk.tool === 'codex.contextCompaction' ? [chunk.id] : [])
+    expect(records).toHaveLength(4)
+    expect(new Set(records).size).toBe(2)
   })
 })
 

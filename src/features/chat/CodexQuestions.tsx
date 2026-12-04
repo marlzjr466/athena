@@ -1,18 +1,55 @@
-import { useState } from 'react'
-import type { NativeCodexQuestion } from '../../../shared/codex'
+import { useId, useRef, useState } from 'react'
+import { ArrowUp, MessageCircle } from 'lucide-react'
+import type { QuestionRecord } from '../../../shared/codex'
 import { desktop } from '../../services/desktop'
 
-export function CodexQuestions({request,sessionId}:{request:NativeCodexQuestion;sessionId:string}) {
-  const [answers,setAnswers]=useState<Record<string,string>>({}),[pending,setPending]=useState(false),[error,setError]=useState('')
-  return <form className="chat-choices" aria-label="Codex questions" onSubmit={event=>{
-    event.preventDefault();setPending(true)
-    void desktop.chatSession({action:'codex-answer',id:sessionId,requestId:request.requestId,answers:Object.fromEntries(request.questions.map(q=>[q.id,{answers:[answers[q.id] ?? '']}]))})
-      .then(r=>{if(!r.ok)setError(r.message ?? 'Could not deliver answer.')}).catch(()=>setError('Could not deliver answer.')).finally(()=>setPending(false))
-  }}>
-    {request.questions.map(q=><fieldset key={q.id}><legend>{q.question}</legend>
-      {q.options?.map(o=><label key={o.label} title={o.description}><input type="radio" name={q.id} checked={answers[q.id]===o.label} onChange={()=>setAnswers(a=>({...a,[q.id]:o.label}))}/>{o.label}</label>)}
-      <input className="settings-input" aria-label={`Answer: ${q.question}`} type={q.isSecret?'password':'text'} autoComplete="off" value={answers[q.id] ?? ''} onChange={e=>setAnswers(a=>({...a,[q.id]:e.target.value}))}/>
+export function CodexQuestions({ record, sessionId, eventId, active, submit = desktop.chatSession }: {
+  record: QuestionRecord; sessionId: string; eventId: string; active: boolean; submit?: typeof desktop.chatSession
+}) {
+  const { request, status } = record
+  const prefix = useId()
+  const [selected, setSelected] = useState<Record<string,string[]>>({})
+  const [custom, setCustom] = useState<Record<string,string>>({})
+  const [other, setOther] = useState<Record<string,boolean>>({})
+  const [error, setError] = useState('')
+  const locked = useRef(false)
+  const [sending, setSending] = useState(false)
+  const editable = active && status === 'pending'
+  const answers = Object.fromEntries(request.questions.map(q => [q.id, {answers:
+    !q.options?.length || other[q.id] ? [custom[q.id]?.trim() ?? ''] : selected[q.id] ?? []}]))
+  async function send(skip = false) {
+    if (!editable || locked.current) return
+    locked.current = true
+    setSending(true); setError('')
+    try {
+      const result = await submit({action:'codex-answer',id:sessionId,eventId,requestId:request.requestId,answers:skip ? {} : answers})
+      if (result.ok) return
+      setError(result.message ?? 'Could not deliver your answer.')
+    } catch { setError('Could not deliver your answer.') }
+    locked.current = false
+    setSending(false)
+  }
+  return <form className="chat-choices native-question" aria-label={(request.provider ?? 'Codex') + ' questions'} onSubmit={event => {event.preventDefault(); void send()}}>
+    {request.questions.map(q => <fieldset key={q.id} disabled={!editable || sending}><legend>{q.question}</legend>
+      {editable ? <>
+        {q.options?.map(option => {
+          const value = option.value ?? option.label
+          return <label key={value} className="chat-choice" title={option.description}>
+            <input type={q.allowMultiple ? 'checkbox' : 'radio'} name={prefix + q.id} checked={!other[q.id] && (selected[q.id]?.includes(value) ?? false)}
+              onChange={event => {
+                const checked = event.target.checked
+                setOther(prev => ({...prev,[q.id]:false}))
+                setSelected(prev => ({...prev,[q.id]:q.allowMultiple ? checked ? [...(prev[q.id] ?? []),value] : (prev[q.id] ?? []).filter(v => v !== value) : [value]}))
+              }}/><span>{option.label}</span>
+          </label>
+        })}
+        {!!q.options?.length && q.isOther && <label className="chat-choice"><input type="radio" name={prefix + q.id} checked={!!other[q.id]} onChange={() => setOther(prev => ({...prev,[q.id]:true}))}/>Other</label>}
+        {(!q.options?.length || other[q.id]) && <input className="settings-input" aria-label={'Answer: ' + q.question} type={q.isSecret ? 'password':'text'} autoComplete="off" maxLength={12000} value={custom[q.id] ?? ''} onChange={e => setCustom({...custom,[q.id]:e.target.value})}/>}
+      </> : <p>{record.answers?.[q.id]?.answers.map(value => q.options?.find(o => (o.value ?? o.label) === value)?.label ?? value).join(', ')}</p>}
     </fieldset>)}
-    {error&&<p role="alert">{error}</p>}<button className="button secondary" disabled={pending || request.questions.some(q=>!answers[q.id]?.trim())}>Send answer to Codex</button>
+    {error && <p role="alert">{error}</p>}
+    {editable && <><button type="submit" className="button primary question-submit" disabled={sending || Object.values(answers).some(a => !a.answers.some(v => v.trim()))}>Submit answer <ArrowUp size={15}/></button>
+      {request.provider === 'Cursor' && <button type="button" className="chat-action" disabled={sending} onClick={() => void send(true)}>Skip</button>}</>}
+    <div className="question-status" role="status"><MessageCircle size={14}/>{status === 'pending' ? 'Waiting for your answer' : status === 'submitted' ? 'Awaiting acknowledgment' : status === 'answered' ? 'Answered' : status === 'skipped' ? 'Skipped' : 'Question closed'}</div>
   </form>
 }

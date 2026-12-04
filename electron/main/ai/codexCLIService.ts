@@ -1,11 +1,13 @@
 import { execFile as nodeExecFile, spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { access, chmod, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { modelIdSchema } from '../../../shared/ai'
 import type { CodexCLIModel, CodexCLIStatus } from '../../../shared/codex'
+import { emptyCodexCLIStatus } from '../../../shared/codex'
+import type { GetAccountResponse } from './codexProtocol/v2/GetAccountResponse'
 import type { ReasoningEffort } from '../../../shared/conversations'
 import { log } from '../logger'
 
@@ -50,18 +52,28 @@ export class CodexAppServerError extends Error {
 /** User-input callbacks require the documented experimental opt-in. Tools remain Codex-owned. */
 export const codexAppServerCapabilities = { experimentalApi: true, requestAttestation: false } as const
 
+// The stdio schema has no negotiated byte limit. Leave room to read older turns
+// that stored inline images, while bounding memory for any single frame.
+export const CODEX_FRAME_BYTES = 96 * 1024 * 1024
+export function codexRequest(id: number, method: string, params: unknown) {
+  return { jsonrpc: '2.0', id, method, params }
+}
+
 /** Small JSON-RPC transport for the official Codex app-server stdio protocol. */
 export class CodexAppServerProcess {
   private readonly pending = new Map<RpcId, Pending>()
   private readonly notificationListeners = new Set<(message: RpcReply) => void>()
   private readonly requestListeners = new Set<(message: RpcReply) => void>()
   private sequence = 0
-  private buffer = ''
+  private fragments: Buffer[] = []
+  private frameBytes = 0
+  private prefix = Buffer.alloc(0)
+  private suffix = Buffer.alloc(0)
   private closed = false
 
-  constructor(private readonly child: ChildProcessWithoutNullStreams) {
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => this.consume(chunk))
+  constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly version = 'unknown', private readonly frameLimit = CODEX_FRAME_BYTES) {
+    child.stdout.on('data', (chunk: Buffer) => this.consume(chunk))
+    child.stdin.on('error', () => this.failAll(new CodexAppServerError('Could not communicate with Codex app-server.')))
     child.stderr.on('data', () => { /* Provider diagnostics may include user paths; never forward raw stderr. */ })
     child.on('error', () => this.failAll(new CodexAppServerError('Codex app-server could not be started. Verify the CLI installation in Settings → AI.')))
     child.on('exit', (code, signal) => {
@@ -79,16 +91,29 @@ export class CodexAppServerProcess {
   request(method: string, params: unknown, timeoutMs = 20_000): Promise<unknown> {
     if (this.closed || !this.child.stdin.writable) return Promise.reject(new CodexAppServerError('Codex app-server is no longer available.'))
     const id = ++this.sequence
+    const line = JSON.stringify(codexRequest(id, method, params))
+    const bytes = Buffer.byteLength(line)
+    if (bytes > this.frameLimit) {
+      log('codex.protocol_oversized', { version: this.version, direction: 'outgoing', method, bytes, limit: this.frameLimit, stage: 'before-write', recovery: 'not-submitted' })
+      return Promise.reject(new CodexAppServerError(`${method} exceeds Athena’s Codex transport limit (${bytes} bytes, limit ${this.frameLimit}). Split the request or reduce attachments.`, 'request-too-large'))
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new CodexAppServerError(`Codex app-server timed out during ${method}.`)) }, timeoutMs)
       this.pending.set(id, { method, resolve, reject, timer })
-      this.write({ jsonrpc: '2.0', id, method, params })
+      this.writeLine(line)
     })
   }
 
   notify(method: string, params: unknown = {}): void { this.write({ jsonrpc: '2.0', method, params }) }
 
-  respond(id: RpcId, result: unknown): void { this.write({ jsonrpc: '2.0', id, result }) }
+  respond(id: RpcId, result: unknown): void {
+    const line = JSON.stringify({ jsonrpc: '2.0', id, result })
+    const bytes = Buffer.byteLength(line)
+    if (bytes > this.frameLimit) {
+      log('codex.protocol_oversized', { version: this.version, direction: 'outgoing', method: 'server-request-reply', bytes, limit: this.frameLimit, stage: 'before-write', recovery: 'tool-result-rejected' })
+      this.rejectRequest(id, 'This tool result exceeds Athena’s Codex transport limit. Request a smaller result and verify state before trying another action.')
+    } else this.writeLine(line)
+  }
   rejectRequest(id: RpcId, message: string): void { this.write({ jsonrpc: '2.0', id, error: { code: -32000, message } }) }
 
   async close(): Promise<void> {
@@ -103,18 +128,32 @@ export class CodexAppServerProcess {
   }
 
   private write(message: unknown): void {
-    try { this.child.stdin.write(`${JSON.stringify(message)}\n`) }
+    this.writeLine(JSON.stringify(message))
+  }
+
+  private writeLine(line: string): void {
+    try { this.child.stdin.write(`${line}\n`) }
     catch { this.failAll(new CodexAppServerError('Could not communicate with Codex app-server.')) }
   }
 
-  private consume(chunk: string): void {
-    this.buffer += chunk
-    if (this.buffer.length > 8_000_000) { this.buffer = ''; this.failAll(new CodexAppServerError('Codex app-server emitted an oversized protocol message.')); this.child.kill('SIGTERM'); return }
-    for (;;) {
-      const newline = this.buffer.indexOf('\n')
+  private consume(chunk: Buffer): void {
+    for (let offset = 0; offset < chunk.length;) {
+      const newline = chunk.indexOf(10, offset)
+      const part = chunk.subarray(offset, newline < 0 ? chunk.length : newline)
+      if (this.prefix.length < 4096) this.prefix = Buffer.concat([this.prefix, part.subarray(0, 4096 - this.prefix.length)])
+      this.frameBytes += part.length
+      if (this.frameBytes <= this.frameLimit && part.length) this.fragments.push(part)
+      else {
+        this.fragments = []
+        this.suffix = Buffer.concat([this.suffix, part.subarray(-4096)]).subarray(-4096)
+      }
       if (newline < 0) return
-      const line = this.buffer.slice(0, newline).trim()
-      this.buffer = this.buffer.slice(newline + 1)
+      const bytes = this.frameBytes
+      const line = bytes <= this.frameLimit ? Buffer.concat(this.fragments, bytes).toString('utf8').trim() : undefined
+      const prefix = this.prefix, suffix = this.suffix
+      this.frameBytes = 0; this.fragments = []; this.prefix = Buffer.alloc(0); this.suffix = Buffer.alloc(0)
+      offset = newline + 1
+      if (line === undefined) { this.oversized(bytes, prefix.toString('utf8'), suffix.toString('utf8')); continue }
       if (!line) continue
       let message: RpcReply
       try { message = JSON.parse(line) as RpcReply }
@@ -133,6 +172,23 @@ export class CodexAppServerProcess {
         for (const listener of this.notificationListeners) listener(message)
       }
     }
+  }
+
+  private oversized(bytes: number, prefix: string, suffix: string): void {
+    // Only inspect the framing metadata. The discarded body is never parsed or logged.
+    const envelope = /^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?(?:"id"\s*:\s*(\d+|"[\w:.-]{1,100}")\s*,\s*)?(?:"method"\s*:\s*"([\w/.-]{1,120})")?/.exec(prefix)
+    const id = envelope?.[1] === undefined ? undefined : JSON.parse(envelope[1]) as RpcId
+    const pending = id === undefined || envelope?.[2] ? undefined : this.pending.get(id)
+    const method = envelope?.[2] ?? pending?.method ?? 'unknown'
+    const ids = `${prefix}\n${suffix}`
+    const threadId = /"threadId"\s*:\s*"([\da-f-]{36})"/.exec(ids)?.[1]
+    const turnId = /"turnId"\s*:\s*"([\da-f-]{36})"/.exec(ids)?.[1]
+    log('codex.protocol_oversized', { version: this.version, direction: 'incoming', method, bytes, limit: this.frameLimit, stage: pending ? 'rpc-reply' : 'server-event', recovery: 'stream-retained', ...(turnId ? { turnId } : {}) })
+    const error = new CodexAppServerError(`Codex sent a ${bytes.toLocaleString('en-US')}-byte ${method} message that exceeds Athena’s ${this.frameLimit.toLocaleString('en-US')}-byte transport limit. Your native history was kept. Check it before retrying.`, 'response-too-large')
+    if (pending && id !== undefined) {
+      this.pending.delete(id); clearTimeout(pending.timer); pending.reject(error)
+    } else if (id !== undefined && envelope?.[2]) this.rejectRequest(id, 'The server request exceeds Athena’s Codex transport limit.')
+    else for (const listener of this.notificationListeners) listener({ method: 'server/oversized', params: { method, threadId, turnId, message: error.message } })
   }
 
   private failAll(error: Error): void {
@@ -177,11 +233,17 @@ export function normalizeCodexModel(value: unknown): CodexCLIModel | null {
   }
 }
 
-function environmentForCodex(): NodeJS.ProcessEnv {
-  const environment = { ...process.env }
+function codexPathDirectories(path: string | undefined, executable?: string): string[] {
+  const conventional = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local', 'bin'), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+  return [...new Set([...(executable ? [dirname(executable)] : []), ...(path ?? '').split(delimiter).filter(isAbsolute), ...conventional])]
+}
+
+export function environmentForCodex(executable: string, parent = process.env): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = { ...parent, PATH: codexPathDirectories(parent.PATH, executable).join(delimiter) }
   // The Codex CLI must use its own saved ChatGPT sign-in. Prevent an inherited
   // OpenAI API key/base URL from silently turning this into API billing.
   for (const key of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID']) delete environment[key]
+  if (environment.CODEX_HOME && !isAbsolute(environment.CODEX_HOME)) environment.CODEX_HOME = resolve(environment.CODEX_HOME)
   return environment
 }
 
@@ -191,17 +253,45 @@ export function codexLoginUsesChatGPT(stdout: unknown, stderr: unknown): boolean
 }
 
 function candidatePaths(): string[] {
-  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  const pathDirs = codexPathDirectories(process.env.PATH)
   return [...new Set([
     '/opt/homebrew/bin/codex', '/usr/local/bin/codex', '/usr/bin/codex',
     ...pathDirs.flatMap(directory => process.platform === 'win32' ? [join(directory, 'codex.exe'), join(directory, 'codex')] : [join(directory, 'codex')]),
   ])]
 }
 
+const minimumVersion = [0, 171, 0]
+export function codexVersion(stdout: unknown, stderr: unknown): string {
+  const version = /^\s*codex-cli\s+(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\s*$/im.exec(`${stdout ?? ''}\n${stderr ?? ''}`)?.[1]
+  if (!version) throw new CodexAppServerError('The Codex executable ran but did not report a valid Codex CLI version.', 'invalid-version')
+  const actual = version.split(/[.+-]/).slice(0, 3).map(Number)
+  const difference = actual.map((part, index) => part - minimumVersion[index]).find(value => value !== 0) ?? 0
+  if (difference < 0) throw new CodexAppServerError(`Codex CLI ${version} is unsupported. Update to ${minimumVersion.join('.')} or later for Athena’s App Server integration.`, 'unsupported-version')
+  return version
+}
+
+export function codexProbeError(error: unknown): CodexAppServerError {
+  const e = error as { code?: string | number; killed?: boolean; signal?: string; stdout?: unknown; stderr?: unknown }
+  const missingInterpreter = /(?:^|\n)env: [\w.-]+: (?:No such file or directory|not found)/i.test(String(e?.stderr ?? ''))
+  const diagnostic = { stage: 'version-probe', exitCode: typeof e?.code === 'number' ? e.code : undefined, code: typeof e?.code === 'string' && /^[A-Z0-9_]+$/.test(e.code) ? e.code : undefined,
+    signal: e?.signal && /^SIG[A-Z0-9]+$/.test(e.signal) ? e.signal : undefined, stdoutBytes: Buffer.byteLength(String(e?.stdout ?? '')), stderrBytes: Buffer.byteLength(String(e?.stderr ?? '')), missingInterpreter }
+  log('codex.runtime_probe_failed', { stage: diagnostic.stage, exitCode: diagnostic.exitCode ?? -1, code: diagnostic.code ?? '', signal: diagnostic.signal ?? '', stdoutBytes: diagnostic.stdoutBytes, stderrBytes: diagnostic.stderrBytes, missingInterpreter })
+  if (missingInterpreter || e?.code === 'ENOENT') return new CodexAppServerError('Codex CLI could not find its executable or launcher interpreter. For the npm installation, install Node.js next to Codex or use the official native CLI.', missingInterpreter ? 'missing-interpreter' : 'executable-start-failed')
+  if (e?.killed || e?.code === 'ETIMEDOUT') return new CodexAppServerError('The Codex CLI version probe timed out. Refresh Codex status to try again.', 'probe-timeout')
+  return new CodexAppServerError(`Codex CLI could not start${diagnostic.exitCode !== undefined ? ` (exit ${diagnostic.exitCode})` : diagnostic.signal ? ` (${diagnostic.signal})` : ''}. Check the CLI installation and refresh.`, 'executable-start-failed')
+}
+
 export class CodexCLIService {
   private cached?: { expiresAt: number; status: CodexCLIStatus }
-  private executable?: string
   private shared?: Promise<CodexAppServerSession>
+  private checking?: Promise<CodexCLIStatus>
+  private closing?: Promise<void>
+  private epoch = 0
+  private shutdownEpoch = 0
+  private revision = 0
+  private readonly listeners = new Set<(status: CodexCLIStatus) => void>()
+  private readonly verified = new WeakMap<CodexAppServerSession, Extract<NonNullable<GetAccountResponse['account']>, {type:'chatgpt'}>>()
+  private catalog?: { key: string; models: CodexCLIModel[] }
   private readonly activeThreads = new Set<string>()
   private readonly listedThreads = new Map<string, string>()
   claimThread(id: string): () => void {
@@ -210,19 +300,37 @@ export class CodexCLIService {
     return () => this.activeThreads.delete(id)
   }
   async connection(): Promise<CodexAppServerSession> {
+    if (this.closing) await this.closing
     if (!this.shared) {
-      const pending = this.openSession(true)
+      const pending = this.openSession()
       this.shared = pending
       pending.then(session => session.rpc.onNotification(event => {
-        if (event.method === 'server/closed' && this.shared === pending) { this.shared = undefined; this.cached = undefined; void session.close() }
-        if (event.method === 'account/updated' || event.method === 'account/login/completed') this.cached = undefined
+        if (this.shared !== pending) return
+        if (event.method === 'server/closed') {
+          const recheck = Boolean(this.cached) && !this.checking
+          this.shared = undefined
+          this.invalidate()
+          void session.close()
+          if (recheck) void this.status(true)
+        }
+        if (event.method === 'account/updated' || event.method === 'account/login/completed') {
+          this.verified.delete(session)
+          session.models = []
+          this.listedThreads.clear()
+          this.invalidate()
+          void this.status(true)
+        }
       }), () => { if (this.shared === pending) this.shared = undefined })
     }
     return this.shared
   }
   async shutdown(): Promise<void> {
+    if (this.closing) return this.closing
+    this.shutdownEpoch++
+    this.invalidate()
     const pending = this.shared; this.shared = undefined
-    await pending?.then(session => session.close(), () => {})
+    this.closing = (pending ?? Promise.resolve(undefined)).then(session => session?.close()).catch(() => {}).finally(() => { this.closing = undefined })
+    await this.closing
   }
   async login(): Promise<{ url: string }> {
     if (this.activeThreads.size) throw new CodexAppServerError('Finish or stop active Codex turns before changing accounts.')
@@ -234,12 +342,10 @@ export class CodexCLIService {
     return { url: url.href }
   }
   async account(session: CodexAppServerSession) {
-    const result = await session.rpc.request('account/read', { refreshToken: true }) as import('./codexProtocol/v2/GetAccountResponse').GetAccountResponse
-    if (result.account?.type !== 'chatgpt' || !result.account.email) throw new CodexAppServerError('Sign in to Codex with ChatGPT in Settings → AI. API-key billing is not used for subscription conversations.')
-    session.accountEmail = result.account.email
-    session.accountId = result.userId
-    session.plan = result.account.planType
-    return result.account
+    const status = await this.status()
+    const verified = this.verified.get(session)
+    if (!verified || session.rpc.isClosed || !status.authenticated || status.identity !== verified.email) throw new CodexAppServerError(status.message, status.failureCode)
+    return verified
   }
   async listThreads(cursor?: string) {
     const session = await this.connection(); await this.account(session)
@@ -283,66 +389,143 @@ export class CodexCLIService {
   }
   async turns(threadId: string) {
     const session = await this.connection()
-    return session.rpc.request('thread/turns/list', { threadId, limit: 100, sortDirection: 'desc' }) as Promise<import('./codexProtocol/v2/ThreadTurnsListResponse').ThreadTurnsListResponse>
+    return session.rpc.request('thread/turns/list', { threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded' }) as Promise<import('./codexProtocol/v2/ThreadTurnsListResponse').ThreadTurnsListResponse>
   }
   async items(threadId: string, turnId: string) {
     const session = await this.connection()
     const items: import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[] = []
     let cursor: string | null = null
+    let limit = 100
     do {
-      const page: import('./codexProtocol/v2/ThreadItemsListResponse').ThreadItemsListResponse = await session.rpc.request('thread/items/list', { threadId, turnId, limit: 100, ...(cursor ? {cursor} : {}) }) as import('./codexProtocol/v2/ThreadItemsListResponse').ThreadItemsListResponse
-      items.push(...page.data); cursor = page.nextCursor
-    } while (cursor)
+      try {
+        const page = await session.rpc.request('thread/items/list', { threadId, turnId, limit, sortDirection: 'asc', ...(cursor ? {cursor} : {}) }) as import('./codexProtocol/v2/ThreadItemsListResponse').ThreadItemsListResponse
+        for (const entry of page.data) {
+          // Athena's history views use the text and client receipt. Images in
+          // Athena messages come from attachment storage, not legacy data URLs.
+          if (entry.item.type === 'userMessage') entry.item.content = entry.item.content.filter(input => input.type !== 'image' || !('url' in input) || !input.url.startsWith('data:'))
+          items.push(entry)
+        }
+        cursor = page.nextCursor
+      } catch (error) {
+        // Retrying a read-only page with fewer items cannot replay a turn.
+        if (!(error instanceof CodexAppServerError) || error.code !== 'response-too-large' || limit === 1) throw error
+        limit = Math.max(1, Math.floor(limit / 4))
+        continue
+      }
+      if (!cursor) break
+    } while (true)
     return items
   }
-  constructor(private readonly appVersion = '0.1.0', private readonly voiceWorkspace?:string, private readonly spawn = nodeSpawn, private readonly command = execFile) {}
+  constructor(private readonly appVersion = '0.1.0', private readonly voiceWorkspace?:string, private readonly spawn = nodeSpawn, private readonly command = execFile, private readonly candidates = candidatePaths) {}
 
-  invalidate(): void { this.cached = undefined; this.executable = undefined }
+  onStatus(listener: (status: CodexCLIStatus) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
 
-  async status(refresh = false): Promise<CodexCLIStatus> {
-    if (!refresh && this.cached && this.cached.expiresAt > Date.now()) return structuredClone(this.cached.status)
+  invalidate(): void {
+    this.epoch++
+    this.cached = undefined
+  }
+
+  status(refresh = false): Promise<CodexCLIStatus> {
+    if (this.checking) return this.checking
+    if (!refresh && this.cached && this.cached.expiresAt > Date.now()) return Promise.resolve(structuredClone(this.cached.status))
+    const shutdownEpoch = this.shutdownEpoch
+    const pending = Promise.resolve().then(async () => {
+      let result = emptyCodexCLIStatus()
+      for (let attempt = 0; attempt < 3 && shutdownEpoch === this.shutdownEpoch; attempt++) {
+        const epoch = this.epoch
+        result = await this.verifyRuntime(epoch)
+        if (epoch !== this.epoch) {
+          result = { ...emptyCodexCLIStatus(), phase: 'account-unavailable', message: 'The Codex runtime or account changed while checking. Refresh status to verify the current sign-in.' }
+          continue
+        }
+        if (!['runtime-start-failed', 'probe-timeout', 'account-unavailable', 'models-unavailable'].includes(result.failureCode ?? '')) break
+      }
+      if (shutdownEpoch !== this.shutdownEpoch) return { ...emptyCodexCLIStatus(), phase: 'runtime-unavailable' as const, message: 'The Codex runtime is shutting down.' }
+      return this.cache(result)
+    }).finally(() => { if (this.checking === pending) this.checking = undefined })
+    this.checking = pending
+    this.publish(emptyCodexCLIStatus())
+    return pending
+  }
+
+  private async verifyRuntime(epoch: number): Promise<CodexCLIStatus> {
     const checkedAt = Date.now()
-    const executable = await this.findExecutable()
-    if (!executable) return this.cache({ installed: false, authenticated: false, version: null, identity: null, models: [], defaultModel: null, checkedAt, message: 'Codex CLI was not found in the standard Homebrew, local, or PATH locations.' })
-    let version: string
-    try {
-      const result = await this.command(executable, ['--version'], { timeout: 10_000, encoding: 'utf8', env: environmentForCodex() })
-      version = (/codex-cli\s+([^\s]+)/i.exec(String(result.stdout))?.[1] ?? '').slice(0, 40)
-      if (!version) throw new Error('version unavailable')
-    } catch {
-      return this.cache({ installed: true, authenticated: false, version: null, identity: null, models: [], defaultModel: null, checkedAt, message: 'Codex CLI is present but its version could not be verified.' })
+    const base = { ...emptyCodexCLIStatus(), checkedAt, modelCatalog: 'unavailable' as const }
+    let session: CodexAppServerSession
+    try { session = await this.connection() }
+    catch (error) {
+      const failure = error instanceof CodexAppServerError ? error : new CodexAppServerError('Could not start the Codex runtime. Refresh status to try again.', 'runtime-start-failed')
+      return { ...base, installed: failure.code !== 'executable-missing', phase: 'runtime-unavailable', failureCode: failure.code, message: failure.message }
     }
-    let session: CodexAppServerSession | undefined
+    const runtime = { ...base, installed: true, version: session.version }
+    let response: GetAccountResponse
     try {
-      session = await this.connection()
-      await this.account(session)
-      if (!session.accountEmail) return this.cache({ installed: true, authenticated: false, version, identity: null, models: [], defaultModel: null, checkedAt, message: 'Codex CLI is signed in, but app-server did not provide a verifiable account identity. No request was routed.' })
-      const catalog = await session.rpc.request('model/list', {limit:200,includeHidden:false}) as {data?:unknown[];nextCursor?:string|null}
-      const models = (catalog.data ?? []).map(normalizeCodexModel).filter((m):m is CodexCLIModel=>Boolean(m))
-      let cursor=catalog.nextCursor
-      while(cursor){const page=await session.rpc.request('model/list',{limit:200,includeHidden:false,cursor}) as {data?:unknown[];nextCursor?:string|null};models.push(...(page.data??[]).map(normalizeCodexModel).filter((m):m is CodexCLIModel=>Boolean(m)));cursor=page.nextCursor}
-      session.models=models
-      const defaultModel = models.find((model) => model.isDefault)?.id ?? null
-      if (!models.length) return this.cache({ installed: true, authenticated: true, version, identity: session.accountEmail, models, defaultModel: null, checkedAt, message: 'Codex CLI is signed in, but app-server returned no selectable models.' })
-      return this.cache({ installed: true, authenticated: true, version, identity: session.accountEmail, plan: session.plan, models, defaultModel, checkedAt,
-        message: `Codex CLI ${version} is signed in as ${session.accountEmail}. The model catalog is available; model listing does not guarantee usage entitlement.` })
+      response = await session.rpc.request('account/read', { refreshToken: true }, 6500) as GetAccountResponse
     } catch (error) {
-      const reason = error instanceof CodexAppServerError ? error.message : 'Codex app-server could not be queried.'
-      return this.cache({ installed: true, authenticated: false, version, identity: null, models: [], defaultModel: null, checkedAt, message: reason })
+      if (epoch === this.epoch) { this.verified.delete(session); session.models = [] }
+      const rejected = error instanceof CodexAppServerError && (error.code === '401' || /refresh token.*(?:expired|revoked|invalid|already used)|sign in again/i.test(error.message))
+      log('codex.account_check_failed', { stage: 'account/read', failure: rejected ? 'sign-in-required' : 'account-unavailable', version: session.version })
+      return { ...runtime, phase: rejected ? 'sign-in-required' : 'account-unavailable', failureCode: rejected ? 'sign-in-required' : 'account-unavailable',
+        message: rejected ? 'Codex sign-in needs renewal. Use Sign in to Codex.' : 'Codex is running, but the account check did not complete. Refresh status to try again.' }
     }
+    const account = response.account
+    if (account?.type !== 'chatgpt' || !account.email) {
+      if (epoch === this.epoch) { this.verified.delete(session); session.models = []; this.catalog = undefined }
+      return { ...runtime, phase: 'sign-in-required', failureCode: 'sign-in-required', message: 'Sign in to Codex with ChatGPT. Athena only uses ChatGPT authentication for subscription conversations.' }
+    }
+    const key = JSON.stringify([response.userId, account.email.toLowerCase()])
+    const signedIn = { ...runtime, authenticated: true, identity: account.email, plan: account.planType }
+    let models: CodexCLIModel[]
+    try { models = await this.loadModels(session) }
+    catch (error) {
+      if (epoch === this.epoch && !session.rpc.isClosed) {
+        this.verified.set(session, account)
+        session.accountEmail = account.email; session.accountId = response.userId; session.plan = account.planType; session.models = []
+      }
+      const stale = this.catalog?.key === key ? this.catalog.models : []
+      log('codex.model_check_failed', { stage: 'model/list', version: session.version, cachedModelCount: stale.length })
+      return { ...signedIn, models: stale, phase: 'models-unavailable', modelCatalog: stale.length ? 'stale' : 'unavailable', failureCode: 'models-unavailable',
+        message: stale.length ? 'Codex verified the account, but model refresh failed. Showing the last catalog for this account as unverified.' : 'Codex verified the account, but model refresh failed. Refresh status to retry.' }
+    }
+    if (epoch !== this.epoch || session.rpc.isClosed) return { ...runtime, phase: 'runtime-unavailable', failureCode: 'runtime-start-failed', message: 'Codex disconnected during verification. Refresh status to retry.' }
+    this.verified.set(session, account)
+    session.accountEmail = account.email; session.accountId = response.userId; session.plan = account.planType; session.models = models
+    this.catalog = { key, models }
+    const defaultModel = models.find(model => model.isDefault)?.id ?? null
+    return { ...signedIn, models, defaultModel, phase: 'ready', modelCatalog: 'verified',
+      message: models.length ? 'Codex verified the ChatGPT account and its model catalog.' : 'Codex verified the ChatGPT account and returned no selectable models.' }
   }
 
-  async openSession(allowSignedOut = false): Promise<CodexAppServerSession> {
+  private async loadModels(session: CodexAppServerSession): Promise<CodexCLIModel[]> {
+    const models = new Map<string, CodexCLIModel>()
+    let cursor: string | null | undefined
+    const seen = new Set<string>()
+    do {
+      const result = await session.rpc.request('model/list', { limit: 200, includeHidden: false, ...(cursor ? { cursor } : {}) }, 6500) as { data?: unknown[]; nextCursor?: string | null }
+      if (!Array.isArray(result.data)) throw new CodexAppServerError('Codex returned an unreadable model catalog.')
+      for (const entry of result.data) {
+        const model = normalizeCodexModel(entry)
+        if (model && !models.has(model.id)) models.set(model.id, model)
+      }
+      cursor = result.nextCursor
+      if (cursor && (seen.has(cursor) || seen.size >= 9)) throw new CodexAppServerError('Codex returned an incomplete model catalog.')
+      if (cursor) seen.add(cursor)
+    } while (cursor)
+    return [...models.values()]
+  }
+
+  async openSession(): Promise<CodexAppServerSession> {
     const executable = await this.findExecutable()
-    if (!executable) throw new CodexAppServerError('Codex CLI was not found. Install or select the official Codex CLI in Settings → AI.')
-    const versionResult = await this.command(executable, ['--version'], { timeout: 10_000, encoding: 'utf8', env: environmentForCodex() })
-    const version = (/codex-cli\s+([^\s]+)/i.exec(String(versionResult.stdout))?.[1] ?? '').slice(0, 40)
-    if (!version) throw new CodexAppServerError('Codex CLI version could not be verified.')
-    const login = await this.command(executable, ['login', 'status'], { timeout: 12_000, encoding: 'utf8', env: environmentForCodex() }).catch(() => null)
-    if (!allowSignedOut && (!login || !codexLoginUsesChatGPT(login.stdout, login.stderr))) throw new CodexAppServerError('Codex CLI is not signed in with ChatGPT. Athena did not use API-key authentication.')
-    return this.launchSession(executable, version)
+    if (!executable) throw new CodexAppServerError('Codex CLI was not found. Install the official Codex CLI and refresh status.', 'executable-missing')
+    const env = environmentForCodex(executable)
+    const versionResult = await this.command(executable, ['--version'], { timeout: 6500, encoding: 'utf8', env, windowsHide: true, maxBuffer: 32 * 1024 }).catch(error => { throw codexProbeError(error) })
+    const version = codexVersion(versionResult.stdout, versionResult.stderr)
+    log('codex.runtime_probe_ok', { executable: safeRpcDetail(executable), version, launchPathHasInterpreterDirectory: env.PATH?.split(delimiter).includes(dirname(executable)) ?? false })
+    return this.launchSession(executable, version, env)
   }
-
   async supportsEffort(model: string, effort: ReasoningEffort): Promise<boolean> {
     const status = await this.status()
     return status.models.find((entry) => entry.id === model)?.efforts.includes(effort) ?? effort === 'auto'
@@ -353,54 +536,49 @@ export class CodexCLIService {
     return this.cached?.status.models.find((entry) => entry.id === model)?.efforts.includes(effort) ?? false
   }
 
-  private async launchSession(executable: string, version: string): Promise<CodexAppServerSession> {
+  private async launchSession(executable: string, version: string, env: NodeJS.ProcessEnv): Promise<CodexAppServerSession> {
     const sandboxRoot = await mkdtemp(join(tmpdir(), 'athena-codex-appserver-'))
     await chmod(sandboxRoot, 0o700)
-    const child = this.spawn(executable, [
-      'app-server', '--listen', 'stdio://',
-    ], { cwd: sandboxRoot, env: environmentForCodex(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    const rpc = new CodexAppServerProcess(child)
+    let rpc: CodexAppServerProcess | undefined
     let closed = false
     const close = async () => {
       if (closed) return
       closed = true
-      await rpc.close()
+      await rpc?.close()
       await rm(sandboxRoot, { recursive: true, force: true }).catch(() => {})
     }
     try {
-      await rpc.request('initialize', { clientInfo: { name: 'athena', title: 'Athena', version: this.appVersion }, capabilities: codexAppServerCapabilities })
+      const child = this.spawn(executable, ['app-server', '--listen', 'stdio://'],
+        { cwd: sandboxRoot, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      rpc = new CodexAppServerProcess(child, version)
+      await rpc.request('initialize', { clientInfo: { name: 'athena', title: 'Athena', version: this.appVersion }, capabilities: codexAppServerCapabilities }, 8000)
       rpc.notify('initialized', {})
-      const account = await rpc.request('account/read', {}) as import('./codexProtocol/v2/GetAccountResponse').GetAccountResponse
-      const models: CodexCLIModel[] = []
-      let cursor: string | null | undefined
-      for (let page = 0; page < 10; page++) {
-        const response = await rpc.request('model/list', { limit: 200, includeHidden: false, ...(cursor ? { cursor } : {}) }) as { data?: unknown[]; nextCursor?: string | null }
-        for (const candidate of response.data ?? []) {
-          const model = normalizeCodexModel(candidate)
-          if (model && !models.some((entry) => entry.id === model.id)) models.push(model)
-        }
-        cursor = response.nextCursor
-        if (!cursor) break
-      }
-      return { rpc, executable, sandboxRoot, accountEmail: account.account?.type === 'chatgpt' ? account.account.email : null, accountId: account.userId, plan: account.account?.type === 'chatgpt' ? account.account.planType : null, models, version, close }
+      return { rpc, executable, sandboxRoot, accountEmail: null, accountId: null, plan: null, models: [], version, close }
     } catch (error) {
       await close()
-      if (error instanceof CodexAppServerError) throw error
-      throw new CodexAppServerError('Codex app-server could not verify the signed-in account and model catalog.')
+      const detail = error instanceof CodexAppServerError ? error.message : 'Codex App Server could not start.'
+      log('codex.runtime_start_failed', { stage: 'initialize', version, detail: safeRpcDetail(detail) })
+      throw new CodexAppServerError(detail, 'runtime-start-failed')
     }
   }
 
   private async findExecutable(): Promise<string | null> {
-    if (this.executable) return this.executable
-    for (const candidate of candidatePaths()) {
-      try { await access(candidate, constants.X_OK); this.executable = candidate; return candidate } catch { /* Check the next documented local install location. */ }
+    for (const candidate of this.candidates()) {
+      try { await access(candidate, constants.X_OK); return candidate } catch { /* Check the next documented local install location. */ }
     }
     return null
   }
 
+  private publish(status: CodexCLIStatus): CodexCLIStatus {
+    const snapshot = { ...status, revision: ++this.revision }
+    for (const listener of this.listeners) listener(structuredClone(snapshot))
+    return snapshot
+  }
+
   private cache(status: CodexCLIStatus): CodexCLIStatus {
-    this.cached = { expiresAt: Date.now() + 30_000, status: structuredClone(status) }
-    log('codex.cli_status', { installed: status.installed, authenticated: status.authenticated, modelCount: status.models.length, version: status.version ?? 'unknown' })
-    return status
+    const snapshot = { ...status, revision: this.revision + 1 }
+    this.cached = { expiresAt: Date.now() + (status.phase === 'ready' ? 30_000 : 3000), status: structuredClone(snapshot) }
+    log('codex.cli_status', { installed: status.installed, authenticated: status.authenticated, modelCount: status.models.length, version: status.version ?? 'unknown', phase: status.phase ?? 'unknown', failureCode: status.failureCode ?? '' })
+    return this.publish(status)
   }
 }
