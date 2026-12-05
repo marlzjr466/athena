@@ -1,5 +1,6 @@
-import { Copy, Download, ExternalLink, FileArchive, FileImage, FileText, Maximize2, Share2, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { Copy, Download, ExternalLink, FileArchive, FileImage, FileText, Maximize2, Share2 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { ImageLightbox } from './ImageLightbox'
 import { MediaRevision } from './MediaJobControls'
 import type { MediaJob } from '../../../shared/mediaGeneration'
 import type { GeneratedArtifact } from '../../../shared/chat'
@@ -10,8 +11,6 @@ function formatBytes(size: number): string {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
   return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
-
-type Pan = { x: number; y: number }
 
 /**
  * Renders generated media as first-class conversation content. Image bytes are
@@ -24,11 +23,8 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [notice, setNotice] = useState('')
   const [lightbox, setLightbox] = useState<GeneratedArtifact | null>(null)
-  const [zoom, setZoom] = useState(1)
-  const [pan, setPan] = useState<Pan>({ x: 0, y: 0 })
   const requested = useRef(new Set<string>())
   const fallbackTried = useRef(new Set<string>())
-  const drag = useRef<{ x: number; y: number; pan: Pan } | null>(null)
   const mounted = useRef(true)
   const sessionRef = useRef(sessionId)
   sessionRef.current = sessionId
@@ -71,18 +67,6 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
       })
     }
   }, [artifacts, sessionId])
-
-  useEffect(() => {
-    if (!lightbox) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setLightbox(null)
-      if (event.key === '+' || event.key === '=') setZoom((current) => Math.min(4, current + .25))
-      if (event.key === '-') setZoom((current) => Math.max(.5, current - .25))
-      if (event.key === '0') { setZoom(1); setPan({ x: 0, y: 0 }) }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [lightbox])
 
   const download = async (artifact: GeneratedArtifact) => {
     setNotice('')
@@ -169,7 +153,7 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
   }
   const showLightbox = (artifact: GeneratedArtifact) => {
     if (!sources[artifact.id]) return
-    setZoom(1); setPan({ x: 0, y: 0 }); setLightbox(artifact)
+    setLightbox(artifact)
   }
   const sentMetadata=useRef(new Set<string>())
   async function inspectVideo(player:HTMLVideoElement,artifact:GeneratedArtifact) {
@@ -239,12 +223,7 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
       </article>
     })}
     {notice && <p className="chat-message-note" role="status">{notice}</p>}
-    {lightbox && source && <div className="chat-image-lightbox" role="dialog" aria-modal="true" aria-label={`${lightbox.name} full-size viewer`} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
-      <button type="button" className="chat-image-lightbox-close chat-action" aria-label="Close image viewer" onClick={() => setLightbox(null)}><X size={19} /></button>
-      <div className="chat-image-lightbox-viewport" onWheel={(event) => { event.preventDefault(); setZoom((current) => Math.max(.5, Math.min(4, current + (event.deltaY < 0 ? .15 : -.15)))) }} onPointerDown={(event) => { if (zoom <= 1) return; event.currentTarget.setPointerCapture(event.pointerId); drag.current = { x: event.clientX, y: event.clientY, pan } }} onPointerMove={(event) => { if (!drag.current) return; setPan({ x: drag.current.pan.x + event.clientX - drag.current.x, y: drag.current.pan.y + event.clientY - drag.current.y }) }} onPointerUp={() => { drag.current = null }} onPointerCancel={() => { drag.current = null }}>
-        <img src={source} alt={lightbox.name} className="chat-image-lightbox-image" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }} draggable={false} />
-      </div>
-      <div className="chat-image-lightbox-toolbar"><button type="button" className="chat-action" onClick={() => setZoom((current) => Math.max(.5, current - .25))} aria-label="Zoom out"><ZoomOut size={16} /> Zoom out</button><button type="button" className="chat-action" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }}>Fit</button><button type="button" className="chat-action" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }}>Original</button><button type="button" className="chat-action" onClick={() => setZoom((current) => Math.min(4, current + .25))} aria-label="Zoom in"><ZoomIn size={16} /> Zoom in</button><button type="button" className="chat-action" onClick={() => void download(lightbox)}><Download size={16} /> Download</button><button type="button" className="chat-action" onClick={() => void share(lightbox)}><Share2 size={16} /> Share</button></div>
-    </div>}
+    {lightbox && source && <ImageLightbox source={source} name={lightbox.name} onClose={() => setLightbox(null)}
+      onDownload={() => void download(lightbox)} onShare={() => void share(lightbox)} />}
   </div>
 }

@@ -52,6 +52,7 @@ const actions = {
   agent: ['agent', 'Sub-agent activity'],
   image: ['media', 'Viewed an image'],
   generateImage: ['media', 'Generated an image'],
+  attachVideo: ['media', 'Attached a video'],
   screenshot: ['media', 'Captured a screenshot'],
   media: ['media', 'Generated media'],
   context: ['context', 'Compacted context'],
@@ -92,7 +93,7 @@ const toolActions: Record<string, Action | undefined> = {
   git_status: 'gitStatus', git_diff: 'gitDiff', git_staged_diff: 'gitDiff',
   git_log: 'gitLog', git_reflog: 'gitLog', git_add: 'gitStage', git_commit: 'gitCommit', git_fetch_branch: 'gitFetch',
   verify_local_app: 'appTest', 'codex.plan': 'plan',
-  'codex.imageView': 'image', view_image: 'image', 'codex.imageGeneration': 'generateImage',
+  'codex.imageView': 'image', view_image: 'image', 'codex.imageGeneration': 'generateImage', 'codex.videoArtifact': 'attachVideo',
   generate_image: 'generateImage', edit_image: 'generateImage', generate_media: 'media', capture_screenshot: 'screenshot',
   'codex.contextCompaction': 'context', compact_context: 'context', context_compaction: 'context',
 }
@@ -100,7 +101,7 @@ const toolActions: Record<string, Action | undefined> = {
 const attemptLabels: Partial<Record<Action, string>> = {
   build: 'Build', dev: 'Development server startup', stopDev: 'Development server stop', install: 'Dependency installation',
   gitSwitch: 'Branch switch', gitCreate: 'Branch creation', gitStage: 'Staging files', gitCommit: 'Commit', gitFetch: 'Git fetch',
-  image: 'Image viewing', generateImage: 'Image generation', screenshot: 'Screenshot', media: 'Media generation', context: 'Context compaction',
+  image: 'Image viewing', generateImage: 'Image generation', attachVideo: 'Video attachment', screenshot: 'Screenshot', media: 'Media generation', context: 'Context compaction',
   read: 'File read', list: 'File listing', listDirectory: 'Directory listing', create: 'File creation', createDirectory: 'Directory creation',
   update: 'File update', write: 'File write', delete: 'File deletion', deleteDirectory: 'Directory deletion',
   rename: 'File rename', move: 'File move', copy: 'File copy', inspect: 'File inspection', patch: 'Patch activity', restore: 'File restoration',
@@ -292,7 +293,7 @@ export function conversationOperations(activity: AgentActivity, workspaceRoot?: 
 }
 
 const pluralTitles: Partial<Record<Action, string>> = {
-  command: 'Ran commands', listDirectory: 'Listed directories', image: 'Viewed images',
+  command: 'Ran commands', listDirectory: 'Listed directories',
   generateImage: 'Generated images', screenshot: 'Captured screenshots', patch: 'Applied patches',
   agentStart: 'Started sub-agents', agentComplete: 'Completed sub-agents',
 }
@@ -306,6 +307,7 @@ export function activityGroupTitle(rows: ConversationOperation[], workspaceRoot?
   }
   return [...byAction].map(([action, matching]) => {
     const [category, completedTitle, noun] = actions[action] as readonly [Category, string, string?]
+    if (action === 'image') return matching.length > 1 ? 'Viewed images' : completedTitle
     const successful = matching.filter((row) => row.successful)
     if (!successful.length) return attemptLabels[action] ?? (action === 'command' ? 'Ran a command' : completedTitle)
     const counted = category === 'files' ? successful : matching
@@ -350,7 +352,7 @@ export function conversationActivityBlocks(execution: AgentExecution, executionI
         if (previous && (types.has(row.action) || types.size < MAX_ACTIVITY_TYPES_PER_GROUP)) {
           previous.rows.push(row)
         } else {
-          groups.push({ kind: 'activity-group', id: `${block.id}-${row.id}`, progressId: block.progressId, rows: [row], legacy: block.legacy })
+          groups.push({ kind: 'activity-group', id: groups.length ? `${block.id}-${row.id}` : block.id, progressId: block.progressId, rows: [row], legacy: block.legacy })
           types.clear()
         }
         types.add(row.action)

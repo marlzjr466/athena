@@ -1,5 +1,5 @@
 import { MAX_RESPONSE_LENGTH } from '../../../shared/chat'
-import type { AgentActivity, AgentExecution, TimelineEvent } from '../../../shared/agent'
+import { coalesceTimelineText, type AgentActivity, type AgentExecution, type TimelineEvent } from '../../../shared/agent'
 import { nativeItemActivity } from './CodexAppServerProvider'
 import type { ThreadItemEntry } from './codexProtocol/v2/ThreadItemEntry'
 
@@ -12,7 +12,8 @@ export function restoreCodexTimeline(execution: AgentExecution, items: ThreadIte
   const aliases = new Map(oldCompactions.length === unmatchedCompactions.length
     ? unmatchedCompactions.map(({ item }, index) => [item.id, oldCompactions[index].id])
     : [])
-  const saved = new Map(execution.timeline?.flatMap((event) => {
+  const recorded = coalesceTimelineText(execution.timeline ?? [])
+  const saved = new Map(recorded.flatMap((event) => {
     const id = event.activityId ?? event.textItemId
     return id ? [[id, event] as const] : []
   }))
@@ -49,13 +50,16 @@ export function restoreCodexTimeline(execution: AgentExecution, items: ThreadIte
         activities.set(id, restored)
       }
     }
+    if (activity && item.type === 'imageView' && !activity.targetPaths?.length) {
+      activity.targetPaths = nativeItemActivity(item, completed)?.targetPaths
+    }
     if (activity) events.push({ id: saved.get(id)?.id ?? `codex-activity-${id}`, kind: 'activity', activityId: id, createdAt: activity.startedAt })
   }
   // Keep Athena's own notes and linked operations around their recorded anchors.
   const ids = new Set(events.map((event) => event.id))
   const before = new Map<string, TimelineEvent[]>()
   let pending: TimelineEvent[] = []
-  for (const event of execution.timeline ?? []) {
+  for (const event of recorded) {
     if (ids.has(event.id)) {
       if (pending.length) before.set(event.id, [...(before.get(event.id) ?? []), ...pending])
       pending = []

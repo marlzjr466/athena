@@ -29,13 +29,33 @@ export const activitySchema = z.object({
   summary: z.string().max(8000).optional(), fullOutput: z.string().max(70000).optional(), changes: z.array(changePreviewSchema).optional(),
   commandActions: z.array(commandActionSchema).max(4).optional(), commandParts: z.array(commandPartSchema).max(64).optional(),
   targetPaths: z.array(z.string().max(2000)).max(24).optional(), rawCommand: z.string().max(16_000).optional(),
-  artifactId: z.string().optional(),
+  artifactId: z.string().optional(), hasImagePreview: z.boolean().optional(),
   exitCode: z.number().int().nullable().optional(), durationMs: z.number().nonnegative().optional(),
   parentActivityId: z.string().optional(), subagent: subagentRunSchema.optional(),
 })
 export type AgentActivity = z.infer<typeof activitySchema>
 export const timelineEventSchema = z.object({ id: z.string(), kind: z.enum(['started', 'text', 'activity', 'status', 'question', 'user-input']), question: questionRecordSchema.optional(), delivery: z.enum(['sending', 'accepted', 'queued', 'continued', 'unsent', 'unconfirmed']).optional(), choicePrompt: z.string().optional(), createdAt: z.number(), text: z.string().max(48_000).optional(), activityId: z.string().optional(), textItemId: z.string().optional() })
 export type TimelineEvent = z.infer<typeof timelineEventSchema>
+
+/** Older timelines can contain several fragments of one native assistant item,
+ * including its trailing separator after a tool event. Keep its first visible anchor. */
+export function coalesceTimelineText(events: TimelineEvent[]): TimelineEvent[] {
+  const items = new Map<string, { anchor: TimelineEvent; text: string }>()
+  for (const event of events) {
+    if (event.kind !== 'text' || !event.textItemId) continue
+    const item = items.get(event.textItemId)
+    if (!item) items.set(event.textItemId, { anchor: event, text: event.text ?? '' })
+    else {
+      if (!item.text.trim() && event.text?.trim()) item.anchor = event
+      item.text += event.text ?? ''
+    }
+  }
+  return events.flatMap(event => {
+    const item = event.kind === 'text' && event.textItemId ? items.get(event.textItemId) : undefined
+    if (!item) return [event]
+    return event === item.anchor ? [{ ...event, text: item.text }] : []
+  })
+}
 export const approvalSchema = z.object({ id: z.string(), title: z.string(), description: z.string(), changes: z.array(changePreviewSchema).optional(), rememberScope: rememberedScopeSchema.optional(), nativeRememberLabel: z.string().max(300).optional(), fullAccessEligible: z.boolean().optional() })
 export type AgentApproval = z.infer<typeof approvalSchema>
 export const providerUsageSchema = z.object({ inputTokens: z.number().nonnegative(), cachedInputTokens: z.number().nonnegative().optional(), cacheCreationInputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative(), reasoningTokens: z.number().nonnegative().optional(), requestCount: z.number().int().nonnegative(), incompleteRequests: z.number().int().nonnegative().optional(), estimated: z.boolean(), updatedAt: z.number() })
@@ -63,8 +83,12 @@ const executionRoutingSchema = z.object({
 export const executionSchema = z.object({ routing: executionRoutingSchema.optional(), startedAt: z.number(), updatedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['working', 'waiting-auth', 'complete', 'error', 'cancelled']), accountId: executionAccountIdSchema.optional(), providerId: z.string().max(80).optional(), modelId: z.string().max(200).optional(), providerUsage: providerUsageSchema.optional(), activities: z.array(activitySchema).max(500), permissionDecisions: z.array(permissionDecisionSchema).max(1000).optional(), timeline: z.array(timelineEventSchema).max(1100).optional(), budgetNotice: z.string().max(2000).optional(), budgetSummary: agentBudgetSummarySchema.optional(), approval: approvalSchema.optional(), contextUsage: contextUsageSchema.optional(), promptBudget: promptBudgetSchema.optional(), recovery: recoveryStateSchema.optional(), streamPhase: streamPhaseSchema.optional(), streamDiagnostics: z.array(streamDiagnosticSchema).max(20).optional(), taskCheckpoint: taskCheckpointSchema.optional(), subagentRequirements: z.array(subagentRequirementSchema).max(12).optional() })
 export type AgentExecution = z.infer<typeof executionSchema>
 export function elapsedLabel(start: number, end: number, live = false): string {
-  const seconds = Math.max(0, Math.floor((end - start) / 1000)), minutes = Math.floor(seconds / 60)
-  return `${live ? 'Working' : 'Worked'} for ${minutes ? `${minutes}m${seconds % 60 ? `${live ? ' ' : ' and '}${seconds % 60}s` : ''}` : `${seconds}s`}${live ? '…' : ''}`
+  const totalSeconds = Math.max(0, Math.floor((end - start) / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor(totalSeconds / 60) % 60
+  const seconds = totalSeconds % 60
+  const duration = hours ? `${hours}hr ${minutes}min ${seconds}s` : minutes ? `${minutes}min ${seconds}s` : `${seconds}s`
+  return `${live ? 'Working' : 'Worked'} for ${duration}${live ? '...' : ''}`
 }
 export function fileDiff(path: string, before: string | null, after: string | null): string {
   const a = before?.split('\n') ?? [], b = after?.split('\n') ?? []

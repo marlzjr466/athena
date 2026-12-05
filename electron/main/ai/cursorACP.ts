@@ -1,3 +1,4 @@
+import { acpActivityImages } from './activityImages'
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -1003,7 +1004,8 @@ export class CursorACPProvider implements AIProvider {
             }
             activities.set(id, chunk)
             options.onStreamPhase?.(chunk.status === 'running' ? 'running-tools' : 'waiting-model')
-            pendingChunks.push(chunk); wake?.(); wake = undefined
+            const imageOutputs = chunk.status === 'complete' && !options.voiceOnly ? acpActivityImages(update.content) : undefined
+            pendingChunks.push(imageOutputs?.length ? { ...chunk, imageOutputs } : chunk); wake?.(); wake = undefined
             const operation = acpFileOperation(update.kind ?? chunk.tool)
             if (operation && chunk.status === 'running') void fileChanges.begin(id, operation, update)
             else if (chunk.status !== 'running') {

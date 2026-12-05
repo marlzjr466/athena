@@ -1,3 +1,4 @@
+import { isViewedImage, readViewedImage, rememberActivityImages } from './activityImages'
 import type { QuestionAnswers, QuestionRecord, NativeCodexQuestion } from '../../../shared/codex'
 import type { TimelineEvent } from '../../../shared/agent'
 import { antigravityModes, antigravityModeUnavailable } from '../../../shared/antigravity'
@@ -5,6 +6,7 @@ import { redactOutput } from './agentCommands'
 import { accountPreferenceKey, executionEngine, type ExecutionProvider } from '../../../shared/unifiedAccounts'
 import type { RememberedPermissions } from '../permissions/rememberedPermissions'
 import { createHash, randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { chatComputerInstruction } from '../../../shared/applicationAutomation'
 import { chatInputSchema, emptyChatSnapshot, MAX_RESPONSE_LENGTH, type AIChunk, stripTrailingSourcesSection, type ChatMessage, type ChatPhase, type ChatResult, type ChatSnapshot } from '../../../shared/chat'
@@ -31,6 +33,8 @@ import { ContinuationController } from './continuationController'
 import { classifyOperation } from './operationRisk'
 import { StreamFault } from './streamRecovery'
 import { restoreCodexTimeline } from './codexHistoryTimeline'
+import { codexImageUnavailable, importCodexImage, isCompletedCodexImage } from './codexImages'
+import { codexVideoLinks, importCodexVideo } from './codexVideos'
 import type { StreamFailureKind } from '../../../shared/streamDiagnostics'
 
 function thirdPartyEffortKey(config: ConversationConfig): string | null {
@@ -72,6 +76,7 @@ interface ChatHooks {
   releaseCursor?(id: string): void
   releaseAntigravity?(id: string): void
   nativeHistory?(session:Conversation):Promise<Array<{turn:import('./codexProtocol/v2/Turn').Turn;items:import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]}>>
+  codexVideoRoots?(session: Conversation): Promise<string[]>
   prepareNative?(session: Conversation, messages: ChatMessage[], signal: AbortSignal): Promise<{cwd:string;writableRoots:string[];computer?:ProjectTools;context:PreparedContext}>
   prepare?(session: Conversation, messages: ChatMessage[], signal: AbortSignal, voiceOnly?: boolean): Promise<PreparedContext>
   voiceApproval?(request: Omit<AgentApproval, 'id'>, signal: AbortSignal): Promise<boolean>
@@ -96,6 +101,7 @@ interface ChatHooks {
   executionEnded?(event: { sessionId: string; title: string; executionId: string; status: 'complete' | 'failed'; unreadCount: number }): void
   approvalChanged?(event: { sessionId: string; title: string; approvalId: string; action: 'required' | 'resolved'; summary?: string; projectId?: string; projectName?: string; taskId?: string }): void
   unreadChanged?(count: number): void
+  activityImagesAllowed?(): boolean
   storeArtifact?(input: { name: string; mimeType: string; bytes: Uint8Array; provider?: string }): Promise<import('../../../shared/chat').GeneratedArtifact>
 }
 interface Generation { queueContext: string; config: ConversationConfig; executionProvider?: ExecutionProvider; id: string; abort: AbortController; timeout?: ReturnType<typeof setTimeout>; queued: boolean; controllerReserved?: boolean; releaseResource?: () => void; startedAt: number; activityTimeout?: boolean; resumeTimeout?: () => void }
@@ -1190,13 +1196,40 @@ export class ChatController {
   private drain(): void { while (!this.drainingPaused && this.running < this.maxConcurrent() && this.queue.length) this.queue.shift()?.start() }
   updateConcurrency(): void { this.drain() }
   private readonly nativeHistoryReadAt = new Map<string,number>()
+  private async attachCodexVideos(reply: ChatMessage, cwd: string, roots: () => Promise<string[]>, ownsReply: () => boolean, signal?: AbortSignal): Promise<void> {
+    const store = this.hooks.storeArtifact
+    const execution = reply.execution
+    if (!store || !execution || !ownsReply()) return
+    const links = codexVideoLinks(reply.content, cwd)
+    if (!links.length) return
+    const allowedRoots = await roots()
+    for (const path of links) {
+      if (!ownsReply() || (reply.artifacts?.length ?? 0) >= 32) return
+      const id = 'codex-video-' + createHash('sha256').update(path).digest('hex')
+      const previous = execution.activities.find(activity => activity.id === id)
+      if (reply.artifacts?.some(artifact => artifact.id === previous?.artifactId)) continue
+      if (!previous && execution.activities.length >= 500) continue
+      const artifact = await importCodexVideo(path, allowedRoots, store, signal)
+      if (!ownsReply()) return
+      if (artifact) (reply.artifacts ??= []).unshift(artifact)
+      this.recordStreamActivity(reply, {
+        type:'activity', id, tool:'codex.videoArtifact', label:basename(path).slice(0,160),
+        status:artifact ? 'complete' : 'error', artifactId:artifact?.id,
+        summary:artifact ? undefined : 'Athena could not attach this video. Check that it is playable and saved in this conversation’s workspace.',
+      })
+    }
+  }
   async refreshNativeHistory(id = this.library.activeId): Promise<void> {
     const session=this.getSession(id)
     if(!session?.nativeCodex || !this.isCodexSession(session) || this.generations.has(id) || !this.hooks.nativeHistory || Date.now()-(this.nativeHistoryReadAt.get(id)??0)<10_000)return
     const thread = session.nativeCodex
-    this.nativeHistoryReadAt.set(id,Date.now())
+    const readAt = Date.now()
+    this.nativeHistoryReadAt.set(id,readAt)
+    const ownsHistory = () => !this.disposed && this.getSession(id) === session && session.nativeCodex === thread &&
+      this.isCodexSession(session) && !this.generations.has(id) && this.nativeHistoryReadAt.get(id) === readAt
     const history=await this.hooks.nativeHistory({...session,nativeCodex:thread})
-    if(session.nativeCodex !== thread || !this.isCodexSession(session) || this.generations.has(id))return
+    if (!ownsHistory()) return
+    let videoRoots: Promise<string[]> | undefined
     for(const {turn,items} of history.toReversed()) {
       let reply=session.messages.find(m=>m.nativeTurnId===turn.id && m.role==='assistant')
       if(!reply) {
@@ -1218,10 +1251,37 @@ export class ChatController {
         const input = execution.timeline?.find(event => event.kind === 'user-input' && event.id === item.clientId)
         if (input) input.delivery = 'accepted'
       }
-      if (items.length && (canonical || !reply.content) && (!execution.timeline?.length || recorded?.trimEnd() !== canonical.trimEnd())) {
+      const images = items.map(({ item }) => item).filter(isCompletedCodexImage)
+      const missingImageReceipt = images.some(item => !execution.activities.some(activity => activity.id === item.id))
+      const missingViewedImagePath = items.some(({ item }) => item.type === 'imageView' &&
+        !execution.activities.find(activity => activity.id === item.id)?.targetPaths?.length)
+      if (items.length && (missingImageReceipt || missingViewedImagePath || (canonical || !reply.content) &&
+          (!execution.timeline?.length || recorded?.trimEnd() !== canonical.trimEnd()))) {
         restoreCodexTimeline(execution, items, turn.status === 'completed')
       }
       if (canonical || !reply.content) reply.content = canonical
+      if (turn.status === 'completed' && this.hooks.codexVideoRoots) {
+        await this.attachCodexVideos(reply, execution.routing?.workingDirectory ?? thread.cwd,
+          () => videoRoots ??= this.hooks.codexVideoRoots!(session), ownsHistory)
+        if (!ownsHistory()) return
+      }
+      if (!this.hooks.storeArtifact) continue
+      for (const image of images) {
+        const activity = execution.activities.find(entry => entry.id === image.id)
+        if (!activity || reply.artifacts?.some(artifact => artifact.id === activity.artifactId)) continue
+        if ((reply.artifacts?.length ?? 0) >= 32) break
+        const artifact = await importCodexImage(image, thread.threadId, this.hooks.storeArtifact)
+        if (!ownsHistory()) return
+        if (artifact) {
+          (reply.artifacts ??= []).push(artifact)
+          activity.artifactId = artifact.id
+          activity.status = 'complete'
+          if (activity.summary === codexImageUnavailable) activity.summary = undefined
+        } else {
+          activity.status = 'error'
+          activity.summary = codexImageUnavailable
+        }
+      }
     }
     this.save();this.publish(true)
   }
@@ -1321,6 +1381,10 @@ export class ChatController {
     await this.renderNativeTurn(generation, reply, provider.streamMessage(messages, {
       signal, effort:config.effort, permissionMode:config.agentMode ?? 'ask', conversationId:session.id, executionId:reply.id,
       context:prepared.context,
+      storeArtifact: this.hooks.storeArtifact && (input => {
+        if ((reply.artifacts?.length ?? 0) >= 32) throw new ChatError('This reply has reached its attachment limit.')
+        return this.hooks.storeArtifact!(input)
+      }),
       onStreamPhase: phase => {
         if (this.generation !== generation || !reply.execution || reply.execution.streamPhase === phase) return
         reply.execution.streamPhase = phase
@@ -1352,6 +1416,10 @@ export class ChatController {
       },
       requestApproval:(title,description,approvalSignal,changes) => this.executionScope.run(session.id,()=>this.approve({title,description,changes,fullAccessEligible:false},approvalSignal)),
     }), 'Codex')
+    if (reply.status === 'complete' && this.hooks.codexVideoRoots) {
+      await this.attachCodexVideos(reply, prepared.cwd, () => this.hooks.codexVideoRoots!(session),
+        () => !this.disposed && this.generation === generation && !signal.aborted && ownsCurrentRoute(), signal)
+    }
     } finally { await prepared.computer?.dispose?.() }
   }
   private resolveQuestion(reply: ChatMessage, requestId: string, threadId?: string): void {
@@ -1463,19 +1531,69 @@ export class ChatController {
     }), 'Cursor ACP')
   }
 
+  retainObservation(activityId: string, images: string[]): void {
+    const reply = this.state.messages.find(message => message.id === this.generation?.id)
+    const activity = reply?.execution?.activities.find(entry => entry.id === activityId)
+    if (activity) rememberActivityImages(activity, images)
+  }
+
+  private readonly activityImageWrites = new WeakMap<ChatMessage, Promise<void>>()
+
+  async snapshotActivityImage(session: Conversation, reply: ChatMessage, activity: AgentActivity, signal?: AbortSignal): Promise<void> {
+    const path = activity.targetPaths?.[0]
+    const store = this.hooks.storeArtifact
+    if (!path || !store || !this.hooks.activityImagesAllowed?.() || !isViewedImage(activity.tool) || activity.status !== 'complete') return
+    const owns = () => !this.disposed && !signal?.aborted && this.hooks.activityImagesAllowed?.() &&
+      this.getSession(session.id) === session && session.messages.includes(reply) && reply.execution?.activities.includes(activity)
+    const pending = (this.activityImageWrites.get(reply) ?? Promise.resolve()).then(async () => {
+      if (!owns() || activity.artifactId) return
+      const roots = this.hooks.codexVideoRoots && activity.tool === 'codex.imageView'
+        ? await this.hooks.codexVideoRoots(session)
+        : (await Promise.all(session.workspaces.map(workspace => this.hooks.workspaceRoot?.(workspace.id).catch(() => undefined)))).filter((root): root is string => !!root)
+      if (!owns()) return
+      const cwd = reply.execution?.routing?.workingDirectory ?? (activity.tool === 'codex.imageView' ? session.nativeCodex?.cwd : undefined) ?? roots[0]
+      const image = await readViewedImage(path, cwd, roots, signal)
+      if (!image || !owns()) return
+      const hash = createHash('sha256').update(image.bytes).digest('hex')
+      let artifact = reply.artifacts?.find(entry => entry.activityImageHash === hash)
+      if (!artifact && (reply.artifacts?.length ?? 0) < 32) {
+        const extension = image.mimeType === 'image/jpeg' ? 'jpg' : image.mimeType.split('/')[1]
+        const saved = await store({ ...image, name: 'Viewed image.' + extension })
+        if (!owns()) return
+        artifact = { ...saved, activityImageHash: hash }
+        ;(reply.artifacts ??= []).push(artifact)
+      }
+      if (artifact) {
+        activity.artifactId = artifact.id
+        this.save()
+      }
+    }).catch(() => { /* An unavailable image must not fail the tool or the turn. */ })
+    this.activityImageWrites.set(reply, pending)
+    await pending
+  }
+
+  private async snapshotStreamImage(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'activity' }>, signal: AbortSignal) {
+    if (!isViewedImage(chunk.tool) || chunk.status !== 'complete') return
+    const activity = reply.execution?.activities.find(entry => entry.id === chunk.id)
+    if (activity) await this.snapshotActivityImage(this.current(), reply, activity, signal)
+  }
+
   private recordStreamActivity(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'activity' }>): void {
     const execution = reply.execution
     if (!execution) return
-    const { type: _type, changes, ...fields } = chunk
+    const { type: _type, changes, imageOutputs, ...fields } = chunk
     const now = Date.now()
     const existing = execution.activities.find((activity) => activity.id === chunk.id)
     if (!existing) {
       if (execution.activities.length >= 500) return
-      execution.activities.push({ ...fields, changes, startedAt: now, finishedAt: chunk.status === 'running' ? undefined : now })
+      const activity = { ...fields, changes, startedAt: now, finishedAt: chunk.status === 'running' ? undefined : now }
+      execution.activities.push(activity)
+      if (imageOutputs?.length) rememberActivityImages(activity, imageOutputs)
       this.timeline(reply, 'activity', undefined, chunk.id)
     } else {
       if (existing.finishedAt !== undefined && chunk.status === 'running') return
       Object.assign(existing, fields)
+      if (imageOutputs?.length) rememberActivityImages(existing, imageOutputs)
       if (chunk.status !== 'running') existing.finishedAt ??= now
       if (changes?.length) {
         const merged = new Map((existing.changes ?? []).map((change) => [change.id, change]))
@@ -1485,6 +1603,31 @@ export class ChatController {
     }
   }
 
+  private recordNativeText(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'text' }>): void {
+    const entries = reply.execution?.timeline
+    const item = chunk.itemId ? entries?.find(event => event.kind === 'text' && event.textItemId === chunk.itemId) : undefined
+    if (!item || !entries) {
+      const text = chunk.text.slice(0, Math.max(0, MAX_RESPONSE_LENGTH - reply.content.length))
+      reply.content += text
+      this.timeline(reply, 'text', text, undefined, chunk.itemId)
+      return
+    }
+
+    // A native item may deliver its final text or paragraph separator after
+    // tools start. Update the original message without opening a new group.
+    const previous = item.text ?? ''
+    const prefix = chunk.replace ? '' : previous
+    const remaining = MAX_RESPONSE_LENGTH - (reply.content.length - previous.length + prefix.length)
+    item.text = prefix + chunk.text.slice(0, Math.max(0, remaining))
+    if (!previous.trim() && item.text.trim() && entries.at(-1) !== item) {
+      // A leading whitespace delta did not yet display an assistant message.
+      entries.splice(entries.indexOf(item), 1)
+      item.createdAt = Date.now()
+      entries.push(item)
+    }
+    reply.content = entries.flatMap(event => event.kind === 'text' ? [event.text ?? ''] : []).join('')
+  }
+
   private async renderNativeTurn(generation: Generation, reply: ChatMessage, stream: AsyncIterable<AIChunk>, name: string): Promise<void> {
     let complete = false
     const signal = generation.abort.signal
@@ -1492,26 +1635,12 @@ export class ChatController {
       if (this.generation !== generation || signal.aborted) return
       if (chunk.type === 'done') {complete=true;break}
       if (chunk.type === 'text') {
-        if (chunk.replace && chunk.itemId && reply.execution?.timeline) {
-          const entries = reply.execution.timeline
-          const replaced = entries.find((event) => event.kind === 'text' && event.textItemId === chunk.itemId)
-          if (replaced) {
-            const remaining = entries.filter((event) => event.kind !== 'text' || event.textItemId !== chunk.itemId)
-            const otherLength = remaining.reduce((length, event) => length + (event.kind === 'text' ? event.text?.length ?? 0 : 0), 0)
-            replaced.text = chunk.text.slice(0, Math.max(0, MAX_RESPONSE_LENGTH - otherLength))
-            reply.execution.timeline = entries.filter((event) => event === replaced || event.kind !== 'text' || event.textItemId !== chunk.itemId)
-            reply.content = reply.execution.timeline.flatMap((event) => event.kind === 'text' ? [event.text ?? ''] : []).join('')
-            if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(), 40)
-            continue
-          }
-        }
-        // The native agent keeps the full response when the local display reaches its cap.
-        const text = chunk.text.slice(0,Math.max(0,MAX_RESPONSE_LENGTH-reply.content.length))
-        reply.content += text; this.timeline(reply, 'text', text, undefined, chunk.itemId)
+        this.recordNativeText(reply, chunk)
       } else if (chunk.type === 'artifact') {
         reply.artifacts = [...(reply.artifacts ?? []),chunk.artifact].slice(0,32); this.save()
       } else if (chunk.type === 'activity') {
         this.recordStreamActivity(reply, chunk)
+        await this.snapshotStreamImage(reply, chunk, signal)
       }
       if(reply.execution)reply.execution.updatedAt=Date.now()
       if(!this.publishTimer)this.publishTimer=setTimeout(()=>this.publish(),40)
@@ -1957,6 +2086,7 @@ export class ChatController {
         }
         if (chunk.type === 'activity') {
           this.recordStreamActivity(reply, chunk)
+          await this.snapshotStreamImage(reply, chunk, generation.abort.signal)
           if (reply.execution) reply.execution.updatedAt = Date.now()
           if (activityTimeout && chunk.status !== 'running') { this.checkpointTask(reply, session); this.save() }
           if (activityTimeout && chunk.status !== 'running') refreshTaskDeadline()

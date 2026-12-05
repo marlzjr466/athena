@@ -55,7 +55,7 @@ import { PermissionService } from './permissions/permissionService'
 import { ConversationRepository } from './ai/conversationRepository'
 import { UsageLedger, apiUsageAccount } from './ai/usageLedger'
 import { ProviderUsageService } from './ai/providerUsageService'
-import { WorkspaceService } from './ai/workspaceService'
+import { FULL_MAC_WORKSPACE_ID, WorkspaceService } from './ai/workspaceService'
 import { ProjectIntelligence } from './ai/projectIntelligence'
 import { SlashCommandService } from './ai/slashCommandService'
 import { AttachmentService, decodeAttachmentImage } from './ai/attachmentService'
@@ -309,6 +309,7 @@ else {
           floating.webContents.send(IPC.voiceSubmissionEnded,id,reply.status==='complete')
       },
       approvalChanged: event => taskNotifications?.approval(event),
+      activityImagesAllowed: filesAllowed,
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       childModel: config => config.accountRoute && config.model ? unifiedAccounts.model(config.accountRoute, config.model) : undefined,
       accountIdentity: async () => {
@@ -504,6 +505,17 @@ else {
         for(const turn of history.data)rows.push({turn,items:await codexCLI.items(state.threadId,turn.id)})
         return rows
       },
+      codexVideoRoots: async conversation => {
+        const granted = await Promise.all(conversation.workspaces.filter(workspace => workspace.id !== FULL_MAC_WORKSPACE_ID)
+          .map(workspace => workspaces.authorizedRoot(workspace.id).catch(() => undefined)))
+        const roots = granted.filter((root): root is string => root !== undefined)
+        const managed = await realpath(join(app.getPath('userData'), 'codex-workspaces')).catch(() => undefined)
+        if (managed && /^[\da-f-]{36}$/i.test(conversation.id)) {
+          const directory = join(managed, conversation.id)
+          if (await realpath(directory).catch(() => undefined) === directory) roots.push(directory)
+        }
+        return roots
+      },
       releaseCursor: id => cursorACP.releaseSession(id),
       releaseAntigravity: id => { void antigravityACP.releaseSession(id) },
       prepareACPAttachments: async (conversation, user, signal) => {
@@ -650,6 +662,7 @@ else {
       beforeAction: event => event.ownership?.origin === 'athena-local' ? narrator?.beforeAction(event) ?? Promise.resolve(undefined) : Promise.resolve(undefined),
       visualTurn: reply => controller?.coreActivity.chat(reply),
       taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
+      activityImagesAllowed: filesAllowed,
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       changed: snapshot => {
         controller!.setVoiceAutomationProgress(snapshot.automationProgress)
@@ -693,6 +706,7 @@ else {
       phase: (phase, owner) => localActivity.phase(phase, owner),
       visualTurn: reply => controller?.coreActivity.chat(reply),
       taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
+      activityImagesAllowed: filesAllowed,
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
       changed: snapshot => {
         localActivity.activity(snapshot)

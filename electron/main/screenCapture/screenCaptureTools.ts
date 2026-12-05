@@ -40,6 +40,7 @@ export class ScreenCaptureTools {
           images = windowId && this.platform.captureWindow ? await this.platform.captureWindow(displays[0], signal) : await this.platform.capture(displays, signal)
           signal.throwIfAborted(); assertAccess()
           if (!this.allowed()) { images = undefined; summary = 'Screen permission changed during capture. Images discarded without transmission.'; return failure(summary) }
+          chat.retainObservation(captureActivity, images.map(image => image.dataURL))
           used = true
           // Invalidate any earlier durable checkpoint. Later checkpoints for this
           // request are suppressed, including opaque reasoning/compaction items.

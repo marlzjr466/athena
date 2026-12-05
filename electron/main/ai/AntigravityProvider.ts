@@ -1,3 +1,4 @@
+import { acpActivityImages } from './activityImages'
 import type { AIChunk, ChatMessage } from '../../../shared/chat'
 import type { ReasoningEffort } from '../../../shared/conversations'
 import { ChatError, type AIProvider, type StreamOptions } from './AIProvider'
@@ -217,7 +218,9 @@ export class AntigravityProvider implements AIProvider {
           if (status !== 'running') { trace('tool-finished', { operationId: id, tool, status, observedToolDurationMs: Math.round(performance.now() - (toolStarted.get(id) ?? performance.now())) }); toolStarted.delete(id) }
           options.onMeaningfulProgress?.(); options.onStreamPhase?.(pendingPermissions.size ? 'waiting-approval' : status === 'running' ? 'running-tools' : 'waiting-model')
           const output = Array.isArray(update.content) ? update.content.flatMap(part => part?.type === 'content' && part.content?.type === 'text' && typeof part.content.text === 'string' ? [part.content.text] : []).join('\n') : ''
-          enqueue({ type: 'activity', id, tool, label: title, status, targetPaths, ...(output ? { fullOutput: redactOutput(output).slice(0, 70_000) } : {}) })
+          enqueue({ type: 'activity', id, tool, label: title, status, targetPaths,
+            imageOutputs: status === 'complete' && !options.voiceOnly ? acpActivityImages(update.content) : undefined,
+            ...(output ? { fullOutput: redactOutput(output).slice(0, 70_000) } : {}) })
           if (fileChanges) {
             if (operation && status === 'running') void fileChanges.begin(id, operation, update)
             else if (status !== 'running') {

@@ -1477,7 +1477,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
   }, true)
   conversationHandle(IPC.chatContext, (input, event) => {
     if (event.sender.id === controller.windows.panel.webContents.id && (!input || typeof input !== 'object' || !('action' in input)
-      || !['connect', 'browse', 'attach-source', 'pick-files', 'remove', 'import-pasted', 'rename', 'update-text', 'preview', 'preview-artifact', 'artifact-url', 'download-artifact', 'open-artifact'].includes(String(input.action)))) throw new Error('This file operation requires the control center.')
+      || !['connect', 'browse', 'attach-source', 'pick-files', 'remove', 'import-pasted', 'rename', 'update-text', 'preview', 'preview-artifact', 'artifact-url', 'activity-image-urls', 'download-artifact', 'open-artifact'].includes(String(input.action)))) throw new Error('This file operation requires the control center.')
     return context?.run(input) ?? { ok: false, message: 'File context is unavailable.' }
   }, true)
   conversationHandle(IPC.chatSession, async (input, event) => {

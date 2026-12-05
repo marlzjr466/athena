@@ -11,7 +11,7 @@ const mimeTypes: Record<string, string> = {
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
 }
 
-type ArtifactResolver = (token: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>
+type ArtifactResolver = (token: string) => Promise<{ bytes: Uint8Array; mimeType: string; transient?: boolean } | null>
 let resolveArtifact: ArtifactResolver | undefined
 
 /**
@@ -43,7 +43,7 @@ export function installAthenaRendererHandler(): void {
         const asset = await resolveArtifact(token)
         if (!asset) return new Response('Not found', { status: 404 })
         const size=asset.bytes.byteLength
-        const headers=new Headers({'Content-Type':asset.mimeType,'Accept-Ranges':'bytes','Content-Security-Policy':"default-src 'none'",'X-Content-Type-Options':'nosniff','Cache-Control':'private, max-age=60'})
+        const headers=new Headers({'Content-Type':asset.mimeType,'Accept-Ranges':'bytes','Content-Security-Policy':"default-src 'none'",'X-Content-Type-Options':'nosniff','Cache-Control':asset.transient ? 'no-store' : 'private, max-age=60'})
         const origin=request.headers.get('Origin')
         if(origin==='athena://renderer'||(!app.isPackaged && origin && /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(origin))) headers.set('Access-Control-Allow-Origin',origin)
         const range=request.headers.get('range')

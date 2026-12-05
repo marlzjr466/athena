@@ -8,6 +8,7 @@ import type { AIChunk, ChatMessage } from '../../../shared/chat'
 import type { NativeCodexThread } from '../../../shared/codex'
 import type { AgentMode, ChangePreview, CommandActionKind } from '../../../shared/agent'
 import { ChatError, type AIProvider, type StreamOptions } from './AIProvider'
+import { codexImageUnavailable, importCodexImage, isCompletedCodexImage } from './codexImages'
 import { CODEX_FRAME_BYTES, codexRequest, CodexCLIService, type RpcReply, type CodexAppServerProcess } from './codexCLIService'
 import { log } from '../logger'
 import type { ThreadStartResponse } from './codexProtocol/v2/ThreadStartResponse'
@@ -108,7 +109,10 @@ export function nativeItemActivity(item: ThreadItem, completed: boolean): Extrac
   } else if (item.type === 'imageGeneration') {
     result.label = item.savedPath ? codexDisplay(item.savedPath.split(/[\\/]/).at(-1) ?? '').slice(0, 160) : 'Image generation'
     if (item.savedPath) result.targetPaths = [codexDisplay(item.savedPath).slice(0, 2000)]
-    if (item.failure) result.summary = codexDisplay(JSON.stringify(item.failure)).slice(0, 8000)
+    if (item.failure) {
+      result.status = 'error'
+      result.summary = codexDisplay(JSON.stringify(item.failure)).slice(0, 8000)
+    }
   } else if (item.type === 'reasoning') result.summary = codexDisplay(item.summary.join('\n')).slice(0, 8000)
   else if (item.type === 'plan') result.summary = codexDisplay(item.text).slice(0, 8000)
   else if (item.type === 'collabAgentToolCall') {
@@ -462,6 +466,28 @@ export class CodexAppServerProvider implements AIProvider {
         await rpc!.request('turn/steer',{threadId:interruptible.threadId,expectedTurnId:interruptible.turnId,clientUserMessageId:id,input:[{type:'text',text,text_elements:[]}]})
       })
       const seenItems = new Set<string>()
+      const imageThreadId = state.threadId
+      const reportedImages = new Set<string>()
+      const receiveImage = async function* (item: Extract<ThreadItem, { type: 'imageGeneration' }>): AsyncIterable<AIChunk> {
+        if (host.voiceOnly || reportedImages.has(item.id)) return
+        reportedImages.add(item.id)
+        const activity = nativeItemActivity(item, true)!
+        if (isCompletedCodexImage(item)) {
+          const artifact = await importCodexImage(item, imageThreadId, options.storeArtifact, signal)
+          if (signal.aborted) return
+          if (artifact) {
+            activity.artifactId = artifact.id
+            yield { type: 'artifact', artifact }
+          } else {
+            activity.status = 'error'
+            activity.summary = codexImageUnavailable
+          }
+        } else if (activity.status === 'complete') {
+          activity.status = 'error'
+          activity.summary = 'Codex did not confirm a completed image.'
+        }
+        yield activity
+      }
       const compactionIds = new Map<string, string>()
       const unmatchedCompactions = new Map<string, { itemCount: number; notificationIds: string[] }>()
       const compactionState = (threadId: unknown, turnId: unknown) => {
@@ -538,8 +564,14 @@ export class CodexAppServerProvider implements AIProvider {
           const item = p.item as ThreadItem
           if (!item?.id) continue
           const completed = event.method === 'item/completed'
+          if (item.type === 'imageGeneration' && (p.threadId !== imageThreadId || p.turnId !== state.turnId || host.voiceOnly)) continue
           if (completed && seenItems.has(item.id)) continue
           if (completed) seenItems.add(item.id)
+          if (item.type === 'imageGeneration' && completed) {
+            options.onStreamPhase?.('waiting-model')
+            yield* receiveImage(item)
+            continue
+          }
           if (item.type === 'agentMessage' && p.threadId !== state.threadId) continue
           if (item.type === 'agentMessage' && completed) {
             const previous = canonical.get(item.id) ?? ''
@@ -565,6 +597,16 @@ export class CodexAppServerProvider implements AIProvider {
                   compactionIds.set(item.id, id)
                 }
                 activity.id = id
+              }
+              if (completed && activity.status === 'complete' && !host.voiceOnly && !replayedHistory && p.threadId === imageThreadId) {
+                if (item.type === 'dynamicToolCall' && item.success && cuaToolNames.has(item.tool)) {
+                  activity.imageOutputs = item.contentItems?.flatMap(part => part.type === 'inputImage' ? [part.imageUrl] : []).slice(0, 8)
+                } else if (item.type === 'mcpToolCall' && item.server === 'cua_repl' && item.pluginId === CUA_PLUGIN) {
+                  activity.imageOutputs = item.result?.content.flatMap(part =>
+                    part && typeof part === 'object' && !Array.isArray(part) && part.type === 'image' &&
+                    typeof part.data === 'string' && part.data.length <= 6 * 1024 * 1024 && typeof part.mimeType === 'string'
+                      ? ['data:' + part.mimeType + ';base64,' + part.data] : []).slice(0, 8)
+                }
               }
               options.onStreamPhase?.(completed || item.type === 'reasoning' ? 'waiting-model' : 'running-tools')
               yield activity
@@ -597,11 +639,13 @@ export class CodexAppServerProvider implements AIProvider {
           if (turn.id !== state.turnId) continue
           save({submission:turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'interrupted' : 'failed'})
           if (turn.status !== 'completed') throw new ChatError(codexDisplay(turn.error?.message ?? `Codex turn ${turn.status}. Completed operations remain in native history.`))
+          for (const item of turn.items ?? []) if (item.type === 'imageGeneration') yield* receiveImage(item)
           // Native completed items already contain canonical text. A history read can
           // retransfer every screenshot produced during an otherwise complete turn.
           if (receivedFinalAnswer && !replayedHistory) host.finalText?.([...completedMessages.values()].join('\n\n'))
           else {
             const finalItems = completedHistory ?? await this.service.items(state.threadId,turn.id)
+            for (const { item } of finalItems) if (item.type === 'imageGeneration') yield* receiveImage(item)
             host.finalText?.(finalItems.flatMap(({item})=>item.type==='agentMessage' ? [item.text] : []).join('\n\n'), finalItems)
           }
           yield {type:'done'}; return

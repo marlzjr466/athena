@@ -5,7 +5,7 @@ import { ChatController } from '../electron/main/ai/chatController'
 import { ChatError, type AIProvider, type StreamOptions } from '../electron/main/ai/AIProvider'
 import type { AIChunk } from '../shared/chat'
 import { ConversationRepository } from '../electron/main/ai/conversationRepository'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ThreadItemEntry } from '../electron/main/ai/codexProtocol/v2/ThreadItemEntry'
@@ -15,10 +15,14 @@ it('keeps native activity between progress and final text when the turn complete
   const provider: AIProvider = { nativeCodex: true, testConnection: async () => true, async *streamMessage(_messages, options) {
     yield { type: 'text', text: 'Reviewing', itemId: 'progress' }
     yield { type: 'activity', id: 'command', tool: 'codex.commandExecution', label: 'npm test', status: 'running' }
+    yield { type: 'text', text: ' the project.\n\n', itemId: 'progress' }
+    yield { type: 'text', text: 'Running a verification.\n\n', itemId: 'verification' }
+    yield { type: 'activity', id: 'verify', tool: 'codex.commandExecution', label: 'npm run verify', status: 'running' }
     yield { type: 'activity', id: 'command', tool: 'codex.commandExecution', label: 'npm test', status: 'complete' }
     yield { type: 'text', text: 'Checking the tests.\n\n', itemId: 'progress', replace: true }
+    yield { type: 'activity', id: 'verify', tool: 'codex.commandExecution', label: 'npm run verify', status: 'complete' }
     yield { type: 'text', text: 'Tests passed.\n\n', itemId: 'final' }
-    options?.nativeCodex?.finalText?.('Checking the tests.\n\nTests passed.')
+    options?.nativeCodex?.finalText?.('Checking the tests.\n\nRunning a verification.\n\nTests passed.')
     yield { type: 'done' }
   } }
   const chat = new ChatController({ provider: async () => provider, nativeExecution: () => true,
@@ -27,10 +31,12 @@ it('keeps native activity between progress and final text when the turn complete
     expect(chat.send({ text: 'Check the tests.' }).ok).toBe(true)
     await vi.waitFor(() => expect(chat.current().messages.at(-1)?.status).toBe('complete'))
     const reply = chat.current().messages.at(-1)
-    expect(reply?.content).toBe('Checking the tests.\n\nTests passed.')
+    expect(reply?.content).toBe('Checking the tests.\n\nRunning a verification.\n\nTests passed.')
     expect(reply?.execution?.timeline?.filter(event => event.kind === 'text' || event.kind === 'activity')).toMatchObject([
       { kind: 'text', text: 'Checking the tests.\n\n' },
       { kind: 'activity', activityId: 'command' },
+      { kind: 'text', text: 'Running a verification.\n\n' },
+      { kind: 'activity', activityId: 'verify' },
       { kind: 'text', text: 'Tests passed.\n\n' },
     ])
   } finally { chat.dispose() }
@@ -62,6 +68,81 @@ it('restores old Codex turns from native item order and retains intact timeline 
     expect(session.messages[0].execution?.activities).toMatchObject([{ id: 'image', summary: 'Saved receipt' }])
     expect(session.messages[1].execution?.timeline).toMatchObject([{ id: 'saved-id', kind: 'text' }])
   } finally { chat.dispose() }
+})
+
+it('recovers a missing image on history refresh without generating or saving it twice', async () => {
+  const item: ThreadItemEntry['item'] = {
+    type:'imageGeneration', id:'image', status:'completed', failure:null, revisedPrompt:null, generationId:null,
+    result:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=',
+  }
+  const turn: Turn = {id:'old',rootTurnId:null,items:[],itemsView:'notLoaded',status:'completed',error:null,startedAt:1,completedAt:4,durationMs:3000}
+  const nativeHistory = vi.fn(async () => [{turn,items:[{turnId:turn.id,item,startedAtMs:2000,completedAtMs:3000}]}])
+  const artifact = {id:'saved-image',name:'Generated image.png',mimeType:'image/png',size:68,createdAt:1,storageKey:'fixture.png'}
+  const storeArtifact = vi.fn(async () => artifact)
+  const provider = vi.fn(async () => { throw new Error('History must not start a turn') })
+  const chat = new ChatController({provider,nativeExecution:()=>true,nativeHistory,storeArtifact,phase:()=>{},changed:()=>{}})
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    const session = chat.current()
+    session.nativeCodex = {threadId:'thread',cwd:'/fixture',account:'fixture'}
+    session.messages = [{id:randomUUID(),nativeTurnId:turn.id,role:'assistant',status:'complete',createdAt:1000,content:'',execution:{
+      startedAt:1000,updatedAt:4000,status:'complete',
+      activities:[{id:'image',tool:'codex.imageGeneration',label:'Image generation',startedAt:2000,status:'complete'}],
+      timeline:[{id:'existing-activity',kind:'activity',activityId:'image',createdAt:2000}],
+    }}]
+    await chat.refreshNativeHistory()
+    clock.mockReturnValue(Date.now()+11_000)
+    await chat.refreshNativeHistory()
+    const reply = session.messages[0]
+    expect(reply.artifacts).toEqual([artifact])
+    expect(reply.execution?.activities[0]).toMatchObject({id:'image',artifactId:artifact.id,status:'complete'})
+    expect(reply.execution?.timeline?.[0]?.id).toBe('existing-activity')
+    expect(nativeHistory).toHaveBeenCalledTimes(2)
+    expect(storeArtifact).toHaveBeenCalledOnce()
+    expect(provider).not.toHaveBeenCalled()
+  } finally { clock.mockRestore(); chat.dispose() }
+})
+
+it('attaches a linked native video in a live reply and recovers an older video once', async () => {
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), 'athena-codex-video-history-'))
+  const video = Buffer.from('000000186674797069736f6d0000020069736f6d6d703432','hex')
+  const liveName = 'Green Waterfalls.mp4', oldName = 'Previous Waterfalls.mp4'
+  const turn: Turn = {id:'older-video',rootTurnId:null,items:[],itemsView:'notLoaded',status:'completed',error:null,startedAt:1,completedAt:4,durationMs:3000}
+  const oldText = `[Download video](<${join(cwd, oldName)}>)`
+  const content = `[Download video](<${join(cwd, liveName)}>)`
+  const nativeHistory = vi.fn(async () => [{turn,items:[{turnId:turn.id,startedAtMs:2000,completedAtMs:3000,item:{
+    type:'agentMessage' as const,id:'older-text',text:oldText,phase:'final_answer' as const,moderation:null,memoryCitation:null,delivery:null,questions:null,
+  }}]}])
+  const storeArtifact = vi.fn<NonNullable<StreamOptions['storeArtifact']>>(async input => ({
+    id:randomUUID(),name:input.name,mimeType:input.mimeType,storageKey:'fixture.mp4',createdAt:1,size:input.bytes.length,
+  }))
+  const provider: AIProvider = {nativeCodex:true,testConnection:async()=>true,async *streamMessage() {
+    yield {type:'text',text:content}
+    yield {type:'done'}
+  }}
+  const chat = new ChatController({
+    provider:async()=>provider,nativeExecution:()=>true,nativeHistory,storeArtifact,codexVideoRoots:async()=>[cwd],phase:()=>{},changed:()=>{},
+    prepareNative:async()=>({cwd,writableRoots:[cwd],context:{attachments:[],repositoryText:'',sources:[]}}),
+  })
+  const clock = vi.spyOn(Date,'now')
+  try {
+    await Promise.all([writeFile(join(cwd,liveName),video),writeFile(join(cwd,oldName),video)])
+    expect(chat.send({text:'Generate a video'}).ok).toBe(true)
+    await vi.waitFor(() => expect(chat.current().messages.at(-1)?.artifacts).toMatchObject([{name:liveName,mimeType:'video/mp4'}]))
+    const session = chat.current()
+    session.nativeCodex = {threadId:'thread',cwd,account:'fixture'}
+    session.messages.unshift({id:randomUUID(),nativeTurnId:turn.id,role:'assistant',status:'complete',createdAt:1000,content:oldText})
+    await chat.refreshNativeHistory()
+    expect(session.messages[0].artifacts).toMatchObject([{name:oldName,mimeType:'video/mp4'}])
+    clock.mockReturnValue(Date.now()+11_000)
+    await chat.refreshNativeHistory()
+    expect(session.messages[0].artifacts).toHaveLength(1)
+    expect(storeArtifact).toHaveBeenCalledTimes(2)
+  } finally {
+    clock.mockRestore()
+    chat.dispose()
+    await rm(cwd,{recursive:true,force:true})
+  }
 })
 
 it('returns an unsubmitted oversized native message to the composer for editing and retry', async () => {

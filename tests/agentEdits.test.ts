@@ -100,8 +100,15 @@ describe('version-checked local file changes', () => {
 })
 describe('request elapsed duration', () => {
   it('formats timestamps including background time and 90 seconds', () => {
-    expect(elapsedLabel(10_000, 100_000)).toBe('Worked for 1m and 30s')
-    expect(elapsedLabel(10_000, 15_000, true)).toBe('Working for 5s…')
+    expect(elapsedLabel(10_000, 100_000)).toBe('Worked for 1min 30s')
+    expect(elapsedLabel(10_000, 15_000, true)).toBe('Working for 5s...')
     expect(elapsedLabel(10_000, 5000)).toBe('Worked for 0s')
+    for (const [seconds, label] of [
+      [8, '8s'], [60, '1min 0s'], [65, '1min 5s'], [2702, '45min 2s'], [3599, '59min 59s'],
+      [3600, '1hr 0min 0s'], [3782, '1hr 3min 2s'], [4388, '1hr 13min 8s'], [7565, '2hr 6min 5s'],
+    ] as const) {
+      expect(elapsedLabel(0, seconds * 1000)).toBe(`Worked for ${label}`)
+      expect(elapsedLabel(0, seconds * 1000, true)).toBe(`Working for ${label}...`)
+    }
   })
 })

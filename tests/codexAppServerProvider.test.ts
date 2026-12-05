@@ -6,6 +6,11 @@ import type { StreamOptions } from '../electron/main/ai/AIProvider'
 import { CodexAppServerProvider, nativeCodexPolicy, nativeItemActivity, preflightCodexTurn } from '../electron/main/ai/CodexAppServerProvider'
 import { codexRequest, type CodexCLIService, type RpcReply } from '../electron/main/ai/codexCLIService'
 import type { TurnStartParams } from '../electron/main/ai/codexProtocol/v2/TurnStartParams'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ArtifactService } from '../electron/main/ai/artifactService'
+import { importCodexImage } from '../electron/main/ai/codexImages'
 const messages:ChatMessage[]=[{id:'u1',role:'user',content:'Inspect the fixture.',status:'complete',createdAt:1}]
 function fixture(state?:NativeCodexThread){
   const listeners=new Set<(e:RpcReply)=>void>(),requests=new Set<(e:RpcReply)=>void>()
@@ -26,6 +31,61 @@ function fixture(state?:NativeCodexThread){
   return {provider,options,collect,emit,rpc,service,connection,persist,requests,abort,requestUserInput}
 }
 describe('native Codex execution ownership',()=>{
+  it('publishes one image artifact for a completed native image and reports missing bytes honestly', async () => {
+    const f = fixture()
+    const image = { type: 'imageGeneration', id: 'image', status: 'completed', failure: null, revisedPrompt: null, generationId: null,
+      result: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=' }
+    const unavailable = { ...image, id: 'unavailable', result: '', fileId: 'unresolved-image-handle' }
+    const artifact = { id: 'stored-image', name: 'Generated image.png', mimeType: 'image/png', size: 68, createdAt: 1, storageKey: 'fixture.png' }
+    const store = vi.fn(async () => artifact)
+    f.options.storeArtifact = store
+    const original = f.rpc.request.getMockImplementation()!
+    f.rpc.request.mockImplementation(async (method, params) => {
+      if (method !== 'turn/start') return original(method, params)
+      setTimeout(() => {
+        for (const item of [image, image, unavailable]) {
+          f.emit({method:'item/completed',params:{threadId:'thread-1',turnId:'turn-1',item}})
+        }
+        f.emit({method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'completed',items:[image]}}})
+      }, 0)
+      return {turn:{id:'turn-1'}}
+    })
+    const chunks = await f.collect()
+    expect(store).toHaveBeenCalledExactlyOnceWith({
+      name: 'Generated image.png', mimeType: 'image/png', bytes: Buffer.from(image.result, 'base64'), provider: 'codex-subscription',
+    })
+    expect(chunks).toContainEqual({type:'artifact',artifact})
+    expect(chunks).toContainEqual(expect.objectContaining({type:'activity',id:'image',status:'complete',artifactId:artifact.id}))
+    expect(chunks).toContainEqual(expect.objectContaining({type:'activity',id:'unavailable',status:'error'}))
+    expect(chunks.at(-1)).toEqual({type:'done'})
+  })
+  it('copies a saved image only from the owning Codex image directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'athena-codex-images-'))
+    vi.stubEnv('CODEX_HOME', root)
+    try {
+      const threadRoot = join(root, 'generated_images', 'thread-1')
+      await mkdir(threadRoot, {recursive:true})
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMZkAAAAASUVORK5CYII=', 'base64')
+      const savedPath = join(threadRoot, 'image.png')
+      const outside = join(root, 'unrelated.png')
+      const link = join(threadRoot, 'link.png')
+      await writeFile(savedPath, png)
+      await writeFile(outside, png)
+      await symlink(outside, link, 'file')
+      const item = { type:'imageGeneration' as const, id:'image', status:'completed', failure:null, revisedPrompt:null, generationId:null, result:'' }
+      const artifacts = new ArtifactService(join(root, 'artifacts'))
+      const store: NonNullable<StreamOptions['storeArtifact']> = ({name,mimeType,bytes,provider}) => artifacts.store(name,mimeType,bytes,{provider})
+      const stored = await importCodexImage({...item,savedPath}, 'thread-1', store)
+      expect(stored).toMatchObject({status:'ready',mimeType:'image/png',width:1,height:1})
+      expect(await artifacts.read(stored!)).toEqual(png)
+      expect(await importCodexImage({...item,savedPath}, 'different-thread', store)).toBeUndefined()
+      expect(await importCodexImage({...item,savedPath:outside}, 'thread-1', store)).toBeUndefined()
+      expect(await importCodexImage({...item,savedPath:link}, 'thread-1', store)).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, {recursive:true,force:true})
+    }
+  })
   it('sends mixed attachments in order using saved image references and complete prompt text', async () => {
     const f = fixture()
     const notes = 'Keep every line intact.\n'.repeat(3000)

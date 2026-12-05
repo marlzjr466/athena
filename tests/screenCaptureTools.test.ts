@@ -10,7 +10,7 @@ function setup() {
   const image = { display, dataURL: 'data:image/jpeg;base64,c2NyZWVu', width: 1600, height: 900, capturedAt: 1000 }
   const platform: ScreenCapturePlatform = { displays: vi.fn(() => [display]), capture: vi.fn(async () => [image]), dispose: vi.fn() }
   const session = { contextCheckpoint: { old: 'checkpoint' } as unknown }
-  const chat = { current: () => ({ id: selected, config: { model: 'gpt-4.1', agentMode: 'advanced' } }), getSession: () => session, sessionChanged: vi.fn(), activity: vi.fn(() => 'activity'), finishActivity: vi.fn(), approve: vi.fn<ChatController['approve']>(async () => true), beforeAction: vi.fn(async () => {}) }
+  const chat = { current: () => ({ id: selected, config: { model: 'gpt-4.1', agentMode: 'advanced' } }), getSession: () => session, sessionChanged: vi.fn(), activity: vi.fn(() => 'activity'), finishActivity: vi.fn(), retainObservation: vi.fn(), approve: vi.fn<ChatController['approve']>(async () => true), beforeAction: vi.fn(async () => {}) }
   const registry = new ScreenCaptureTools(platform, () => true, () => allowed)
   const tools = registry.create(chat as unknown as ChatController, 'session'), abort = new AbortController()
   const call = (name = 'read_screen', input: unknown = {}) => tools.execute(name, input, abort.signal)
@@ -63,6 +63,7 @@ describe('screen awareness permission and lifetime', () => {
     const f = setup()
     const output = await f.call()
     expect(output).not.toContain('base64')
+    expect(f.chat.retainObservation).toHaveBeenCalledWith('activity', [f.image.dataURL])
     expect(f.tools.formatOutput?.(output)).toContainEqual({ type: 'input_image', detail: 'high', image_url: f.image.dataURL })
     expect(await f.call('capture_screen')).toBe(output)
     expect(f.platform.capture).toHaveBeenCalledTimes(1)

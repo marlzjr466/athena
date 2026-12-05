@@ -48,29 +48,65 @@ describe('conversation message presentation', () => {
   it('shows an early streaming indicator and no premature copy or retry', () => {
     render(<ChatMessage message={{ ...message, role: 'assistant', content: '', status: 'streaming' }} canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.getByRole('status')).toHaveTextContent('Thinking')
-    expect(screen.getByText('Thinking')).toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('Thinking...')).toHaveClass('agent-status-shimmer')
     expect(screen.queryByRole('button')).toBeNull()
   })
   it('moves the shimmer to the latest activity after commentary and clears it on completion', () => {
     const reply: Message = { ...message, role: 'assistant', content: 'Checking the result.', status: 'streaming' }
     const execution: NonNullable<Message['execution']> = { startedAt: 1, updatedAt: 5, status: 'working', streamPhase: 'waiting-model', activities: [
       { id: 'terminal', tool: 'codex.commandExecution', label: 'npm test', startedAt: 2, status: 'complete' },
-      { id: 'read', tool: 'codex.commandExecution', label: "sed -n '1,30p' src/app.ts && rg TODO src", commandParts: [{ kind: 'read', path: 'src/app.ts' }, { kind: 'search', query: 'TODO', path: 'src' }], startedAt: 4, status: 'complete' },
+      { id: 'read', tool: 'codex.commandExecution', label: "sed -n '1,30p' src/app.ts && rg TODO src", commandParts: [{ kind: 'read', path: 'src/app.ts' }, { kind: 'search', query: 'TODO', path: 'src' }], startedAt: 4, status: 'running' },
     ], timeline: [
       { id: 'first', kind: 'activity', activityId: 'terminal', createdAt: 2 },
       { id: 'progress', kind: 'text', text: reply.content, createdAt: 3 },
       { id: 'latest', kind: 'activity', activityId: 'read', createdAt: 4 },
     ] }
     const view = render(<ChatMessage message={{ ...reply, execution }} canRetry retryDisabled onRetry={() => {}} />)
-    expect(screen.queryByText('Thinking')).toBeNull()
+    expect(screen.queryByText('Thinking...')).toBeNull()
     expect(screen.getByText('Ran tests')).not.toHaveClass('agent-status-shimmer')
-    expect(screen.getByText('Read file · Searched code')).toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('File read · Searched code')).toHaveClass('agent-status-shimmer')
     view.rerender(<ChatMessage message={{ ...reply, execution: { ...execution, streamPhase: 'waiting-approval' } }} canRetry retryDisabled onRetry={() => {}} />)
-    expect(screen.queryByText('Waiting for approval')).toBeNull()
-    expect(screen.getByText('Read file · Searched code')).not.toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('Waiting for approval')).not.toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('File read · Searched code')).not.toHaveClass('agent-status-shimmer')
+    const returned = { ...execution, activities: execution.activities.map(activity => ({ ...activity, status: 'complete' as const })) }
+    view.rerender(<ChatMessage message={{ ...reply, execution: returned }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getAllByText('Thinking...')).toHaveLength(1)
+    expect(screen.getByText('Thinking...').compareDocumentPosition(screen.getByRole('timer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    for (const [status, executionStatus] of [['error', 'error'], ['stopped', 'cancelled']] as const) {
+      view.rerender(<ChatMessage message={{ ...reply, status, execution: { ...returned, status: executionStatus } }} canRetry retryDisabled onRetry={() => {}} />)
+      expect(screen.queryByText('Thinking...')).toBeNull()
+    }
+    view.rerender(<ChatMessage message={{ ...reply, execution: { ...returned, streamPhase: 'disconnected' } }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.queryByText('Thinking...')).toBeNull()
     view.rerender(<ChatMessage message={{ ...reply, status: 'complete', execution: { ...execution, status: 'complete' } }} canRetry retryDisabled onRetry={() => {}} />)
     expect(view.container.querySelector('.agent-live-status')).toBeNull()
     expect(view.container.querySelector('.agent-status-shimmer')).toBeNull()
+  })
+  it('uses the question status once and resumes Thinking after acknowledgment', () => {
+    const request = { requestId: 'question', questions: [{ id: 'q', question: 'Which option should I use?', isSecret: false, options: null }] }
+    const reply: Message = { ...message, role: 'assistant', content: '', status: 'streaming', nativeCodexQuestion: request }
+    const execution: NonNullable<Message['execution']> = {
+      startedAt: 1, updatedAt: 2, status: 'working', activities: [],
+      timeline: [{ id: 'question-event', kind: 'question', createdAt: 2, question: { request, status: 'pending' } }],
+    }
+    const view = render(<ChatMessage message={{ ...reply, execution }} sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getAllByText('Waiting for your answer')).toHaveLength(1)
+    expect(screen.queryByText('Thinking...')).toBeNull()
+    execution.timeline![0].question = { request, status: 'submitted' }
+    view.rerender(<ChatMessage message={{ ...reply, execution }} sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getAllByText('Awaiting acknowledgment')).toHaveLength(1)
+    expect(screen.queryByText('Thinking...')).toBeNull()
+    execution.timeline![0].question = { request, status: 'answered', resolvedAt: 3 }
+    view.rerender(<ChatMessage message={{ ...reply, nativeCodexQuestion: undefined, execution }} sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getAllByText('Thinking...')).toHaveLength(1)
+
+    const choice = 'Which option should I use?\n\n1. Current version\n2. New version'
+    view.rerender(<ChatMessage message={{ ...reply, nativeCodexQuestion: undefined, content: choice,
+      execution: { ...execution, timeline: [{ id: 'choice', kind: 'text', createdAt: 4, text: choice }] } }}
+      sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getByRole('button', { name: 'Submit answer' })).toBeVisible()
+    expect(screen.getAllByText('Waiting for your answer')).toHaveLength(1)
+    expect(screen.queryByText('Thinking...')).toBeNull()
   })
   it('places duration before the footer, omits source evidence and usage panels, and puts time beside AI actions', () => {
     const execution: NonNullable<Message['execution']> = {

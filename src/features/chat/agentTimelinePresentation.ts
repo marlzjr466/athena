@@ -1,4 +1,4 @@
-import type { AgentActivity, AgentExecution, TimelineEvent } from '../../../shared/agent'
+import { coalesceTimelineText, type AgentActivity, type AgentExecution, type TimelineEvent } from '../../../shared/agent'
 
 export type ActivityFamily = 'explore' | 'search' | 'terminal' | 'edit' | 'other'
 export type TimelineBlock =
@@ -42,7 +42,7 @@ export function timelineBlocks(execution: AgentExecution, executionId?: string):
     if (currentActivityGroup) blocks.push(currentActivityGroup)
     currentActivityGroup = undefined
   }
-  for (const event of execution.timeline ?? []) {
+  for (const event of coalesceTimelineText(execution.timeline ?? [])) {
     if (event.kind === 'question' || event.kind === 'user-input') {
       flushActivityGroup()
       blocks.push({kind:'interaction',id:event.id,event})

@@ -1,3 +1,4 @@
+import { activityImageReaders, isViewedImage } from './activityImages'
 import { chatComputerInstruction } from '../../../shared/applicationAutomation'
 import { createSearchRecovery, searchRecoveryGuidance } from './searchRecovery'
 import { ProjectGitService } from './projectGitService'
@@ -256,9 +257,57 @@ export class ChatContextService {
       }
       return { ok: true, ...await this.attachments.preview(session.id, attachment) }
     }
+    if (command.action === 'activity-image-urls') {
+      const message = session.messages.find(entry => entry.id === command.messageId)
+      const activity = message?.execution?.activities.find(entry => entry.id === command.activityId)
+      if (!message || !activity || activity.status !== 'complete' || !this.artifacts) return { ok: false }
+      const assets = this.artifacts
+      const url = (token: string) => 'athena://artifact/' + token
+      const viewed = isViewedImage(activity.tool)
+      const allowsPreview = () => viewed ? this.allowed() : this.screenCapture?.isEnabled()
+      if (activity.hasImagePreview && allowsPreview()) {
+        const readers = activityImageReaders(activity)
+        if (readers.length) return {
+          ok: true,
+          imageUrls: readers.map(read => url(assets.createObservationToken(() =>
+            allowsPreview() && this.chat.getSession(session.id) === session && session.messages.includes(message) ? read() : null))),
+        }
+      }
+      if (viewed && !this.allowed()) return { ok: false }
+      const path = viewed ? activity.targetPaths?.[0] : undefined
+      if (path && !activity.artifactId) {
+        // Codex can View an attachment or a previous generated image. Reuse the
+        // conversation-owned bytes rather than reopening an arbitrary path.
+        for (const entry of session.messages) {
+          const attached = entry.attachments?.find(item => this.attachments.matchesImagePath(session.id, item, path))
+          if (attached) {
+            return { ok: true, imageUrls: [url(assets.createObservationToken(async () => {
+              if (!this.allowed() || this.chat.getSession(session.id) !== session ||
+                  !session.messages.includes(message) || !session.messages.includes(entry)) return null
+              return { bytes: await this.attachments.original(session.id, attached), mimeType: 'image/png' }
+            }))] }
+          }
+          const generated = entry.execution?.activities.find(item => item.tool === 'codex.imageGeneration' &&
+            item.targetPaths?.includes(path) && item.artifactId)
+          const image = generated && entry.artifacts?.find(item => item.id === generated.artifactId)
+          if (image?.mimeType.startsWith('image/')) {
+            activity.artifactId = image.id
+            this.chat.sessionChanged()
+            break
+          }
+        }
+        if (!activity.artifactId) await this.chat.snapshotActivityImage(session, message, activity)
+      }
+      if (this.chat.getSession(session.id) !== session || !session.messages.includes(message) || (viewed && !this.allowed())) return { ok: false }
+      const artifact = session.messages.flatMap(entry => entry.artifacts ?? []).find(entry => entry.id === activity.artifactId && entry.mimeType.startsWith('image/'))
+      if (!artifact) return { ok: false }
+      try { return { ok: true, imageUrls: [url(await assets.createAssetToken(artifact))] } }
+      catch { return { ok: false } }
+    }
     if (command.action === 'preview-artifact' || command.action === 'artifact-url' || command.action === 'download-artifact' || command.action === 'open-artifact') {
       const artifact = session.messages.flatMap((message) => [...(message.artifacts??[]).flatMap(a=>command.action==='artifact-url' && a.thumbnail ? [a,a.thumbnail] : [a]), ...(command.action==='artifact-url' && message.mediaPreview ? [message.mediaPreview] : [])]).find((entry) => entry.id === command.id)
       if (!artifact || !this.artifacts) throw new ChatError('Generated file does not belong to this conversation or is unavailable.')
+      if (artifact.activityImageHash && !this.allowed()) return { ok: false }
       if (command.action === 'preview-artifact') return { ok: true, ...await this.artifacts.preview(artifact) }
       if (command.action === 'artifact-url') return { ok: true, assetUrl: `athena://artifact/${await this.artifacts.createAssetToken(artifact)}` }
       if (!this.allowed()) throw new ChatError('Enable Personal File Access before exporting or opening files in another app.')

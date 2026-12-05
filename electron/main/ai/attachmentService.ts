@@ -126,6 +126,9 @@ export class AttachmentService {
     await write(this.path(sessionId, attachment.id, 'bin'), bytes)
     return { size: bytes.length, characters: text.length }
   }
+  matchesImagePath(sessionId: string, attachment: Attachment, path: string): boolean {
+    return attachment.kind === 'image' && this.path(sessionId, attachment.id, 'bin') === path
+  }
   async preview(sessionId: string, attachment: Attachment): Promise<{ preview?: string; text?: string }> {
     if (attachment.kind === 'video') { this.gate(); return { text: 'Video reference · ' + attachment.name + '\nUse Create video to edit or extend this clip.' } }
     const prepared = await this.prepare(sessionId, attachment)

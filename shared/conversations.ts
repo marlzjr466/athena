@@ -63,6 +63,7 @@ export const contextCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('preview'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
   z.object({ action: z.literal('download'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
   z.object({ action: z.literal('preview-artifact'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
+  z.object({ action: z.literal('activity-image-urls'), sessionId: z.string().uuid(), messageId: z.string().uuid(), activityId: z.string().min(1).max(2000) }).strict(),
   z.object({ action: z.literal('artifact-url'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
   z.object({ action: z.literal('download-artifact'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
   z.object({ action: z.literal('open-artifact'), sessionId: z.string().uuid(), id: z.string().uuid() }).strict(),
@@ -76,7 +77,7 @@ export const contextCommandSchema = z.discriminatedUnion('action', [
 export type ContextCommand = z.infer<typeof contextCommandSchema>
 export interface SourceReference { workspace: string; path: string; start: number; end: number }
 export interface ProjectFile { path: string; line: number; excerpt: string }
-export interface ContextResult { ok: boolean; message?: string; root?: string; preview?: string; assetUrl?: string; text?: string; saved?: boolean; files?: ProjectFile[]; total?: number; truncated?: boolean }
+export interface ContextResult { ok: boolean; message?: string; root?: string; preview?: string; assetUrl?: string; imageUrls?: string[]; text?: string; saved?: boolean; files?: ProjectFile[]; total?: number; truncated?: boolean }
 
 // /models lists IDs, not capabilities. Unknown/new models safely use provider defaults.
 // Only known families receive explicit settings; the live catalog remains authoritative.

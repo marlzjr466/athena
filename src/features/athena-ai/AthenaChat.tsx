@@ -43,6 +43,7 @@ function LocalMessage({ message, sessionId, workspaceRoot, retry, command, busy,
   const storedInteraction = message.interaction?.messageId === message.id && (!sessionId || message.interaction.conversationId === sessionId) ? message.interaction : undefined
   const choiceInteraction = assistant && !message.execution?.timeline?.some(event => event.kind === 'question' || event.choicePrompt && message.content.trimEnd().endsWith(event.choicePrompt.trimEnd())) && message.status === 'complete' ? storedInteraction ?? (onAnswerChoice ? parsedChoice?.interaction : undefined) : undefined
   const choiceBody = parsedChoice?.bodyContent ?? visible
+  const visibleArtifacts = message.artifacts?.filter(artifact => !artifact.activityImageHash) ?? []
   return <div className={`chat-message-row ${message.role}`}>
     {!assistant && !!message.attachments?.length && sessionId && <div className="chat-message-attachments"><AttachmentCards sessionId={sessionId} attachments={message.attachments} context={desktop.athenaChatContext} /></div>}
     <article className={`chat-message ${message.role}`} aria-label={assistant ? 'Athena local message' : 'Your local message'}>
@@ -54,7 +55,7 @@ function LocalMessage({ message, sessionId, workspaceRoot, retry, command, busy,
       {message.error && <p className="chat-error" role="alert">{message.error}</p>}
       {message.status === 'stopped' && <p className="chat-message-note">Stopped · partial local response preserved</p>}
     </>}
-    {sessionId && !!message.artifacts?.length && <ArtifactCards sessionId={sessionId} artifacts={message.artifacts} job={message.mediaJob} context={desktop.athenaChatContext} />}
+    {sessionId && visibleArtifacts.length > 0 && <ArtifactCards sessionId={sessionId} artifacts={visibleArtifacts} job={message.mediaJob} context={desktop.athenaChatContext} />}
     {sessionId && message.mediaJob && <MediaJobControls context={desktop.athenaChatContext} message={message} sessionId={sessionId} />}
     {choiceInteraction && <ChatChoices key={choiceInteraction.id} interaction={choiceInteraction} disabled={busy || !onAnswerChoice} onAnswer={onAnswerChoice ?? (async () => false)} />}
     {assistant && !!message.attachments?.length && sessionId && <AttachmentCards sessionId={sessionId} attachments={message.attachments} context={desktop.athenaChatContext} />}

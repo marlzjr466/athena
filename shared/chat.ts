@@ -50,6 +50,7 @@ export interface GeneratedArtifact {
   parentId?: string
   thumbnail?: Omit<GeneratedArtifact,'thumbnail'>
   duration?: number
+  activityImageHash?: string
   storageKey: string
   /** An artifact is only exposed to the renderer after it reaches ready. */
   status?: 'generated' | 'saving' | 'ready' | 'failed' | 'cancelled'
@@ -63,7 +64,7 @@ export interface ChatSnapshot { codexAccess?: import('./codex').CodexAccessStatu
 export interface ChatResult { ok: boolean; message?: string }
 export type AIChunk =
   | { type: 'text'; text: string; itemId?: string; replace?: boolean }
-  | ({ type: 'activity' } & Omit<AgentActivity, 'startedAt' | 'finishedAt' | 'parentActivityId' | 'subagent'>)
+  | ({ type: 'activity'; imageOutputs?: string[] } & Omit<AgentActivity, 'startedAt' | 'finishedAt' | 'parentActivityId' | 'subagent'>)
   | { type: 'interaction'; interaction: ChoiceInteraction }
   | { type: 'artifact'; artifact: GeneratedArtifact }
   | { type: 'done' }

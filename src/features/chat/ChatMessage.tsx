@@ -39,6 +39,7 @@ export function ChatMessage({ message, canRetry, retryDisabled, onRetry, onEdit,
   const storedInteraction = message.interaction?.messageId === message.id && (!sessionId || message.interaction.conversationId === sessionId) ? message.interaction : undefined
   const choiceInteraction = assistant && !message.execution?.timeline?.some(event => event.kind === 'question' || event.choicePrompt && message.content.trimEnd().endsWith(event.choicePrompt.trimEnd())) && message.status === 'complete' ? storedInteraction ?? (onAnswerChoice ? parsedChoices?.interaction : undefined) : undefined
   const choiceBody = choiceInteraction ? parsedChoices?.bodyContent ?? visibleContent : visibleContent
+  const visibleArtifacts = message.artifacts?.filter(artifact => !artifact.activityImageHash) ?? []
   return <div id={`chat-message-${message.id}`} className={`chat-message-row ${message.role} ${speaking ? 'is-speaking' : ''}`}>{!assistant && !!message.attachments?.length && sessionId && <div className="chat-message-attachments"><AttachmentCards sessionId={sessionId} attachments={message.attachments} /></div>}<article className={`chat-message ${message.role}`} aria-label={assistant ? 'Athena message' : 'Your message'}>
     {editing ? <form className="chat-edit" onSubmit={(event) => { event.preventDefault(); void onEdit?.(text).then((ok) => { if (ok) setEditing(false) }) }}><textarea autoFocus aria-label="Edit message" value={text} maxLength={12_000} onChange={(event) => setText(event.target.value)} onPaste={(event) => {
       const html = event.clipboardData.getData('text/html')
@@ -55,7 +56,7 @@ export function ChatMessage({ message, canRetry, retryDisabled, onRetry, onEdit,
     {choiceInteraction && <ChatChoices key={choiceInteraction.id} interaction={choiceInteraction} disabled={choiceDisabled || !onAnswerChoice} onAnswer={onAnswerChoice ?? (async () => false)} />}
     {assistant && !!message.attachments?.length && sessionId && <AttachmentCards sessionId={sessionId} attachments={message.attachments} />}
     {message.mediaJob && sessionId && <MediaJobControls message={message} sessionId={sessionId} />}
-    {!!message.artifacts?.length && sessionId && <ArtifactCards sessionId={sessionId} artifacts={message.artifacts} job={message.mediaJob} />}
+    {visibleArtifacts.length > 0 && sessionId && <ArtifactCards sessionId={sessionId} artifacts={visibleArtifacts} job={message.mediaJob} />}
     {assistant && message.execution && <AgentActivity execution={message.execution} executionId={message.id} />}
     {assistant && message.error && <p className="chat-error" role="alert">{message.error}</p>}
     {assistant && !message.execution && <AgentLiveStatus message={message} />}

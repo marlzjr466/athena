@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentActivity, AgentDuration, AgentTimeline } from '../src/features/chat/AgentActivity'
-import type { AgentExecution } from '../shared/agent'
+import type { AgentExecution, TimelineEvent } from '../shared/agent'
+import type { ChatMessage } from '../shared/chat'
 import { subagentRunSchema } from '../shared/subagents'
 import { SubagentBudgetLedger } from '../electron/main/ai/subagentBudget'
 import { SubagentExecutionBudget } from '../electron/main/ai/subagentExecutionBudget'
@@ -53,8 +54,9 @@ describe('inline live agent activity', () => {
     fireEvent.click(read)
     expect(screen.getByText(activities[0].label)).toBeVisible()
     expect(screen.getByText(/0.3s · Exit 0/)).toBeVisible()
-    fireEvent.click(screen.getByLabelText('Viewed an image: preview.png (complete)'))
-    expect(screen.getByText('preview.png', { selector: 'code' })).toBeVisible()
+    fireEvent.click(screen.getAllByLabelText('Viewed an image')[0])
+    expect(screen.queryByText('preview.png')).toBeNull()
+    expect(screen.getByText('Image unavailable')).toBeVisible()
     const compactions = screen.getAllByLabelText(/^Compacted context.*\(complete\)$/)
     expect(compactions).toHaveLength(2)
     fireEvent.click(compactions[0])
@@ -84,10 +86,54 @@ describe('inline live agent activity', () => {
     const firstTitle = 'Compacted context · Read file · Searched code · Ran a command · Viewed an image'
     expect(sequence).toEqual(['Inspecting the project.', firstTitle, 'Checking the previews.', 'Viewed an image', 'Verified both previews.'])
     fireEvent.click(screen.getByText(firstTitle))
-    expect(screen.getByLabelText('Viewed an image: before.png (complete)')).toBeVisible()
-    expect(screen.queryByLabelText('Viewed an image: after.png (complete)')).toBeNull()
+    expect(screen.getByLabelText('Viewed an image')).toBeVisible()
+    expect(screen.queryByText('before.png')).toBeNull()
+    expect(screen.queryByText('Image unavailable')).toBeNull()
     fireEvent.click(timeline.querySelectorAll('.agent-inline-activity-group > summary')[1])
-    expect(screen.getByLabelText('Viewed an image: after.png (complete)')).toBeVisible()
+    expect(screen.getByText('Image unavailable')).toBeVisible()
+  })
+
+  it('moves the active indicator to new operations without remounting finalized groups', () => {
+    const start = (id: string, text: string, textItemId?: string): TimelineEvent =>
+      ({ kind: 'text', id, createdAt: 1, text, textItemId })
+    const op = (activityId: string): TimelineEvent => ({ kind: 'activity', id: activityId + '-event', createdAt: 1, activityId })
+    const operations: AgentExecution['activities'] = [
+      { id: 'read', tool: 'read_file', label: 'Read · src/main.ts', status: 'running', startedAt: 1 },
+      { id: 'image', tool: 'codex.imageView', label: 'preview.png', status: 'running', startedAt: 1 },
+    ]
+    const renderTimeline = (timeline: TimelineEvent[], activities: AgentExecution['activities'], complete = false) => {
+      const execution: AgentExecution = { startedAt: 1, updatedAt: 2, status: complete ? 'complete' : 'working', activities, timeline }
+      const message: ChatMessage = { id: 'reply', content: '', role: 'assistant', status: complete ? 'complete' : 'streaming', createdAt: 1, execution }
+      return <AgentTimeline execution={execution} message={message}/>
+    }
+    const opening = [start('opening', 'I’ll inspect the files.', 'native-opening'), op('read')]
+    const view = render(renderTimeline(opening, operations.slice(0, 1)))
+    const group = screen.getByText('File read', { selector: '.agent-inline-activity-summary' }).closest('details')!
+    fireEvent.click(group.querySelector('summary')!)
+    expect(group).toHaveAttribute('open')
+    expect(group.querySelector('.agent-status-shimmer')).toBeInTheDocument()
+
+    const newerText = start('update', 'Now checking the image.', 'native-update')
+    const progress = [...opening, newerText]
+    view.rerender(renderTimeline(progress, operations.slice(0, 1)))
+    expect(group).toHaveAttribute('open')
+    expect(group.querySelector('.agent-status-shimmer')).toBeNull()
+    expect(screen.getByText('Thinking...')).toHaveClass('agent-status-shimmer')
+
+    const withImage = [...progress, op('image'), start('late-opening-tail', '\n\n', 'native-opening')]
+    view.rerender(renderTimeline(withImage, operations))
+    const blocks = [...screen.getByLabelText('Live agent progress').children]
+    expect(blocks.slice(0, 4).map(node => node.querySelector('.agent-inline-activity-summary')?.textContent ?? node.textContent))
+      .toEqual(['I’ll inspect the files.', 'File read', 'Now checking the image.', 'Viewed an image'])
+    expect(blocks[1]).toBe(group)
+    expect(group).toHaveAttribute('open')
+    expect(group.querySelector('.agent-status-shimmer')).toBeNull()
+    expect(blocks[3].querySelector('.agent-status-shimmer')).toBeInTheDocument()
+    expect(group).not.toContainElement(screen.getByText('Viewed an image'))
+    const completed = operations.map(operation => ({ ...operation, status: 'complete' as const }))
+    view.rerender(renderTimeline(JSON.parse(JSON.stringify(withImage)), completed, true))
+    expect(group).toHaveAttribute('open')
+    expect(screen.getByLabelText('Live agent progress').querySelectorAll('.agent-status-shimmer')).toHaveLength(0)
   })
 
   it('requires concrete targets and successful receipts before claiming shell file operations', () => {
@@ -133,7 +179,7 @@ describe('inline live agent activity', () => {
     render(<AgentTimeline execution={execution} />)
     const history = screen.getByText('Permissions', { exact: true })
     fireEvent.click(history)
-    fireEvent.click(screen.getByText('Permissions', { selector: '.agent-timeline-kind' }))
+    expect(document.querySelector('.agent-inline-activity-group')).toBeNull()
     expect(screen.getByText(/Edit file · Automatically approved/)).toBeInTheDocument()
     expect(screen.getByText(/Read sensitive file · Manually approved/)).toBeInTheDocument()
     expect(screen.getByText(/Capture screen · Rejected/)).toBeInTheDocument()
@@ -469,11 +515,13 @@ describe('inline live agent activity', () => {
     expect(screen.getByRole('timer')).toHaveTextContent('Working for 5s')
     expect(vi.getTimerCount()).toBe(1)
     view.rerender(<><AgentDuration execution={execution} /><AgentActivity execution={{ ...execution, activities: [{ id: 'read', tool: 'read_file', label: 'Read app.ts', startedAt: 105_000, status: 'complete' }] }} /></>)
-    act(() => { vi.setSystemTime(189_000); vi.advanceTimersByTime(1000) })
-    expect(screen.getByRole('timer')).toHaveTextContent('Working for 1m 30s')
-    view.rerender(<><AgentDuration execution={{ ...execution, status: 'complete', finishedAt: 190_000 }} /><AgentActivity execution={{ ...execution, status: 'complete', finishedAt: 190_000 }} /></>)
+    act(() => { vi.setSystemTime(3_698_000); vi.advanceTimersByTime(1000) })
+    expect(screen.getByRole('timer')).toHaveTextContent('Working for 59min 59s...')
+    act(() => vi.advanceTimersByTime(1000))
+    expect(screen.getByRole('timer')).toHaveTextContent('Working for 1hr 0min 0s...')
+    view.rerender(<><AgentDuration execution={{ ...execution, status: 'complete', finishedAt: 3_700_000 }} /><AgentActivity execution={{ ...execution, status: 'complete', finishedAt: 3_700_000 }} /></>)
     act(() => vi.advanceTimersByTime(10_000))
-    expect(screen.getByRole('timer')).toHaveTextContent('Worked for 1m and 30s')
+    expect(screen.getByRole('timer')).toHaveTextContent('Worked for 1hr 0min 0s')
     expect(vi.getTimerCount()).toBe(0)
   })
 })
