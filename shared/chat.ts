@@ -21,7 +21,7 @@ export const chatInputSchema = z.object({ text: z.string().trim().min(1).max(MAX
 export const chatCopySchema = z.object({ text: z.string().max(MAX_RESPONSE_LENGTH) }).strict()
 export interface ChatMessage {
   queuedFrom?: string
-  nativeTurnId?: string
+  nativeTurnId?: string; nativeHistorySynced?: boolean
   nativeCodexQuestion?: import('./codex').NativeCodexQuestion
   ownership?: AIOwnership
   id: string
@@ -63,8 +63,8 @@ export type ChatPhase = 'idle' | 'thinking' | 'speaking'
 export interface ChatSnapshot { codexAccess?: import('./codex').CodexAccessStatus; nativeCodex?: import('./codex').NativeCodexThread; mediaFocus?: { messageId:string; requestedAt:number }; ownership?: AIOwnership; revision: number; messages: ChatMessage[]; phase: ChatPhase; error: string | null; sessionId?: string; sessions?: ConversationSummary[]; config?: ConversationConfig; draft?: string; attachments?: Attachment[]; workspaces?: Array<WorkspaceReference & { authorized: boolean }>; hasMore?: boolean; contextNotice?: string; cursorModelNotice?: string; voiceSearchPreview?: ChatMessage; automationProgress?: AutomationProgress }
 export interface ChatResult { ok: boolean; message?: string }
 export type AIChunk =
-  | { type: 'text'; text: string; itemId?: string; replace?: boolean }
-  | ({ type: 'activity'; imageOutputs?: string[] } & Omit<AgentActivity, 'startedAt' | 'finishedAt' | 'parentActivityId' | 'subagent'>)
+  | { type: 'text'; text: string; nativeStartedAt?: number; itemId?: string; replace?: boolean }
+  | ({ type: 'activity'; imageOutputs?: string[]; nativeStartedAt?: number; nativeFinishedAt?: number } & Omit<AgentActivity, 'startedAt' | 'finishedAt' | 'parentActivityId' | 'subagent'>)
   | { type: 'interaction'; interaction: ChoiceInteraction }
   | { type: 'artifact'; artifact: GeneratedArtifact }
   | { type: 'done' }

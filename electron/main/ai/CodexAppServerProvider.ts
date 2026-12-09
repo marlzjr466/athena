@@ -4,7 +4,7 @@ import { CUA_PLUGIN } from './codexCua'
 import { cuaToolNames, nativeComputerDefinitions, NativeComputerCalls, verifyVoiceProfile, voiceProfile } from './codexComputerTools'
 import type { DynamicToolCallParams } from './codexProtocol/v2/DynamicToolCallParams'
 import type { JsonValue } from './codexProtocol/serde_json/JsonValue'
-import type { AIChunk, ChatMessage } from '../../../shared/chat'
+import { MAX_RESPONSE_LENGTH, type AIChunk, type ChatMessage } from '../../../shared/chat'
 import type { NativeCodexThread } from '../../../shared/codex'
 import type { AgentMode, ChangePreview, CommandActionKind } from '../../../shared/agent'
 import { ChatError, type AIProvider, type StreamOptions } from './AIProvider'
@@ -13,7 +13,6 @@ import { CODEX_FRAME_BYTES, codexRequest, CodexCLIService, type RpcReply, type C
 import { log } from '../logger'
 import type { ThreadStartResponse } from './codexProtocol/v2/ThreadStartResponse'
 import type { ThreadItem } from './codexProtocol/v2/ThreadItem'
-import type { ThreadItemEntry } from './codexProtocol/v2/ThreadItemEntry'
 import type { Turn } from './codexProtocol/v2/Turn'
 import type { UserInput } from './codexProtocol/v2/UserInput'
 import type { ToolRequestUserInputParams } from './codexProtocol/v2/ToolRequestUserInputParams'
@@ -215,6 +214,8 @@ export class CodexAppServerProvider implements AIProvider {
     const save = (change: Partial<NativeCodexThread>) => { if (!state) return; Object.assign(state, change); host.persist(structuredClone(state)) }
     const canonical = new Map<string, string>()
     const completedMessages = new Map<string,string>()
+    let completedTextLength = 0
+    let historyText: string | undefined
     let receivedFinalAnswer = false
     let checkingPolicy = false
     const verifyPolicy = (sandbox: SandboxPolicy, approvalPolicy: unknown) => {
@@ -274,7 +275,7 @@ export class CodexAppServerProvider implements AIProvider {
             computerCalls.stop()
           }
           if ((event.method === 'item/started' || event.method === 'item/completed') && (p.item as ThreadItem | undefined)?.type === 'userMessage') return
-          if(typeof p.threadId === 'string' && owned.has(p.threadId) && (event.method==='item/started'||event.method==='item/completed') && p.item && (p.item as ThreadItem).type !== 'dynamicToolCall'){const item=p.item as ThreadItem;observedItems.set(item.id,item)}
+          if(typeof p.threadId === 'string' && owned.has(p.threadId) && event.method==='item/started' && p.item && (p.item as ThreadItem).type !== 'dynamicToolCall'){const item=p.item as ThreadItem;observedItems.set(item.id,item)}
           if(event.method==='thread/started'){const child=p.thread as {id?:string;parentThreadId?:string};if(child?.id && child.parentThreadId && owned.has(child.parentThreadId))owned.add(child.id)}
           if (event.method === 'server/closed' || (typeof p.threadId === 'string' && owned.has(p.threadId))) push(event)
         })
@@ -384,8 +385,29 @@ export class CodexAppServerProvider implements AIProvider {
       save({model:response.model, effort:response.reasoningEffort, sandbox:JSON.stringify(response.sandbox), approvalPolicy:JSON.stringify(response.approvalPolicy), instructionSources:response.instructionSources})
       options.onNativeSession?.(state.threadId); options.onResponseModel?.(response.model)
       const user = messages.findLast(m => m.role === 'user')!
-      let replayedHistory = false
-      let completedHistory: ThreadItemEntry[] | undefined
+      let recovered: AsyncIterator<RpcReply> | undefined
+      let reconciledCompletion: Turn | undefined
+      const service = this.service
+      async function* historyEvents(threadId: string, turnId: string, recent = false): AsyncIterable<RpcReply> {
+        if (!recent) historyText = ''
+        for await (const page of service.itemPages(threadId, turnId, recent)) {
+          for (const entry of recent ? [...page].reverse() : page) {
+            // A live history page can contain operations still in progress.
+            const item = entry.item
+            if (item.type === 'userMessage' || item.type === 'hookPrompt') continue
+            if (!recent && item.type === 'agentMessage') {
+              const text = historyText ?? ''
+              historyText = (text + (text ? '\n\n' : '') + item.text).slice(0, MAX_RESPONSE_LENGTH)
+            }
+            const pending = 'status' in item && item.status === 'inProgress'
+            if (recent && (pending || entry.completedAtMs == null)) continue
+            yield { method: pending ? 'item/started' : 'item/completed', params: {
+              threadId, turnId, item, history: true, startedAtMs: entry.startedAtMs, completedAtMs: entry.completedAtMs,
+            } }
+          }
+          if (recent) return
+        }
+      }
       // A submitted message is never sent again, including an RPC timeout before its reply.
       if (state.lastMessageId === user.id) {
         const history = await this.service.turns(state.threadId)
@@ -398,11 +420,8 @@ export class CodexAppServerProvider implements AIProvider {
         if (!turn) throw new ChatError('The previous submission has no confirmed Codex turn receipt. It was not replayed. Inspect native history and send a new instruction only after checking its effects.')
         save({turnId:turn.id})
         if (turn.status === 'inProgress') interruptible = {threadId:state.threadId,turnId:turn.id}
-        const items = await this.service.items(state.threadId, turn.id)
-        replayedHistory = true
-        if (turn.status === 'completed') completedHistory = items
-        for (const entry of items) push({method:'item/completed', params:{threadId:state.threadId, turnId:turn.id, item:entry.item}})
-        if (turn.status !== 'inProgress') push({method:'turn/completed',params:{threadId:state.threadId,turn}})
+        recovered = historyEvents(state.threadId, turn.id)[Symbol.asyncIterator]()
+        if (turn.status !== 'inProgress') reconciledCompletion = turn
       } else {
         if (response.thread.status.type === 'active') throw new ChatError('This Codex thread is already active, possibly in another client. No new turn was submitted. Finish that turn before using this conversation in Athena.')
         signal.throwIfAborted()
@@ -499,13 +518,61 @@ export class CodexAppServerProvider implements AIProvider {
         return next
       }
       let recoveryAttempts = 0
+      let lastAudit = Date.now()
+      let checkedCompletion = false
+      let historySucceeded = false
       let lastUsageTotal: string | undefined
       options.onStreamPhase?.('waiting-model')
       while (!stopped) {
         signal.throwIfAborted()
-        if (!queue.length) await new Promise<void>(resolve => { wake = resolve; if (signal.aborted || queue.length) resolve() })
+        const auditInterval = 45_000
+        if (!queue.length && !recovered && !reconciledCompletion) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(() => { wake = undefined; resolve() }, Math.max(0, auditInterval - (Date.now() - lastAudit)))
+            wake = () => { clearTimeout(timer); resolve() }
+            if (signal.aborted || queue.length) wake()
+          })
+        }
         if (stopped) break
-        const event = queue.shift(); if (!event) continue
+        let event: RpcReply | undefined
+        if (recovered) {
+          try {
+            const next = await recovered.next()
+            if (!next.done) event = next.value
+            else {
+              recovered = undefined
+              if (reconciledCompletion) historySucceeded = true
+            }
+          } catch (error) {
+            recovered = undefined
+            if (recovering && !reconciledCompletion) throw error
+            log('codex.history_reconcile_unavailable')
+          }
+          if (!event && recovered) continue
+        }
+        if (!event && reconciledCompletion) {
+          event = { method:'turn/completed', params:{threadId:state.threadId,turnId:reconciledCompletion.id,turn:reconciledCompletion} }
+          reconciledCompletion = undefined
+          checkedCompletion = true
+        }
+        if (!event && !recovered && !host.voiceOnly && state.turnId && Date.now() - lastAudit >= auditInterval) {
+          lastAudit = Date.now()
+          try {
+            const turns = await this.service.turns(state.threadId)
+            if (signal.aborted) break
+            const turn = turns.data.find(item => item.id === state!.turnId)
+            if (turn) {
+              if (turn.status !== 'inProgress') reconciledCompletion = turn
+              recovered = historyEvents(state.threadId, turn.id, turn.status === 'inProgress')[Symbol.asyncIterator]()
+            }
+          } catch { log('codex.history_reconcile_unavailable') }
+          continue
+        }
+        event ??= queue.shift()
+        if (!event) {
+          lastAudit = Date.now()
+          continue
+        }
         const p = event.params ?? {}
         const dispatch = orderedQuestions.get(event)
         if (dispatch) {
@@ -544,11 +611,8 @@ export class CodexAppServerProvider implements AIProvider {
           }
           const history = await this.service.turns(state.threadId), turn = history.data.find(t => t.id === state!.turnId)
           if (!turn) throw new ChatError('Codex disconnected without a recoverable turn. Check the thread before continuing; no operation was replayed.')
-          const items = await this.service.items(state.threadId, turn.id)
-          replayedHistory = true
-          if (turn.status === 'completed') completedHistory = items
-          for (const entry of items) push({method:'item/completed',params:{threadId:state.threadId,turnId:turn.id,item:entry.item}})
-          if (turn.status !== 'inProgress') push({method:'turn/completed',params:{threadId:state.threadId,turn}})
+          recovered = historyEvents(state.threadId, turn.id)[Symbol.asyncIterator]()
+          if (turn.status !== 'inProgress') reconciledCompletion = turn
           options.onStreamPhase?.('waiting-model')
           continue
         }
@@ -557,7 +621,7 @@ export class CodexAppServerProvider implements AIProvider {
         options.onMeaningfulProgress?.()
         if (event.method === 'item/agentMessage/delta') {
           const id = String(p.itemId), text = String(p.delta ?? '')
-          canonical.set(id, (canonical.get(id) ?? '') + text)
+          canonical.set(id, ((canonical.get(id) ?? '') + text).slice(0, MAX_RESPONSE_LENGTH))
           if (text) options.onStreamPhase?.('streaming')
           if (text) yield {type:'text',text,itemId:id}
         } else if (event.method === 'item/started' || event.method === 'item/completed') {
@@ -565,8 +629,14 @@ export class CodexAppServerProvider implements AIProvider {
           if (!item?.id) continue
           const completed = event.method === 'item/completed'
           if (item.type === 'imageGeneration' && (p.threadId !== imageThreadId || p.turnId !== state.turnId || host.voiceOnly)) continue
-          if (completed && seenItems.has(item.id)) continue
-          if (completed) seenItems.add(item.id)
+          const alreadyComplete = seenItems.has(item.id) || completedMessages.has(item.id) ||
+            (p.history === true && item.type !== 'agentMessage' && host.hasActivity?.(item.id))
+          if (alreadyComplete && (completed || p.history === true)) continue
+          if (completed) {
+            observedItems.delete(item.id)
+            seenItems.add(item.id)
+            if (host.hasActivity && seenItems.size > 512) seenItems.delete(seenItems.values().next().value!)
+          }
           if (item.type === 'imageGeneration' && completed) {
             options.onStreamPhase?.('waiting-model')
             yield* receiveImage(item)
@@ -576,10 +646,15 @@ export class CodexAppServerProvider implements AIProvider {
           if (item.type === 'agentMessage' && completed) {
             const previous = canonical.get(item.id) ?? ''
             options.onStreamPhase?.('streaming')
-            if (item.text.startsWith(previous)) yield {type:'text',text:item.text.slice(previous.length) + '\n\n',itemId:item.id}
-            else yield {type:'text',text:item.text + '\n\n',itemId:item.id,replace:true}
-            canonical.set(item.id,item.text)
-            completedMessages.set(item.id,item.text)
+            const nativeStartedAt = typeof p.startedAtMs === 'number' ? p.startedAtMs : undefined
+            const text = item.text.slice(0, Math.max(0, MAX_RESPONSE_LENGTH - completedTextLength))
+            if (text.startsWith(previous)) yield {type:'text',text:text.slice(previous.length) + '\n\n', itemId:item.id, nativeStartedAt}
+            else yield {type:'text',text:text + '\n\n',itemId:item.id,replace:true,nativeStartedAt}
+            canonical.delete(item.id)
+            if (text) {
+              completedMessages.set(item.id,text)
+              completedTextLength += text.length
+            }
             if (item.phase === 'final_answer') receivedFinalAnswer = true
           } else {
             if (item.type === 'collabAgentToolCall') for (const id of item.receiverThreadIds) owned.add(id)
@@ -598,7 +673,7 @@ export class CodexAppServerProvider implements AIProvider {
                 }
                 activity.id = id
               }
-              if (completed && activity.status === 'complete' && !host.voiceOnly && !replayedHistory && p.threadId === imageThreadId) {
+              if (completed && activity.status === 'complete' && !host.voiceOnly && p.history !== true && p.threadId === imageThreadId) {
                 if (item.type === 'dynamicToolCall' && item.success && cuaToolNames.has(item.tool)) {
                   activity.imageOutputs = item.contentItems?.flatMap(part => part.type === 'inputImage' ? [part.imageUrl] : []).slice(0, 8)
                 } else if (item.type === 'mcpToolCall' && item.server === 'cua_repl' && item.pluginId === CUA_PLUGIN) {
@@ -609,15 +684,17 @@ export class CodexAppServerProvider implements AIProvider {
                 }
               }
               options.onStreamPhase?.(completed || item.type === 'reasoning' ? 'waiting-model' : 'running-tools')
+              if (typeof p.startedAtMs === 'number') activity.nativeStartedAt = p.startedAtMs
+              if (typeof p.completedAtMs === 'number') activity.nativeFinishedAt = p.completedAtMs
               yield activity
             }
           }
         } else if (event.method === 'item/commandExecution/outputDelta') {
           const id = String(p.itemId)
           const item = observedItems.get(id)
-          if (seenItems.has(id)) continue
+          if (!item && (seenItems.has(id) || host.hasActivity?.(id))) continue
           const command = item?.type === 'commandExecution' ? item : undefined
-          const label = command ? codexDisplay(command.command).slice(0, 1000) : 'Command running'
+          const label = command ? codexDisplay(command.command ?? '').slice(0, 1000) : 'Command running'
           const parts = command && commandParts(command)
           yield {type:'activity',id,tool:'codex.commandExecution',label,status:'running',...(parts ? {commandParts:parts} : {}),summary:codexDisplay(String(p.delta ?? '')).slice(-8000)}
         } else if (event.method === 'thread/tokenUsage/updated') {
@@ -637,14 +714,21 @@ export class CodexAppServerProvider implements AIProvider {
         } else if (event.method === 'turn/completed') {
           const turn = p.turn as Turn
           if (turn.id !== state.turnId) continue
+          // Reconcile the recorded native items before settling, never re-submit the turn.
+          if (!checkedCompletion && !host.voiceOnly && host.hasActivity) {
+            recovered = historyEvents(state.threadId, turn.id)[Symbol.asyncIterator]()
+            reconciledCompletion = turn
+            continue
+          }
+          if (historySucceeded) host.historySynchronized?.()
           save({submission:turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'interrupted' : 'failed'})
           if (turn.status !== 'completed') throw new ChatError(codexDisplay(turn.error?.message ?? `Codex turn ${turn.status}. Completed operations remain in native history.`))
           for (const item of turn.items ?? []) if (item.type === 'imageGeneration') yield* receiveImage(item)
           // Native completed items already contain canonical text. A history read can
           // retransfer every screenshot produced during an otherwise complete turn.
-          if (receivedFinalAnswer && !replayedHistory) host.finalText?.([...completedMessages.values()].join('\n\n'))
+          if (receivedFinalAnswer || checkedCompletion) host.finalText?.(historyText || [...completedMessages.values()].join('\n\n'))
           else {
-            const finalItems = completedHistory ?? await this.service.items(state.threadId,turn.id)
+            const finalItems = await this.service.items(state.threadId,turn.id)
             for (const { item } of finalItems) if (item.type === 'imageGeneration') yield* receiveImage(item)
             host.finalText?.(finalItems.flatMap(({item})=>item.type==='agentMessage' ? [item.text] : []).join('\n\n'), finalItems)
           }

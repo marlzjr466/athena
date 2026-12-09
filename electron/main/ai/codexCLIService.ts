@@ -72,15 +72,21 @@ export class CodexAppServerProcess {
   private closed = false
 
   constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly version = 'unknown', private readonly frameLimit = CODEX_FRAME_BYTES) {
-    child.stdout.on('data', (chunk: Buffer) => this.consume(chunk))
-    child.stdin.on('error', () => this.failAll(new CodexAppServerError('Could not communicate with Codex app-server.')))
-    child.stderr.on('data', () => { /* Provider diagnostics may include user paths; never forward raw stderr. */ })
-    child.on('error', () => this.failAll(new CodexAppServerError('Codex app-server could not be started. Verify the CLI installation in Settings → AI.')))
-    child.on('exit', (code, signal) => {
+    const disconnected = (message: string, context: RpcReply['params'] = {}) => {
+      if (this.closed) return
       this.closed = true
-      this.failAll(new CodexAppServerError(`Codex app-server exited before completing the request${code !== null ? ` (exit ${code})` : signal ? ` (${signal})` : ''}.`))
-      for (const listener of this.notificationListeners) listener({ method: 'server/closed', params: { code, signal } })
-    })
+      this.failAll(new CodexAppServerError(message))
+      for (const listener of this.notificationListeners) listener({ method: 'server/closed', params: context })
+    }
+    child.stdout.on('data', (chunk: Buffer) => this.consume(chunk))
+    child.stdout.on('end', () => disconnected('The Codex app-server notification stream closed.'))
+    child.stdout.on('error', () => disconnected('The Codex app-server notification stream disconnected.'))
+    child.stdin.on('error', () => disconnected('Could not communicate with Codex app-server.'))
+    child.stderr.on('data', () => { /* Provider diagnostics may include user paths; never forward raw stderr. */ })
+    child.on('error', () => disconnected('Codex app-server could not be started. Verify the CLI installation in Settings → AI.'))
+    child.on('exit', (code, signal) => disconnected(
+      `Codex app-server exited before completing the request${code !== null ? ` (exit ${code})` : signal ? ` (${signal})` : ''}.`, {code, signal},
+    ))
   }
 
   get isClosed(): boolean { return this.closed }
@@ -117,8 +123,8 @@ export class CodexAppServerProcess {
   rejectRequest(id: RpcId, message: string): void { this.write({ jsonrpc: '2.0', id, error: { code: -32000, message } }) }
 
   async close(): Promise<void> {
+    if (!this.child.stdin.destroyed) this.child.stdin.end()
     if (this.closed) return
-    this.child.stdin.end()
     await Promise.race([new Promise<void>((resolve) => this.child.once('exit', () => resolve())), new Promise<void>((resolve) => setTimeout(resolve, 900))])
     if (!this.closed) this.child.kill('SIGTERM')
     await Promise.race([new Promise<void>((resolve) => this.child.once('exit', () => resolve())), new Promise<void>((resolve) => setTimeout(resolve, 900))])
@@ -392,29 +398,32 @@ export class CodexCLIService {
     return session.rpc.request('thread/turns/list', { threadId, limit: 100, sortDirection: 'desc', itemsView: 'notLoaded' }) as Promise<import('./codexProtocol/v2/ThreadTurnsListResponse').ThreadTurnsListResponse>
   }
   async items(threadId: string, turnId: string) {
-    const session = await this.connection()
     const items: import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[] = []
+    for await (const page of this.itemPages(threadId, turnId)) items.push(...page)
+    return items
+  }
+
+  async *itemPages(threadId: string, turnId: string, newestFirst = false) {
+    const session = await this.connection()
     let cursor: string | null = null
-    let limit = 100
+    let limit = newestFirst ? 24 : 100
     do {
       try {
-        const page = await session.rpc.request('thread/items/list', { threadId, turnId, limit, sortDirection: 'asc', ...(cursor ? {cursor} : {}) }) as import('./codexProtocol/v2/ThreadItemsListResponse').ThreadItemsListResponse
-        for (const entry of page.data) {
-          // Athena's history views use the text and client receipt. Images in
-          // Athena messages come from attachment storage, not legacy data URLs.
-          if (entry.item.type === 'userMessage') entry.item.content = entry.item.content.filter(input => input.type !== 'image' || !('url' in input) || !input.url.startsWith('data:'))
-          items.push(entry)
+        const page = await session.rpc.request('thread/items/list', {
+          threadId, turnId, limit, sortDirection: newestFirst ? 'desc' : 'asc', ...(cursor ? {cursor} : {}),
+        }) as import('./codexProtocol/v2/ThreadItemsListResponse').ThreadItemsListResponse
+        for (const { item } of page.data) {
+          if (item.type === 'userMessage') item.content = item.content.filter(input => input.type !== 'image' || !('url' in input) || !input.url.startsWith('data:'))
         }
+        yield page.data
+        if (page.nextCursor && page.nextCursor === cursor) throw new CodexAppServerError('Codex repeated a history page cursor.')
         cursor = page.nextCursor
+        if (!cursor) return
       } catch (error) {
-        // Retrying a read-only page with fewer items cannot replay a turn.
         if (!(error instanceof CodexAppServerError) || error.code !== 'response-too-large' || limit === 1) throw error
         limit = Math.max(1, Math.floor(limit / 4))
-        continue
       }
-      if (!cursor) break
     } while (true)
-    return items
   }
   constructor(private readonly appVersion = '0.1.0', private readonly voiceWorkspace?:string, private readonly spawn = nodeSpawn, private readonly command = execFile, private readonly candidates = candidatePaths) {}
 

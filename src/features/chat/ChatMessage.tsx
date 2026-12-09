@@ -61,7 +61,9 @@ export function ChatMessage({ message, canRetry, retryDisabled, onRetry, onEdit,
     {assistant && message.error && <p className="chat-error" role="alert">{message.error}</p>}
     {assistant && !message.execution && <AgentLiveStatus message={message} />}
     {assistant && message.execution && <AgentDuration execution={message.execution} />}
-    {message.status === 'stopped' && <p className="chat-message-note">Stopped · partial response</p>}
+    {assistant && message.execution && message.status === 'complete' && <span className="sr-only">Completed</span>}
+    {assistant && message.execution && message.status === 'error' && <span className="sr-only">Failed</span>}
+    {message.status === 'stopped' && <p className="chat-message-note">Interrupted · partial response</p>}
     {assistant && message.status !== 'streaming' && <footer>
       {visibleContent && <CopyText text={visibleContent} compact />}
       {message.content && message.status === 'complete' && onSpeak && <ChatTooltip label={speaking ? 'Stop speaking' : 'Speak response'}><button type="button" className="chat-action chat-icon-action" aria-label={speaking ? 'Stop speaking' : 'Speak response'} onClick={speaking ? onStopSpeaking : onSpeak}>{speaking ? <VolumeX size={16} strokeWidth={1.8} /> : <Volume2 size={16} strokeWidth={1.8} />}</button></ChatTooltip>}

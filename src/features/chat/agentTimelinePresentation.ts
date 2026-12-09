@@ -1,3 +1,4 @@
+import { isReasoningActivity } from '../../../shared/agent'
 import { coalesceTimelineText, type AgentActivity, type AgentExecution, type TimelineEvent } from '../../../shared/agent'
 
 export type ActivityFamily = 'explore' | 'search' | 'terminal' | 'edit' | 'other'
@@ -20,7 +21,7 @@ export function activityFamily(activity: AgentActivity): ActivityFamily {
 }
 
 export function isVisibleActivity(activity: AgentActivity): boolean {
-  return !/^(?:codex\.)?(?:think|thinking|reason|reasoning)$/i.test(activity.tool)
+  return !isReasoningActivity(activity)
 }
 
 export function commandPreview(activity: AgentActivity): string {

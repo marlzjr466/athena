@@ -1,6 +1,6 @@
 import { isViewedImage, readViewedImage, rememberActivityImages } from './activityImages'
 import type { QuestionAnswers, QuestionRecord, NativeCodexQuestion } from '../../../shared/codex'
-import type { TimelineEvent } from '../../../shared/agent'
+import { isReasoningActivity, type ActivityPage, type TimelineEvent } from '../../../shared/agent'
 import { antigravityModes, antigravityModeUnavailable } from '../../../shared/antigravity'
 import { redactOutput } from './agentCommands'
 import { accountPreferenceKey, executionEngine, type ExecutionProvider } from '../../../shared/unifiedAccounts'
@@ -32,6 +32,7 @@ import { choiceInteractionSchema, parseChoiceInteraction } from '../../../shared
 import { ContinuationController } from './continuationController'
 import { classifyOperation } from './operationRisk'
 import { StreamFault } from './streamRecovery'
+import { nativeItemActivity } from './CodexAppServerProvider'
 import { restoreCodexTimeline } from './codexHistoryTimeline'
 import { codexImageUnavailable, importCodexImage, isCompletedCodexImage } from './codexImages'
 import { codexVideoLinks, importCodexVideo } from './codexVideos'
@@ -76,6 +77,9 @@ interface ChatHooks {
   releaseCursor?(id: string): void
   releaseAntigravity?(id: string): void
   nativeHistory?(session:Conversation):Promise<Array<{turn:import('./codexProtocol/v2/Turn').Turn;items:import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]}>>
+  nativeHistoryPages?(session:Conversation): AsyncIterable<{
+    turn:import('./codexProtocol/v2/Turn').Turn; items:import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]; done?:boolean
+  }>
   codexVideoRoots?(session: Conversation): Promise<string[]>
   prepareNative?(session: Conversation, messages: ChatMessage[], signal: AbortSignal): Promise<{cwd:string;writableRoots:string[];computer?:ProjectTools;context:PreparedContext}>
   prepare?(session: Conversation, messages: ChatMessage[], signal: AbortSignal, voiceOnly?: boolean): Promise<PreparedContext>
@@ -86,7 +90,8 @@ interface ChatHooks {
   authorized?(id: string): boolean
   workspaceRoot?(id: string): Promise<string>
   workspaceOnly?(): boolean
-  changed(snapshot: ChatSnapshot): void
+  changed(snapshot: ChatSnapshot, streamingMessageId?: string): void
+  borrowSnapshots?: boolean
   phase(phase: ChatPhase, ownership?: AIOwnership, source?: 'floating-voice'): void
   beforeAction?(event: ActionSpeechEvent): Promise<string | undefined>
   visualTurn?(reply:ChatMessage):void
@@ -244,7 +249,7 @@ export class ChatController {
     if (this.generation !== generation) throw new ChatError('This task is no longer active.')
     if (text) {
       const execution = this.state.messages.find((message) => message.id === generation.id)?.execution
-      if (execution && execution.activities.length < 98) {
+      if (execution) {
         execution.activities.push({ id: randomUUID(), tool: 'voice_acknowledgment', label: text, summary: 'Spoken acknowledgment started.', startedAt: Date.now(), finishedAt: Date.now(), status: 'complete' })
         this.publish()
       }
@@ -285,16 +290,21 @@ export class ChatController {
     checkpoint.resumable = this.contextPolicy(session).safeTaskRecovery && (reply.status !== 'complete' || checkpoint.control?.status === 'blocked' || checkpoint.control?.status === 'waiting-user') && checkpoint.pendingActions.length > 0
     checkpoint.workspaceIds = session.workspaces.map((workspace) => workspace.id)
   }
-  private timeline(reply: ChatMessage, kind: 'started' | 'text' | 'activity' | 'status', text?: string, activityId?: string, textItemId?: string): void {
+  private timeline(reply: ChatMessage, kind: 'started' | 'text' | 'activity' | 'status', text?: string, activityId?: string, textItemId?: string, createdAt = Date.now()): void {
     if (kind === 'text' && !text) return
     const entries = reply.execution?.timeline
-    if (!entries || entries.length >= 1100) return
+    if (!entries) return
     const previous = entries.at(-1)
     if (kind === 'text' && previous?.kind === 'text' && previous.textItemId === textItemId) {
       previous.text = (previous.text ?? '') + (text ?? '')
       return
     }
-    entries.push({ id: randomUUID(), kind, createdAt: Date.now(), ...(text ? { text } : {}), ...(activityId ? { activityId } : {}), ...(textItemId ? { textItemId } : {}) })
+    const event = { id: randomUUID(), kind, createdAt, ...(text ? { text } : {}), ...(activityId ? { activityId } : {}), ...(textItemId ? { textItemId } : {}) }
+    if (previous && createdAt < previous.createdAt) {
+      const index = entries.findIndex(entry => entry.createdAt > createdAt)
+      if (index >= 0) { entries.splice(index, 0, event); return }
+    }
+    entries.push(event)
   }
   activity(tool: string, label: string, parentActivityId?: string): string {
     if (this.voiceAbort && !this.generation) {
@@ -311,12 +321,12 @@ export class ChatController {
     }
     const reply = this.state.messages.find((entry) => entry.id === this.generation?.id)
     const execution = reply?.execution
-    if (!execution || execution.activities.length >= 500) throw new ChatError('Agent activity safety limit reached. Continue only after reviewing the saved results.')
+    if (!execution) throw new ChatError('No active execution is available for this operation.')
     const id = randomUUID()
     execution.activities.push({ id, tool, label, startedAt: Date.now(), status: 'running', ...(parentActivityId ? { parentActivityId } : {}) })
     if (tool === 'wait_subagents') execution.streamPhase = 'waiting-subagents'
     if (reply && !parentActivityId) this.timeline(reply, 'activity', undefined, id)
-    execution.updatedAt = Date.now(); this.phase('thinking'); this.publish(); return id
+    execution.updatedAt = Date.now(); if (reply) this.trimActivity(reply); this.phase('thinking'); this.publish(); return id
   }
   updateActivityOutput(id: string, output: string): void {
     const activity = this.state.messages.find((entry) => entry.id === this.generation?.id)?.execution?.activities.find((entry) => entry.id === id)
@@ -431,7 +441,7 @@ export class ChatController {
     const session = newConversation()
     this.library = { version: 1, activeId: session.id, sessions: [session] }
     try { if (storage) this.library = storage.load() }
-    catch { this.storageFailed = true; this.state.error = 'Conversation history could not be read. Your saved data has not been overwritten. Restore conversations.json from a backup before restarting.' }
+    catch { this.storageFailed = true; this.state.error = 'Conversation history could not be read. Your saved data has not been overwritten. Restore the conversation store from a backup before restarting.' }
     this.state.messages = this.current().messages
   }
   current(): Conversation { return this.library.sessions.find((session) => session.id === this.scopedId)! }
@@ -588,13 +598,14 @@ export class ChatController {
     const pending = this.current().config.cursorPendingModel
     if (pending) this.selectCursorModel(pending)
   }
-  snapshot(): ChatSnapshot {
+  snapshot(borrow = false): ChatSnapshot {
     const session = this.getSession(this.library.activeId)!
     const state = this.states.get(session.id) ?? { ...emptyChatSnapshot(), messages: session.messages }
-    return structuredClone({ ...state, nativeCodex:session.nativeCodex, codexAccess:session.codexAccess, mediaFocus: this.mediaFocus?.sessionId===session.id && Date.now()-this.mediaFocus.requestedAt<15000 ? this.mediaFocus : undefined, revision: this.revision, error: this.storageFailed ? 'Saved history is unreadable. New changes cannot be saved until conversations.json is restored from a backup and Athena is restarted.' : state.error, cursorModelNotice: this.cursorModelNotice, messages: session.messages.slice(-this.pageSize), sessionId: session.id, config: session.config, draft: session.draft,
+    const snapshot = { ...state, nativeCodex:session.nativeCodex, codexAccess:session.codexAccess, mediaFocus: this.mediaFocus?.sessionId===session.id && Date.now()-this.mediaFocus.requestedAt<15000 ? this.mediaFocus : undefined, revision: this.revision, error: this.storageFailed ? 'Saved history is unreadable. New changes cannot be saved until the conversation store is restored from a backup and Athena is restarted.' : state.error, cursorModelNotice: this.cursorModelNotice, messages: session.messages.slice(-this.pageSize), sessionId: session.id, config: session.config, draft: session.draft,
       attachments: session.attachments, workspaces: session.workspaces.map((workspace) => ({ ...workspace, authorized: this.hooks.authorized?.(workspace.id) ?? false })),
       sessions: this.library.sessions.map(({ id, title, createdAt, updatedAt, config, workspaces, unreadCompletion, messages }) => { const approval = [...messages].reverse().find((message) => message.execution?.approval)?.execution?.approval; return { id, title, createdAt, updatedAt, config, project: workspaces[0], executionStatus: approval ? 'waiting-approval' as const : messages.at(-1)?.nativeCodexQuestion && this.generations.has(id) ? 'waiting-input' as const : this.generations.get(id)?.queued ? 'queued' as const : this.generations.has(id) ? 'running' as const : messages.at(-1)?.execution?.status === 'waiting-auth' || /Request interrupted when Athena closed/.test(messages.at(-1)?.error ?? '') ? 'paused' as const : undefined, ...(approval ? { pendingApprovalId: approval.id } : {}), unreadCompletion } }).sort((a, b) => b.updatedAt - a.updatedAt), hasMore: session.messages.length > this.pageSize,
-      voiceSearchPreview: this.voiceSearchPreview?.sessionId === session.id ? this.voiceSearchPreview.message : undefined })
+      voiceSearchPreview: this.voiceSearchPreview?.sessionId === session.id ? this.voiceSearchPreview.message : undefined }
+    return borrow ? snapshot : structuredClone(snapshot)
   }
   /** A transient voice-only turn using the selected provider, model, effort and project retrieval.
    * Voice messages never enter ConversationLibrary; cited search answers may be previewed in a snapshot. */
@@ -755,11 +766,15 @@ export class ChatController {
     this.voiceOwnership = undefined
   }
   clearHandsFreeContext(): void { this.cancelHandsFreeReply(); this.voiceMessages = [] }
-  private save(): boolean {
+  private save(progressOnly = false): boolean {
     clearTimeout(this.saveTimer); this.saveTimer = undefined
     if (this.storageFailed) return false
     for (const session of this.library.sessions) for (const reply of session.messages) if (reply.execution?.status === 'working') this.checkpointTask(reply, session)
-    try { this.storage?.save(this.library); return true }
+    try {
+      const progress = progressOnly ? new Map([...this.generations].map(([session, generation]) => [session, generation.id])) : undefined
+      this.storage?.save(this.library, progress?.size ? progress : undefined)
+      return true
+    }
     catch { this.state.error = 'Could not save conversation history. Check disk space and folder permissions; keep Athena open and retry.'; return false }
   }
   sessionChanged(): void { const session = this.current(); if (!this.isCodexSession(session) && session.config.agentMode === 'full-access' && session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id) session.config.agentMode = 'ask'; session.updatedAt = Date.now(); this.publish() }
@@ -1037,14 +1052,17 @@ export class ChatController {
     this.approvals.delete(id)
     this.states.delete(id)
   }
-  private publish(forceBroadcast = false): void {
+  private publish(forceBroadcast = false, streamingMessageId?: string): void {
     clearTimeout(this.publishTimer); this.publishTimer = undefined
     this.revision++
     const reply=this.state.messages.at(-1)
-    if(this.generation && reply?.id===this.generation.id && reply.status==='streaming')this.hooks.visualTurn?.(reply)
+    if (this.generation && reply?.id === this.generation.id && reply.status === 'streaming') {
+      this.trimActivity(reply)
+      this.hooks.visualTurn?.(reply)
+    }
     if (!this.generations.size) this.save()
-    else if (!this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 500)
-    if (!this.disposed && (forceBroadcast || this.scopedId === this.library.activeId)) this.hooks.changed(this.snapshot())
+    else if (!this.saveTimer) this.saveTimer = setTimeout(() => this.save(true), 500)
+    if (!this.disposed && (forceBroadcast || this.scopedId === this.library.activeId)) this.hooks.changed(this.snapshot(this.hooks.borrowSnapshots), streamingMessageId)
   }
   private unreadCount(): number { return this.library.sessions.filter((session) => !!session.unreadCompletion).length }
   unreadCompletions(): number { return this.unreadCount() }
@@ -1208,7 +1226,6 @@ export class ChatController {
       const id = 'codex-video-' + createHash('sha256').update(path).digest('hex')
       const previous = execution.activities.find(activity => activity.id === id)
       if (reply.artifacts?.some(artifact => artifact.id === previous?.artifactId)) continue
-      if (!previous && execution.activities.length >= 500) continue
       const artifact = await importCodexVideo(path, allowedRoots, store, signal)
       if (!ownsReply()) return
       if (artifact) (reply.artifacts ??= []).unshift(artifact)
@@ -1221,13 +1238,17 @@ export class ChatController {
   }
   async refreshNativeHistory(id = this.library.activeId): Promise<void> {
     const session=this.getSession(id)
-    if(!session?.nativeCodex || !this.isCodexSession(session) || this.generations.has(id) || !this.hooks.nativeHistory || Date.now()-(this.nativeHistoryReadAt.get(id)??0)<10_000)return
+    if(!session?.nativeCodex || !this.isCodexSession(session) || this.generations.has(id) || !(this.hooks.nativeHistory || this.hooks.nativeHistoryPages) || Date.now()-(this.nativeHistoryReadAt.get(id)??0)<10_000)return
     const thread = session.nativeCodex
     const readAt = Date.now()
     this.nativeHistoryReadAt.set(id,readAt)
     const ownsHistory = () => !this.disposed && this.getSession(id) === session && session.nativeCodex === thread &&
       this.isCodexSession(session) && !this.generations.has(id) && this.nativeHistoryReadAt.get(id) === readAt
-    const history=await this.hooks.nativeHistory({...session,nativeCodex:thread})
+    if (this.hooks.nativeHistoryPages) {
+      await this.executionScope.run(id, () => this.restoreNativePages(session, this.hooks.nativeHistoryPages!(session), ownsHistory))
+      return
+    }
+    const history=await this.hooks.nativeHistory!({...session,nativeCodex:thread})
     if (!ownsHistory()) return
     let videoRoots: Promise<string[]> | undefined
     for(const {turn,items} of history.toReversed()) {
@@ -1285,6 +1306,81 @@ export class ChatController {
     }
     this.save();this.publish(true)
   }
+  private async restoreNativePages(
+    session: Conversation,
+    pages: ReturnType<NonNullable<ChatHooks['nativeHistoryPages']>>,
+    owns: () => boolean,
+  ): Promise<void> {
+    let turnId: string | undefined
+    let reply: ChatMessage | undefined
+    let canonical = ''
+    let videoRoots: Promise<string[]> | undefined
+    for await (const { turn, items, done } of pages) {
+      if (!owns()) return
+      if (turn.id !== turnId) {
+        turnId = turn.id
+        canonical = ''
+        reply = session.messages.find(message => message.nativeTurnId === turn.id && message.role === 'assistant')
+      }
+      if (!reply && items.some(({item}) => item.type === 'userMessage' && item.clientId &&
+        session.messages.some(message => message.role === 'user' && message.id === item.clientId))) {
+        reply = {id:randomUUID(),role:'assistant',content:'',createdAt:(turn.startedAt ?? Date.now()/1000)*1000,status:'stopped',nativeTurnId:turn.id}
+        session.messages.push(reply)
+      }
+      if (!reply) continue
+      const end = (turn.completedAt ?? Date.now()/1000)*1000
+      const execution = reply.execution ??= {startedAt:reply.createdAt,updatedAt:end,activities:[],timeline:[],status:'working',providerId:'codex-subscription'}
+      for (const entry of items) {
+        const item = entry.item
+        if (item.type === 'userMessage' && item.clientId) {
+          const input = execution.timeline?.find(event => event.kind === 'user-input' && event.id === item.clientId)
+          if (input) input.delivery = 'accepted'
+          continue
+        }
+        if (item.type === 'agentMessage') {
+          canonical = (canonical + (canonical ? '\n\n' : '') + item.text).slice(0, MAX_RESPONSE_LENGTH)
+          if (!execution.timeline?.some(event => event.textItemId === item.id) && canonical.length < MAX_RESPONSE_LENGTH) {
+            this.timeline(reply, 'text', item.text + '\n\n', undefined, item.id, entry.startedAtMs ?? item.startedAtMs ?? execution.startedAt)
+          }
+          continue
+        }
+        const saved = this.activityReceipt(session.id, reply, item.id)
+        const activity = nativeItemActivity(item, turn.status === 'completed' || entry.completedAtMs != null)
+        if (!activity) continue
+        const image = isCompletedCodexImage(item)
+        if (image && !saved?.artifactId && this.hooks.storeArtifact && (reply.artifacts?.length ?? 0) < 32) {
+          const artifact = await importCodexImage(item, session.nativeCodex!.threadId, this.hooks.storeArtifact)
+          if (!owns()) return
+          if (artifact) {
+            (reply.artifacts ??= []).push(artifact)
+            activity.artifactId = artifact.id
+          }
+        }
+        if (!saved || !saved.finishedAt || !saved.targetPaths?.length && !!activity.targetPaths?.length || !!activity.artifactId) {
+          this.recordStreamActivity(reply, { ...activity,
+            nativeStartedAt:entry.startedAtMs ?? item.startedAtMs ?? saved?.startedAt ?? execution.startedAt,
+            nativeFinishedAt:entry.completedAtMs ?? item.completedAtMs ?? (turn.status === 'completed' ? end : undefined),
+          })
+        }
+      }
+      if (!done || turn.status === 'inProgress') continue
+      if (canonical || !reply.content) reply.content = canonical
+      reply.nativeHistorySynced = true
+      reply.status = turn.status === 'completed' ? 'complete' : turn.status === 'failed' ? 'error' : 'stopped'
+      reply.error = turn.status === 'failed' ? turn.error?.message ?? 'Codex reported a failed turn.' : undefined
+      execution.status = turn.status === 'completed' ? 'complete' : turn.status === 'interrupted' ? 'cancelled' : 'error'
+      execution.streamPhase = turn.status === 'interrupted' ? 'paused' : undefined
+      execution.finishedAt = end
+      if (turn.status === 'completed' && this.hooks.codexVideoRoots) {
+        await this.attachCodexVideos(reply, execution.routing?.workingDirectory ?? session.nativeCodex!.cwd,
+          () => videoRoots ??= this.hooks.codexVideoRoots!(session), owns)
+        if (!owns()) return
+      }
+      this.save()
+      this.publish(true)
+    }
+  }
+
   async steerNative(id: string, text: string): Promise<ChatResult> {
     const generation = this.generations.get(id)
     if (!generation || !this.nativeSteering.has(id) || !this.getSession(id)?.messages.some(m => m.id === generation.id && m.execution?.providerId === 'codex-subscription')) return {ok:false,message:'This native turn is no longer available.'}
@@ -1299,7 +1395,7 @@ export class ChatController {
     const previous = events?.find(event => event.kind === 'user-input' && event.id === command.inputId)
     if (previous) return {ok:['accepted','queued','continued'].includes(previous.delivery ?? ''), message:'This instruction has already been submitted.'}
     if (!session || !reply || !events || generation?.id !== reply.id || reply.status !== 'streaming' || !command.text.trim() ||
-      command.text.length > 12000 || events.length >= 1099) return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
+      command.text.length > 12000) return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
     if (command.choicePrompt && (events.some(event => event.choicePrompt === command.choicePrompt && event.delivery !== 'unsent') || reply.nativeCodexQuestion || !reply.content.trimEnd().endsWith(command.choicePrompt.trimEnd()) ||
       !parseChoiceInteraction(command.choicePrompt,{conversationId:session.id,messageId:reply.id}))) return {ok:false,message:'The question changed. Review the current options.'}
     const steer = this.nativeSteering.get(session.id)
@@ -1388,10 +1484,10 @@ export class ChatController {
       onStreamPhase: phase => {
         if (this.generation !== generation || !reply.execution || reply.execution.streamPhase === phase) return
         reply.execution.streamPhase = phase
-        this.publish()
+        if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(false, reply.id), 40)
       },
       onModelResponse:usage=>{if(reply.execution){const previous=reply.execution.providerUsage;reply.execution.providerUsage={inputTokens:(previous?.inputTokens??0)+usage.inputTokens,cachedInputTokens:(previous?.cachedInputTokens??0)+(usage.cachedInputTokens??0),outputTokens:(previous?.outputTokens??0)+usage.outputTokens,reasoningTokens:(previous?.reasoningTokens??0)+(usage.reasoningTokens??0),estimated:!!(previous?.estimated||usage.estimated),requestCount:(previous?.requestCount??0)+1,updatedAt:Date.now()}}},
-      nativeCodex:{ computerTools:prepared.computer, conversationHandoff, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{if (ownsCurrentRoute() && this.generation === generation) {session.codexAccess=status;this.save();this.publish(true)}}, ready:steer=>{if (this.generation === generation) this.nativeSteering.set(session.id,steer)}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
+      nativeCodex:{ historySynchronized:()=>{ reply.nativeHistorySynced = true }, hasActivity:id=>!!this.activityReceipt(session.id,reply,id)?.finishedAt, computerTools:prepared.computer, conversationHandoff, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{if (ownsCurrentRoute() && this.generation === generation) {session.codexAccess=status;this.save();this.publish(true)}}, ready:steer=>{if (this.generation === generation) this.nativeSteering.set(session.id,steer)}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
         finalText: (text, orderedItems) => {
           const canonical = text.slice(0, MAX_RESPONSE_LENGTH)
           if (reply.execution && orderedItems?.length) restoreCodexTimeline(reply.execution, orderedItems, true)
@@ -1441,7 +1537,7 @@ export class ChatController {
   private nativeQuestion(session: Conversation, reply: ChatMessage, request: NativeCodexQuestion, signal: AbortSignal): Promise<QuestionAnswers> {
     return this.executionScope.run(session.id, () => new Promise((resolve, reject) => {
       const events = reply.execution?.timeline
-      if (!events || events.length >= 1100 || signal.aborted || this.generation?.id !== reply.id)
+      if (!events || signal.aborted || this.generation?.id !== reply.id)
         return reject(new ChatError('The turn can no longer accept a question.'))
       const id = randomUUID()
       const record: QuestionRecord = {request, status:'pending'}
@@ -1581,26 +1677,51 @@ export class ChatController {
   private recordStreamActivity(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'activity' }>): void {
     const execution = reply.execution
     if (!execution) return
-    const { type: _type, changes, imageOutputs, ...fields } = chunk
+    const { type: _type, changes, imageOutputs, nativeStartedAt, nativeFinishedAt, ...fields } = chunk
     const now = Date.now()
-    const existing = execution.activities.find((activity) => activity.id === chunk.id)
+    const inMemory = execution.activities.find((activity) => activity.id === chunk.id)
+    const existing = inMemory ?? this.storage?.activity?.(this.scopedId, reply.id, chunk.id)
+    if (existing && !inMemory) execution.activities.push(existing)
     if (!existing) {
-      if (execution.activities.length >= 500) return
-      const activity = { ...fields, changes, startedAt: now, finishedAt: chunk.status === 'running' ? undefined : now }
+      const activity = { ...fields, changes, startedAt: nativeStartedAt ?? now, finishedAt: chunk.status === 'running' ? undefined : nativeFinishedAt ?? now }
       execution.activities.push(activity)
       if (imageOutputs?.length) rememberActivityImages(activity, imageOutputs)
-      this.timeline(reply, 'activity', undefined, chunk.id)
+      this.timeline(reply, 'activity', undefined, chunk.id, undefined, activity.startedAt)
     } else {
       if (existing.finishedAt !== undefined && chunk.status === 'running') return
       Object.assign(existing, fields)
       if (imageOutputs?.length) rememberActivityImages(existing, imageOutputs)
-      if (chunk.status !== 'running') existing.finishedAt ??= now
+      if (nativeStartedAt !== undefined) existing.startedAt = nativeStartedAt
+      if (chunk.status !== 'running') existing.finishedAt ??= nativeFinishedAt ?? now
       if (changes?.length) {
         const merged = new Map((existing.changes ?? []).map((change) => [change.id, change]))
         for (const change of changes) merged.set(change.id, change)
         existing.changes = [...merged.values()]
       }
     }
+    this.trimActivity(reply)
+  }
+
+  private trimActivity(reply: ChatMessage): void {
+    const execution = reply.execution
+    if (!execution || !this.storage?.trim) return
+    // Batch persistence between publication checkpoints, including streams that
+    // produce events without yielding long enough for the publish timer.
+    const loaded = execution.activities.filter(row => row.status !== 'running' || isReasoningActivity(row)).length
+    const nonText = (execution.timeline?.length ?? 0) - (execution.timeline?.filter(event => event.kind === 'text').length ?? 0)
+    const threshold = execution.activityHistory ? 208 : 240
+    if (loaded < threshold && nonText < Math.max(260, execution.activities.length + 72)) return
+    this.storage.trim(this.scopedId, reply)
+  }
+
+  activityReceipt(session: string, message: ChatMessage | undefined, id: string): AgentActivity | undefined {
+    return message?.execution?.activities.find(row => row.id === id) ??
+      (message ? this.storage?.activity?.(session, message.id, id) : undefined)
+  }
+
+  activityPage(session: string, turn: string, before?: string): ActivityPage {
+    if (!this.getSession(session)?.messages.some(message => message.id === turn && message.execution)) return { activities: [], timeline: [] }
+    return this.storage?.activityPage?.(session, turn, before) ?? { activities: [], timeline: [] }
   }
 
   private recordNativeText(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'text' }>): void {
@@ -1609,7 +1730,7 @@ export class ChatController {
     if (!item || !entries) {
       const text = chunk.text.slice(0, Math.max(0, MAX_RESPONSE_LENGTH - reply.content.length))
       reply.content += text
-      this.timeline(reply, 'text', text, undefined, chunk.itemId)
+      this.timeline(reply, 'text', text, undefined, chunk.itemId, chunk.nativeStartedAt)
       return
     }
 
@@ -1643,7 +1764,7 @@ export class ChatController {
         await this.snapshotStreamImage(reply, chunk, signal)
       }
       if(reply.execution)reply.execution.updatedAt=Date.now()
-      if(!this.publishTimer)this.publishTimer=setTimeout(()=>this.publish(),40)
+      if(!this.publishTimer)this.publishTimer=setTimeout(()=>this.publish(false, reply.id),40)
     }
     if (!complete) throw new ChatError(name + ' did not confirm successful turn completion.')
     reply.status = 'complete'
@@ -1933,7 +2054,7 @@ export class ChatController {
         if (this.generation !== generation || !reply.execution?.taskCheckpoint) return
         reply.execution.taskCheckpoint.control = state
         this.checkpointTask(reply, session)
-        if (!durable && !this.saveTimer) this.saveTimer = setTimeout(() => this.save(), 500)
+        if (!durable && !this.saveTimer) this.saveTimer = setTimeout(() => this.save(true), 500)
         if (durable && !this.save()) throw new ChatError('The task checkpoint could not be saved. Execution stopped before the next operation to avoid losing recovery records. Check disk space and folder permissions; completed work is preserved.')
       }, previousTask?.control, { taskId: reply.id, conversationId: session.id, provider: reply.execution?.providerId ?? 'unknown', model: provider.modelId ?? config.model ?? 'default', effort: config.effort, mode: config.agentMode ?? 'ask' })
       if (reply.execution?.taskCheckpoint) reply.execution.taskCheckpoint.control = structuredClone(continuation.state)
@@ -2025,7 +2146,7 @@ export class ChatController {
         onUsage: (usage) => {
           if (this.generation !== generation || !reply.execution) return
           const previous = reply.execution.contextUsage?.compactions ?? 0
-          for (let index = previous; index < usage.compactions && reply.execution.activities.length < 500; index++) {
+          for (let index = previous; index < usage.compactions; index++) {
             this.recordStreamActivity(reply, { type: 'activity', id: randomUUID(), tool: 'context_compaction', label: 'Compacted context', status: 'complete',
               summary: `Provider context after compaction: ${usage.contextTokens.toLocaleString()} tokens.` })
           }
@@ -2091,7 +2212,7 @@ export class ChatController {
           if (activityTimeout && chunk.status !== 'running') { this.checkpointTask(reply, session); this.save() }
           if (activityTimeout && chunk.status !== 'running') refreshTaskDeadline()
           if (chunk.status === 'running' && this.state.phase !== 'thinking') this.phase('thinking')
-          if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(), 80)
+          if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(false, reply.id), 80)
           continue
         }
         if (chunk.type === 'artifact') {
@@ -2106,7 +2227,7 @@ export class ChatController {
         this.timeline(reply, 'text', chunk.text)
         if (reply.execution) reply.execution.updatedAt = Date.now()
         if (this.state.phase !== 'speaking') this.phase('speaking')
-        if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(), 40)
+        if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(false, reply.id), 40)
       }
       if (this.generation !== generation) return
       if (!complete) throw new ChatError('The response ended unexpectedly. Please retry.')
@@ -2264,6 +2385,7 @@ export class ChatController {
     return { ok: true }
   }
   dispose(): void {
+    if (this.disposed) return
     this.media?.dispose()
     this.disposed = true
     this.cancelHandsFreeReply()
@@ -2271,6 +2393,7 @@ export class ChatController {
     for (const timer of this.publishTimers.values()) clearTimeout(timer)
     this.publishTimers.clear()
     this.save()
+    this.storage?.close?.()
     this.state.messages = []
   }
 }

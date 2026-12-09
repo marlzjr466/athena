@@ -136,6 +136,8 @@ export interface AthenaAPI {
   stopChat(): Promise<ChatResult>
   clearChat(): Promise<ChatResult>
   copyChatText(input: { text: string }): Promise<ChatResult>
+  chatActivityHistory(input: { session:string; turn:string; before?:string }): Promise<import('./agent').ActivityPage>
+  athenaChatActivityHistory(input: { session:string; turn:string; before?:string }): Promise<import('./agent').ActivityPage>
   onChat(callback: (snapshot: ChatSnapshot) => void): () => void
   getAthenaChat(): Promise<ChatSnapshot>
   sendAthenaChat(input: { text: string; sessionId?: string; requestId?: string; commandId?: string }): Promise<ChatResult>

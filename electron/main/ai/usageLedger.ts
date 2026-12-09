@@ -1,3 +1,4 @@
+import { DatabaseSync } from './conversationSQLite'
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -43,27 +44,43 @@ export class UsageLedger {
   snapshot(query: Omit<UsageQuery, 'refresh'> & { accountId: string }) { return { ...aggregateUsage([...this.records.values()], query), ...(this.error ? { error: this.error } : {}) } }
   importHistory(directory: string) {
     const archives = join(directory, 'conversation-archive')
+    const database = join(directory, 'conversations.sqlite')
     const files = [join(directory, 'conversations.json'), ...(existsSync(archives) ? readdirSync(archives).filter(f => f.endsWith('.json')).map(f => join(archives, f)) : [])]
-    for (const file of files) {
-      if (!existsSync(file)) continue
+    function* databaseMessages() {
+      if (!existsSync(database)) return
+      const db = new DatabaseSync(database, {readOnly:true})
       try {
-        const data = JSON.parse(readFileSync(file, 'utf8'))
-        for (const session of data.sessions ?? [data]) for (const message of session.messages ?? []) {
+        for (const row of db.prepare('SELECT session, data FROM message').iterate())
+          yield { sessionId: String(row.session), message: JSON.parse(String(row.data)) }
+      } finally { db.close() }
+    }
+    function* receipts() {
+      yield* databaseMessages()
+      for (const file of files) {
+        if (!existsSync(file)) continue
+        try {
+          const data = JSON.parse(readFileSync(file, 'utf8'))
+          for (const session of data.sessions ?? [data]) for (const message of session.messages ?? [])
+            yield { sessionId: String(session.id), message }
+        } catch { log('usage.history_import_failed') }
+      }
+    }
+    try {
+      for (const {sessionId, message} of receipts()) {
           const e = message.execution, u = e?.providerUsage, provider = e?.providerId
           if (!u || !['chatgpt-subscription', 'openai-api'].includes(provider)) continue
           const executionId = e.taskCheckpoint?.executionId ?? message.id
-          if ([...this.records.values()].some(r => r.conversationId === session.id && r.executionId === executionId && r.source === 'openai-response')) continue
+          if ([...this.records.values()].some(r => r.conversationId === sessionId && r.executionId === executionId && r.source === 'openai-response')) continue
           const accountId = provider === 'chatgpt-subscription' ? String(e.accountId ?? 'historical-unassigned').replace(/^subscription:/, '') : 'historical-unassigned'
-          const id = `legacy:${session.id}:${message.id}`
+          const id = `legacy:${sessionId}:${message.id}`
           if (this.records.has(id)) continue
           const known = !u.estimated && Number.isFinite(u.inputTokens) && Number.isFinite(u.outputTokens)
-          this.records.set(id, usageRecordSchema.parse({ id, provider, accountId, model: e.modelId ?? 'Not recorded', conversationId: session.id, executionId,
+          this.records.set(id, usageRecordSchema.parse({ id, provider, accountId, model: e.modelId ?? 'Not recorded', conversationId: sessionId, executionId,
             responseId: null, timestamp: message.createdAt, updatedAt: u.updatedAt, source: 'legacy-conversation', status: 'unknown',
             requestCount: u.requestCount + (u.incompleteRequests ?? 0), inputTokens: known ? u.inputTokens : null, outputTokens: known ? u.outputTokens : null,
             cachedInputTokens: known ? u.cachedInputTokens ?? null : null, reasoningTokens: known ? u.reasoningTokens ?? null : null, totalTokens: known ? u.inputTokens + u.outputTokens : null }))
-        }
-      } catch { log('usage.history_import_failed') }
-    }
+      }
+    } catch { log('usage.history_import_failed') }
     this.save()
   }
 }

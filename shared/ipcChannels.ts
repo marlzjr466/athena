@@ -25,6 +25,8 @@ export const IPC = {
   permissionRequest: 'athena:permission-request', permissionSettings: 'athena:permission-settings', permissionAllowed: 'athena:permission-allowed',
   filesystemAccessSet: 'athena:filesystem-access-set',
   applicationDetection: 'athena:application-detection',
+  chatStreamState: 'athena:chat-stream-state', athenaChatStreamState: 'athena:local-chat-stream-state',
+  chatActivityHistory: 'athena:chat-activity-history', athenaChatActivityHistory: 'athena:local-chat-activity-history',
   chatGet: 'athena:chat-get', chatSend: 'athena:chat-send', chatRetry: 'athena:chat-retry',
   chatStop: 'athena:chat-stop', chatClear: 'athena:chat-clear', chatCopy: 'athena:chat-copy', chatChanged: 'athena:chat-changed',
   athenaChatGet: 'athena:local-chat-get', athenaChatSend: 'athena:local-chat-send', athenaChatRetry: 'athena:local-chat-retry',

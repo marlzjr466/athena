@@ -1,3 +1,4 @@
+import { publishChatUpdates } from './ai/chatUpdates'
 import { sensitiveComputerControl } from '../../shared/desktopIntent'
 import { calculatorRequest } from '../../shared/calculatorRequest'
 import { hostname } from 'node:os'
@@ -274,6 +275,10 @@ else {
     const chatProvider = (conversation: import('./ai/conversationRepository').Conversation) =>
       chatExecutionProvider(conversation.config.accountRoute, conversation.nativeCodex ? 'subscription' : controller!.settings.aiMode)
     const currentChatProvider = () => chat?.activeExecution()?.execution?.routing?.provider ?? chatProvider(chat!.current())
+    const publishOnlineChat = publishChatUpdates(update => {
+      const window = controller?.windows.control
+      if (window && !window.isDestroyed()) window.webContents.send(IPC.chatChanged, update)
+    })
     chat = new ChatController({
       executionProvider: chatProvider,
       requiresChatComputer: (session, text) => wantsChatTools(session, text),
@@ -495,15 +500,19 @@ else {
       voiceApproval:(request,signal)=>confirmVoiceOperation(request,signal),
       voiceTimeoutMs: () => (controller?.settings.voiceInteraction.aiResponseTimeoutSeconds ?? 120) * 1000,
       adaptiveVoiceReasoning: () => controller?.settings.voiceInteraction.adaptiveVoiceReasoning ?? true,
-      nativeHistory: async conversation => {
-        const state=conversation.nativeCodex!
-        const connection=await codexCLI.connection(),account=await codexCLI.account(connection)
-        if(state.account !== `${connection.accountId ?? account.email}:${account.email}`)throw new ChatError('Codex account changed. Restore the thread account before reading history.')
+      nativeHistoryPages: async function* (conversation) {
+        const state = conversation.nativeCodex!
+        const connection = await codexCLI.connection(), account = await codexCLI.account(connection)
+        if (state.account !== `${connection.accountId ?? account.email}:${account.email}`) throw new ChatError('Codex account changed. Restore the thread account before reading history.')
         await codexCLI.assertChatThread(state.threadId)
-        const history=await codexCLI.turns(state.threadId)
-        const rows=[]
-        for(const turn of history.data)rows.push({turn,items:await codexCLI.items(state.threadId,turn.id)})
-        return rows
+        const history = await codexCLI.turns(state.threadId)
+        for (const turn of history.data.toReversed()) {
+          const message = conversation.messages.find(entry => entry.nativeTurnId === turn.id)
+          if (turn.status === 'inProgress' || message?.nativeHistorySynced) continue
+          if (!message && turn.id !== state.turnId) continue
+          for await (const items of codexCLI.itemPages(state.threadId, turn.id)) yield {turn, items}
+          yield {turn, items: [], done: true}
+        }
       },
       codexVideoRoots: async conversation => {
         const granted = await Promise.all(conversation.workspaces.filter(workspace => workspace.id !== FULL_MAC_WORKSPACE_ID)
@@ -557,9 +566,10 @@ else {
       workspaceRoot: id => workspaces.authorizedRoot(id),
       workspaceOnly: () => workspaces.filesystemMode() === 'project-only',
       phase: () => { /* Online requests do not own the companion's animation lane. */ },
-      changed: (snapshot) => {
+      borrowSnapshots: true,
+      changed: (snapshot, streamingMessageId) => {
         voice?.reconcile()
-        controller?.windows.control.webContents.send(IPC.chatChanged, snapshot)
+        publishOnlineChat(snapshot, streamingMessageId)
       },
     }, new ConversationRepository(app.getPath('userData')))
     await workspaces.restore(chat.workspaceReferences())
@@ -614,6 +624,11 @@ else {
         return result.response === 1 && !signal.aborted
       })
     }
+    const publishCompanionChat = publishChatUpdates(update => {
+      for (const window of [controller!.windows.panel, controller!.windows.floating]) {
+        if (!window.isDestroyed()) window.webContents.send(IPC.chatChanged, update)
+      }
+    })
     companion = new ChatController({
       voiceApproval: confirmVoiceOperation,
       voiceActionAudit: (tool, status, durationMs) => { void automationAudit.record({ actionId: `athena.tool.${tool.replaceAll(/[^a-zA-Z0-9]/g, '')}`, permission: 'shared-executor', status, ...(durationMs === undefined ? {} : { durationMs }) }).catch(() => log('automation.audit_failed', { status })) },
@@ -664,11 +679,12 @@ else {
       taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
       activityImagesAllowed: filesAllowed,
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
-      changed: snapshot => {
+      borrowSnapshots: true,
+      changed: (snapshot, streamingMessageId) => {
         controller!.setVoiceAutomationProgress(snapshot.automationProgress)
         localActivity.activity(snapshot)
         speech?.reconcile()
-        for (const window of [controller!.windows.panel, controller!.windows.floating]) window.webContents.send(IPC.chatChanged, snapshot)
+        publishCompanionChat(snapshot, streamingMessageId)
       },
     }, new ConversationRepository(companionDirectory))
     const selectCompanionModel = () => {
@@ -687,6 +703,10 @@ else {
     const athenaChatWorkspaces = new WorkspaceService(filesAllowed, new WorkspaceGrants(athenaChatDirectory), () => permissions.filesystemModeFor('local'))
     const athenaChatAttachments = new AttachmentService(athenaChatDirectory, filesAllowed, decodeAttachmentImage)
     const athenaChatCommands = new SlashCommandService(athenaChatWorkspaces, athenaChatDirectory, filesAllowed)
+    const publishPrivateChat = publishChatUpdates(update => {
+      const window = controller!.windows.control
+      if (!window.isDestroyed()) window.webContents.send(IPC.athenaChatChanged, update)
+    })
     athenaChat = new ChatController({
       resolveComputerCommand:(session,text,id,signal)=>chatComputerInstruction(text)?athenaChatContext.resolveNativeVoiceCommand(session,text,id,signal,false):Promise.resolve({handled:false}),
       contextDefaults: () => controller!.settings.aiContext,
@@ -708,9 +728,10 @@ else {
       taskEnded: (_sessionId, message) => { controller?.coreActivity.chat(message);localActivity.ended(message) },
       activityImagesAllowed: filesAllowed,
       storeArtifact: input => artifacts.store(input.name, input.mimeType, input.bytes, { provider: input.provider }),
-      changed: snapshot => {
+      borrowSnapshots: true,
+      changed: (snapshot, streamingMessageId) => {
         localActivity.activity(snapshot)
-        if (!controller!.windows.control.isDestroyed()) controller!.windows.control.webContents.send(IPC.athenaChatChanged, snapshot)
+        publishPrivateChat(snapshot, streamingMessageId)
       },
     }, new ConversationRepository(athenaChatDirectory))
     athenaChat.initializeModel(controller.settings.localAI.model)

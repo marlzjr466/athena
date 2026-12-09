@@ -80,6 +80,8 @@ const previewApi: AthenaAPI = {
   retryChat: async () => ({ ok: false, message: 'Open the desktop app to chat with Athena.' }),
   stopChat: async () => ({ ok: true }), clearChat: async () => ({ ok: true }),
   copyChatText: async () => ({ ok: false, message: 'Copy is available in the desktop app.' }),
+  chatActivityHistory: async () => ({ activities: [], timeline: [] }),
+  athenaChatActivityHistory: async () => ({ activities: [], timeline: [] }),
   onChat: () => () => {},
   getAthenaChat: async () => emptyChatSnapshot(),
   sendAthenaChat: async () => ({ ok: false, message: 'Local Athena Chat requires the desktop app.' }),

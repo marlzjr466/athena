@@ -5,6 +5,7 @@ import type { NativeCodexThread } from '../shared/codex'
 import type { StreamOptions } from '../electron/main/ai/AIProvider'
 import { CodexAppServerProvider, nativeCodexPolicy, nativeItemActivity, preflightCodexTurn } from '../electron/main/ai/CodexAppServerProvider'
 import { codexRequest, type CodexCLIService, type RpcReply } from '../electron/main/ai/codexCLIService'
+import type { ThreadItemEntry } from '../electron/main/ai/codexProtocol/v2/ThreadItemEntry'
 import type { TurnStartParams } from '../electron/main/ai/codexProtocol/v2/TurnStartParams'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -22,7 +23,9 @@ function fixture(state?:NativeCodexThread){
     return {}
   }),respond:vi.fn(),rejectRequest:vi.fn(),onNotification:(l:(e:RpcReply)=>void)=>{listeners.add(l);return()=>listeners.delete(l)},onServerRequest:(l:(e:RpcReply)=>void)=>{requests.add(l);return()=>requests.delete(l)}}
   const connection={rpc,accountEmail:'fixture@example.com',accountId:'fixture',models:[{id:'gpt-6-astra',efforts:['high']}],close:vi.fn()}
-  const service={assertChatScope:vi.fn(),connection:vi.fn(async()=>connection),account:vi.fn(async()=>({type:'chatgpt',email:'fixture@example.com'})),claimThread:vi.fn(()=>vi.fn()),items:vi.fn(async()=>[{turnId:'turn-1',item:{id:'msg',type:'agentMessage',text:'Done'}}]),turns:vi.fn(async()=>({data:[{id:'turn-1',status:'completed',items:[]}]}))}
+  const service={assertChatScope:vi.fn(),connection:vi.fn(async()=>connection),account:vi.fn(async()=>({type:'chatgpt',email:'fixture@example.com'})),claimThread:vi.fn(()=>vi.fn()),items:vi.fn(async()=>[{turnId:'turn-1',item:{id:'msg',type:'agentMessage',text:'Done'}}]),itemPages:vi.fn(async function* (): AsyncIterable<ThreadItemEntry[]> {
+    yield [{turnId:'turn-1',item:{id:'msg',type:'agentMessage',text:'Done',moderation:null,phase:null,memoryCitation:null,delivery:null,questions:null},startedAtMs:null,completedAtMs:null}]
+  }),turns:vi.fn(async()=>({data:[{id:'turn-1',status:'completed',items:[]}]}))}
   const persist=vi.fn(),requestUserInput=vi.fn(async()=>({q:{answers:['yes']}}))
   const abort=new AbortController()
   const options:StreamOptions={signal:abort.signal,effort:'high',permissionMode:'workspace-auto',nativeCodex:{state,cwd:'/fixture',writableRoots:['/fixture'],persist,requestUserInput}}
@@ -186,7 +189,7 @@ describe('native Codex execution ownership',()=>{
   it('resumes native history and never resubmits an accepted message on retry',async()=>{
     const f=fixture({threadId:'thread-1',account:'fixture:fixture@example.com',cwd:'/fixture',lastMessageId:'u1',turnId:'turn-1',submission:'accepted'})
     await f.collect();expect(f.rpc.request.mock.calls.map(c=>c[0])).toEqual(['thread/resume'])
-    expect(f.service.items).toHaveBeenCalled()
+    expect(f.service.itemPages).toHaveBeenCalled()
   })
   it('refuses an uncertain submission with no receipt instead of duplicating effects',async()=>{
     const f=fixture({threadId:'thread-1',account:'fixture:fixture@example.com',cwd:'/fixture',lastMessageId:'u1',submission:'pending'})
@@ -245,14 +248,26 @@ describe('native Codex execution ownership',()=>{
     await vi.waitFor(()=>expect(f.persist.mock.calls.some(c=>c[0].turnId==='turn-1')).toBe(true));f.abort.abort();await outcome
     expect(f.rpc.request).toHaveBeenCalledWith('turn/interrupt',{threadId:'thread-1',turnId:'turn-1'});expect(f.connection.close).not.toHaveBeenCalled()
   })
-  it('reconciles a disconnected stream without starting a second turn',async()=>{
-    const f=fixture();const run=f.collect()
+  it('reconciles paged missing receipts after disconnect without replaying a turn or duplicate activity', async()=>{
+    const f = fixture()
+    const missing = {id:'late-command',type:'commandExecution',command:'npm test',aggregatedOutput:'Passed',exitCode:0,durationMs:310, status:'completed', commandActions:[], cwd:'/fixture', processId:null,pluginId:null,scriptPath:null,source:'agent'} as const
+    const stored = { ...missing, id:'already-saved' }
+    f.options.nativeCodex!.hasActivity = id => id === stored.id
+    f.service.itemPages.mockImplementation(async function* () {
+      yield [{turnId:'turn-1',item:{...stored, commandActions:[]},startedAtMs:null,completedAtMs:null}]
+      yield [{turnId:'turn-1',item:{...missing, commandActions:[]},startedAtMs:120,completedAtMs:430}]
+    })
+    const run = f.collect()
     await vi.waitFor(()=>expect(f.persist.mock.calls.some(c=>c[0].turnId==='turn-1')).toBe(true))
     f.emit({method:'server/closed',params:{}})
-    await run
+    const received = await run
+    expect(received.filter(chunk => chunk.type === 'activity')).toMatchObject([
+      {id:'late-command',status:'complete',fullOutput:'Passed',nativeStartedAt:120,nativeFinishedAt:430},
+    ])
     expect(f.service.connection).toHaveBeenCalledTimes(2)
     expect(f.rpc.request.mock.calls.filter(c=>c[0]==='turn/start')).toHaveLength(1)
     expect(f.rpc.request.mock.calls.filter(c=>c[0]==='thread/resume')).toHaveLength(1)
+    expect(f.rpc.request.mock.calls.some(c=>c[0]==='turn/interrupt')).toBe(false)
   })
   it('steers the confirmed native turn and never starts a replacement turn',async()=>{
     const f=fixture();let steer!:(text:string,id:string)=>Promise<void>

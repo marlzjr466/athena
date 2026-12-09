@@ -22,7 +22,6 @@ export function restoreCodexTimeline(execution: AgentExecution, items: ThreadIte
   const seen = new Set<string>()
   let textLength = 0
   for (const entry of items) {
-    if (events.length >= 1100) break
     const { item } = entry
     const id = aliases.get(item.id) ?? item.id
     if (seen.has(id)) continue
@@ -40,7 +39,7 @@ export function restoreCodexTimeline(execution: AgentExecution, items: ThreadIte
       continue
     }
     let activity = activities.get(id)
-    if (!activity && activities.size < 500) {
+    if (!activity) {
       const finishedAt = entry.completedAtMs ?? item.completedAtMs ?? (completed ? execution.finishedAt : undefined)
       const receipt = nativeItemActivity(item, completed || finishedAt != null)
       if (receipt) {
@@ -71,6 +70,6 @@ export function restoreCodexTimeline(execution: AgentExecution, items: ThreadIte
       pending.push(event)
     }
   }
-  execution.timeline = [...events.flatMap((event) => [...(before.get(event.id) ?? []), event]), ...pending].slice(0, 1100)
+  execution.timeline = [...events.flatMap((event) => [...(before.get(event.id) ?? []), event]), ...pending]
   execution.activities = [...activities.values()]
 }

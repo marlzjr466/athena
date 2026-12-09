@@ -383,6 +383,21 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     }
     return callback(input, event)
   })
+  const activityHistoryRequest = z.object({ session: z.string().uuid(), turn: z.string().uuid(), before: z.string().max(500).optional() }).strict()
+  conversationHandle(IPC.chatStreamState, (_input, event) => {
+    if (event.sender.id === controller.windows.control.webContents.id) return chat.snapshot()
+    return companion?.chat.snapshot()
+  }, true)
+  conversationHandle(IPC.chatActivityHistory, (input, event) => {
+    const request = activityHistoryRequest.parse(input)
+    const owner = event.sender.id === controller.windows.control.webContents.id ? chat : companion?.chat
+    return owner?.activityPage(request.session, request.turn, request.before) ?? { activities: [], timeline: [] }
+  }, true)
+  aiHandle(IPC.athenaChatStreamState, () => athenaChat?.chat.snapshot())
+  aiHandle(IPC.athenaChatActivityHistory, (input) => {
+    const request = activityHistoryRequest.parse(input)
+    return athenaChat?.chat.activityPage(request.session, request.turn, request.before) ?? { activities: [], timeline: [] }
+  })
   // Athena Chat has its own local-only controller, private storage and IPC
   // namespace. Control-center requests cannot be routed into online history.
   aiHandle(IPC.athenaChatGet, () => {

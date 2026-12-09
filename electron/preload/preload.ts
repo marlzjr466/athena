@@ -1,3 +1,4 @@
+import { applyChatUpdate, type ChatUpdate } from '../../shared/chatUpdates'
 import { MEETING_COMMAND, MEETING_EVENT, MEETING_ACTIVITY, MEETING_NOTES_CHANGED, type MeetingActivity, type MeetingAPI, type MeetingSnapshot } from '../../shared/meetings'
 import { contextBridge, ipcRenderer } from 'electron'
 import { STARTUP_IPC } from '../../shared/startup'
@@ -13,6 +14,37 @@ import type { VoiceInstallProgress } from '../../shared/localVoice'
 import type { HandsFreeAudio, HandsFreeReplyProgress, HandsFreeState } from '../../shared/handsFree'
 
 contextBridge.exposeInMainWorld('athenaStartup', { ready: () => ipcRenderer.send(STARTUP_IPC.ready) })
+
+function subscribeToChat(channel: string, stateChannel: string, receive: (snapshot: ChatSnapshot) => void) {
+  let current: ChatSnapshot | undefined
+  let latest = -1
+  let live = true
+  let loading = false
+  const accept = (snapshot: ChatSnapshot | undefined) => {
+    if (!live || !snapshot || (current && snapshot.revision <= current.revision)) return
+    current = snapshot
+    receive(snapshot)
+  }
+  const resync = () => {
+    if (!live || loading) return
+    loading = true
+    void ipcRenderer.invoke(stateChannel).then(snapshot => {
+      loading = false
+      accept(snapshot)
+      // A patch may arrive while the IPC snapshot is in flight.
+      if (current && current.revision < latest) resync()
+    }).catch(() => { loading = false })
+  }
+  const listener = (_event: Electron.IpcRendererEvent, update: ChatUpdate) => {
+    latest = Math.max(latest, 'snapshot' in update ? update.snapshot.revision : update.revision)
+    const next = applyChatUpdate(current, update)
+    if (next) accept(next)
+    else resync()
+  }
+  ipcRenderer.on(channel, listener)
+  resync()
+  return () => { live = false; ipcRenderer.removeListener(channel, listener) }
+}
 
 const api: AthenaAPI = {
   onChatPreview: (id, callback) => {
@@ -134,11 +166,9 @@ const api: AthenaAPI = {
   stopChat: () => ipcRenderer.invoke(IPC.chatStop),
   clearChat: () => ipcRenderer.invoke(IPC.chatClear),
   copyChatText: (input) => ipcRenderer.invoke(IPC.chatCopy, input),
-  onChat: (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: ChatSnapshot) => callback(snapshot)
-    ipcRenderer.on(IPC.chatChanged, listener)
-    return () => { ipcRenderer.removeListener(IPC.chatChanged, listener) }
-  },
+  chatActivityHistory: input => ipcRenderer.invoke(IPC.chatActivityHistory, input),
+  athenaChatActivityHistory: input => ipcRenderer.invoke(IPC.athenaChatActivityHistory, input),
+  onChat: (callback) => subscribeToChat(IPC.chatChanged, IPC.chatStreamState, callback),
   getAthenaChat: () => ipcRenderer.invoke(IPC.athenaChatGet),
   sendAthenaChat: (input) => ipcRenderer.invoke(IPC.athenaChatSend, input),
   athenaChatSession: (input) => ipcRenderer.invoke(IPC.athenaChatSession, input),
@@ -148,11 +178,7 @@ const api: AthenaAPI = {
   stopAthenaChat: () => ipcRenderer.invoke(IPC.athenaChatStop),
   clearAthenaChat: () => ipcRenderer.invoke(IPC.athenaChatClear),
   focusAthenaChat: (input) => ipcRenderer.invoke(IPC.athenaChatFocus, input),
-  onAthenaChat: (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: ChatSnapshot) => callback(snapshot)
-    ipcRenderer.on(IPC.athenaChatChanged, listener)
-    return () => ipcRenderer.removeListener(IPC.athenaChatChanged, listener)
-  },
+  onAthenaChat: (callback) => subscribeToChat(IPC.athenaChatChanged, IPC.athenaChatStreamState, callback),
   copilot: input => ipcRenderer.invoke(IPC.copilot, input),
   inferenceConnections: input => ipcRenderer.invoke(IPC.inferenceConnections, input),
   getAIStatus: () => ipcRenderer.invoke(IPC.aiStatus),

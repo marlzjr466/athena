@@ -3,7 +3,7 @@ import { ChatChoices, parseChoiceInteraction } from './ChatChoices'
 import { agentModes } from '../../../shared/agent'
 import { scrollWithinTranscript } from './scrollTranscript'
 import { createContext, Fragment, memo, useContext, useEffect, useState } from 'react'
-import { elapsedLabel, type AgentExecution, type ChangePreview } from '../../../shared/agent'
+import { elapsedLabel, isReasoningActivity, type ActivityPage, type AgentExecution, type ChangePreview } from '../../../shared/agent'
 import { useChat } from '../../store/chatStore'
 import { desktop } from '../../services/desktop'
 import { ActivityImagePreview } from './ActivityImagePreview'
@@ -43,7 +43,7 @@ const operationIcons: Partial<Record<ConversationOperation['action'], typeof Wre
 
 const interruptPhaseLabels: Partial<Record<StreamPhase, string>> = {
   'waiting-approval': 'Waiting for approval',
-  recovering: 'Reconnecting',
+  recovering: 'Reconnecting...',
   cancelling: 'Stopping',
   disconnected: 'Disconnected',
   paused: 'Paused',
@@ -66,8 +66,11 @@ export function AgentLiveStatus({ message, waitingForChoice = false }: { message
   const { execution } = message
   const phase = execution?.streamPhase
   const phaseLabel = phase ? interruptPhaseLabels[phase] : undefined
+  const toolRunning = phase === 'running-tools' ||
+    execution?.activities.some(activity => activity.status === 'running' && !isReasoningActivity(activity))
   const label = execution?.approval ? 'Waiting for approval'
-    : phaseLabel ?? (message.nativeCodexQuestion || waitingForChoice ? 'Waiting for your answer' : 'Thinking...')
+    : message.nativeCodexQuestion || waitingForChoice ? 'Awaiting user input...'
+    : phaseLabel ?? (phase === 'waiting-subagents' || phase === 'connecting' || phase === 'preparing' ? 'Waiting...' : toolRunning ? 'Running tools...' : 'Thinking...')
   return <div className="agent-live-status" role="status"><span className={label === 'Thinking...' ? 'agent-status-shimmer' : undefined}>{label}</span></div>
 }
 
@@ -283,6 +286,42 @@ function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, s
 }
 
 /** Ordered, provider-neutral presentation over the unchanged persisted event stream. */
+function EarlierActivity({ sessionId, executionId, before, execution, workspaceRoot, controls }: {
+  sessionId: string; executionId: string; before: string; execution: AgentExecution; workspaceRoot?: string; controls?: ActivityControls
+}) {
+  const [page, setPage] = useState<ActivityPage>()
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(false)
+  const [opened, setOpened] = useState(false)
+  const read = async (cursor: string) => {
+    setLoading(true)
+    setError(false)
+    try {
+      const load = controls ? desktop.athenaChatActivityHistory : desktop.chatActivityHistory
+      setPage(await load({ session:sessionId, turn:executionId, before:cursor }))
+    } catch { setError(true) }
+    finally { setLoading(false) }
+  }
+  return <details className="agent-inline-activity-group" onToggle={event => {
+    const expanded = event.currentTarget.open
+    setOpened(expanded)
+    if (expanded && !page && !loading) void read(before)
+  }}>
+    <summary>Earlier activity</summary>
+    {opened && <div>
+      {loading && <p role="status">Loading activity...</p>}
+      {error && <button className="chat-action" type="button" onClick={() => void read(before)}>Retry loading activity</button>}
+      {page?.before && <button className="chat-action" type="button" disabled={loading} onClick={() => void read(page.before!)}>Older activity</button>}
+      {page && <button className="chat-action" type="button" disabled={loading} onClick={() => void read(before)}>Latest earlier activity</button>}
+      {page && !page.timeline.length && <p>No earlier activity.</p>}
+      {page && <AgentTimeline
+        execution={{ startedAt: execution.startedAt, updatedAt: execution.updatedAt, finishedAt: execution.finishedAt,
+          status: execution.status, activities: page.activities, timeline: page.timeline }}
+        executionId={executionId + '-history'} sessionId={sessionId} workspaceRoot={workspaceRoot} controls={controls}/>}
+    </div>}
+  </details>
+}
+
 export function AgentTimeline({ execution, message, executionId, sessionId, fallbackText, choiceBodyContent, workspaceRoot, controls }: { execution: AgentExecution; message?: ChatMessage; executionId?: string; sessionId?: string; fallbackText?: string; choiceBodyContent?: string; workspaceRoot?: string; controls?: ActivityControls }) {
   const changesByPath = new Map<string, { path: string; changes: ChangePreview[] }>()
   for (const activity of execution.activities) for (const change of activity.changes ?? []) {
@@ -315,7 +354,12 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
       return !identity || !verifiedPaths.has(identity)
     })
     : []
-  const blocks = conversationActivityBlocks(execution, executionId, workspaceRoot)
+  const historyBoundary = execution.activityHistory && execution.timeline?.find(event => event.id === execution.activityHistory?.before)
+  const visibleExecution = historyBoundary ? {
+    ...execution,
+    timeline: execution.timeline?.filter(event => event.createdAt >= historyBoundary.createdAt || event.kind !== 'text'),
+  } : execution
+  const blocks = conversationActivityBlocks(visibleExecution, executionId, workspaceRoot)
   if (choiceBodyContent !== undefined) {
     const finalText = blocks.findLastIndex((block) => block.kind === 'text')
     if (finalText >= 0) {
@@ -330,7 +374,7 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
   }
   const timelineHasText = blocks.some((block) => block.kind === 'text' && block.text.trim())
   const fallback = choiceBodyContent ?? fallbackText
-  if (fallback?.trim() && !timelineHasText) {
+  if (fallback?.trim() && !timelineHasText && !execution.activityHistory) {
     const unplaced = blocks.findIndex((block) => block.kind === 'activity-group' && block.legacy)
     blocks.splice(unplaced < 0 ? blocks.length : unplaced, 0, { kind: 'text', id: `fallback-${activitySectionId(execution, executionId)}`, text: fallback })
   }
@@ -364,6 +408,9 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
       onAnswer={async answer => (await sendCommand({action:'turn-input',id:sessionId!,executionId:executionId!,inputId:crypto.randomUUID(),text:answer,choicePrompt:text})).ok}/></>
   }
   return <ActivityControlsContext.Provider value={{ controls, artifacts: message?.artifacts, messageId: message?.id ?? executionId }}><div id={activitySectionId(execution, executionId)} className="agent-timeline" aria-label="Live agent progress">
+    {execution.activityHistory && sessionId && executionId && <EarlierActivity key={executionId}
+      sessionId={sessionId} executionId={executionId} before={execution.activityHistory.before}
+      execution={execution} workspaceRoot={workspaceRoot} controls={controls}/>}
     {diagnostics && lastActivityIndex < 0 && <ExecutionDiagnostics execution={execution} />}
     {lastActivityIndex < 0 && !!execution.permissionDecisions?.length &&
       <PermissionDecisionRow decisions={execution.permissionDecisions} id={activitySectionId(execution, executionId)} />}

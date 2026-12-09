@@ -259,7 +259,7 @@ export class ChatContextService {
     }
     if (command.action === 'activity-image-urls') {
       const message = session.messages.find(entry => entry.id === command.messageId)
-      const activity = message?.execution?.activities.find(entry => entry.id === command.activityId)
+      const activity = this.chat.activityReceipt(session.id, message, command.activityId)
       if (!message || !activity || activity.status !== 'complete' || !this.artifacts) return { ok: false }
       const assets = this.artifacts
       const url = (token: string) => 'athena://artifact/' + token
