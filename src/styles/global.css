@@ -25,6 +25,10 @@
   --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --settings-control-height: 36px;
   --settings-control-font-size: 11px;
+  --settings-section-font-size: 13px;
+  --settings-label-font-size: 12px;
+  --settings-secondary-font-size: 10.5px;
+  --settings-caption-font-size: 9px;
   --settings-control-padding-block: 8px;
   --settings-control-padding-inline: 11px;
   font-family: var(--font);
@@ -150,8 +154,8 @@ h1 > span { color: var(--starry-text-secondary, light-dark(var(--theme-text-seco
 .setting-row:last-child { border-bottom: none; }
 .setting-icon { color: var(--starry-text-secondary, light-dark(var(--theme-text-secondary), #718d9c)); display: flex; }
 .setting-copy { flex: 1; min-width: 0; line-height: 1.2; }
-.setting-copy > span { font-size: 12px; color: var(--starry-text, light-dark(var(--theme-text), #d2dce5)); }
-.setting-copy p { margin-top: 5px; font-size: 10.5px; color: var(--starry-text-secondary, light-dark(var(--theme-text-secondary), #6f849a)); line-height: 1.5; }
+.setting-copy > span { font-size: var(--settings-label-font-size); color: var(--starry-text, light-dark(var(--theme-text), #d2dce5)); }
+.setting-copy p { margin-top: 5px; font-size: var(--settings-secondary-font-size); color: var(--starry-text-secondary, light-dark(var(--theme-text-secondary), #6f849a)); line-height: 1.5; }
 .control-card .setting-row { gap: 10px; padding: 11px 0; }
 .control-card .setting-copy > span { font-size: 10px; }
 .control-card .setting-copy p { font-size: 8px; margin-top: 3px; }
@@ -192,7 +196,7 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; height: 10px
 .saved-label { display: flex; align-items: center; gap: 6px; color: var(--starry-text-secondary, light-dark(var(--theme-text-secondary), #749c96)); font-size: 9px; white-space: nowrap; }
 .settings-section { margin-bottom: 27px; }
 .section-heading { margin: 0 0 13px; }
-.section-heading h2 { font-size: 13px; font-weight: 550; }
+.section-heading h2 { font-size: var(--settings-section-font-size); font-weight: 550; }
 .section-heading p { font-size: 10px; color: var(--starry-text-secondary, light-dark(var(--theme-text-secondary), #70869a)); margin-top: 6px; line-height: 1.7; }
 .settings-card { background: var(--starry-paper, light-dark(var(--theme-paper), #0f1621)); border: 1px solid var(--border); border-radius: 9px; padding: 0 20px; }
 .slider-row { padding: 23px 0; border-bottom: 1px solid var(--border); }
