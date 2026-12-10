@@ -124,7 +124,10 @@ import { SearxngRuntime } from './ai/searxngRuntime'
 import type { LocalModel } from '../../shared/localAI'
 import { LocalActivityBridge } from './ai/localActivityBridge'
 import { localChatProvider, localCompanionProvider, localCompanionSettings } from './ai/localCompanion'
-import { stopLlamaServer } from './ai/llamaServer'
+import { LlamaServer } from './ai/llamaServer'
+import { ManagedModels } from './ai/managedModels'
+import { localStatusReader, ModelHubCredential } from './ai/localManagementIPC'
+import { localRoute } from '../../shared/managedLocal'
 import { installAthenaRendererHandler, registerAthenaRendererScheme, setAthenaArtifactResolver } from './rendererProtocol'
 import { developmentUserDataPath } from './developmentPaths'
 import { TaskNotifications } from './ai/taskNotifications'
@@ -167,6 +170,7 @@ let agentTools: AgentTools | undefined
 let tray: Tray | undefined
 let voice: VoiceController | undefined
 let handsFree: HandsFreeController | undefined
+let closeLocal: (()=>Promise<void>) | undefined
 let closeCursor: (() => Promise<void>) | undefined
 let closeAntigravity: (() => Promise<void>) | undefined
 let closeCodex: (()=>Promise<void>) | undefined
@@ -248,7 +252,20 @@ else {
     const antigravityACP = new AntigravityACPService(app.getPath('userData'))
     closeAntigravity = () => antigravityACP.shutdown()
     const antigravityGeneralWorkspace = new AntigravityGeneralWorkspace(app.getPath('userData'))
-    const unifiedAccounts = new UnifiedAccounts({ ai, codex: codexCLI, chatGPT, cursor: cursorACP, copilot, claude: claudeAPI, antigravity: antigravityACP, thirdParty: thirdPartyInference }, () => controller?.settings.unifiedAccountEnabled ?? {})
+    const modelRoot = join(app.getPath('userData'),'athena-local','gguf')
+    const hubCredential = new ModelHubCredential(modelRoot)
+    const localChanged = (catalog:boolean) => {
+      const win=controller?.windows.control
+      if (win && !win.isDestroyed()) win.webContents.send(IPC.localProgress,{model:'',status:catalog?'catalog':'runtime',done:catalog})
+    }
+    const developmentRoot = basename(app.getAppPath()) === 'out-dev' ? dirname(app.getAppPath()) : app.getAppPath()
+    const llama = new LlamaServer(app.isPackaged ? join(process.resourcesPath,'llama-runtime') : join(developmentRoot,'build','llama-runtime',process.platform+'-'+process.arch),
+      app.isPackaged ? join(process.resourcesPath,'llama-supervisor.cjs') : join(developmentRoot,'scripts','llama-supervisor.cjs'),()=>localChanged(false))
+    const managed = new ManagedModels(modelRoot,llama,()=>controller!.settings.localAI,localChanged,()=>hubCredential.read())
+    closeLocal = async () => { await Promise.allSettled([llama.dispose(),managed.pause()]) }
+    const unifiedAccounts = new UnifiedAccounts({ local:()=>({route:localRoute,name:'Local Models',enabled:true,state:llama.available?'connected':'unavailable',
+      models:managed.list().filter(model=>model.usable && model.capabilities.includes('completion')).map(model=>({id:model.name,label:model.label ?? model.name,efforts:[],available:true,capabilities:model.capabilities,
+        localState:llama.status.model===model.name?llama.status.state:'installed',contextLimits:{contextWindow:model.contextLength,source:'reported'}}))}), ai, codex: codexCLI, chatGPT, cursor: cursorACP, copilot, claude: claudeAPI, antigravity: antigravityACP, thirdParty: thirdPartyInference }, () => controller?.settings.unifiedAccountEnabled ?? {})
     const filesAllowed = () => permissions.isCapabilityAllowed('personalFiles')
     const workspaces = new WorkspaceService(filesAllowed, new WorkspaceGrants(app.getPath('userData')), () => permissions.filesystemMode())
     const slashCommands = new SlashCommandService(workspaces, app.getPath('userData'), filesAllowed)
@@ -262,6 +279,9 @@ else {
     const academyTraining = new AcademyTraining(join(app.getPath('userData'), 'athena-local', 'academy', 'training'))
     const mlx = new MLXInference(join(app.getPath('userData'), 'athena-local', 'mlx-inference'))
     academyTraining.mlx = mlx; ollama.mlx = mlx
+    ollama.managed = managed
+    ollama.managedStatus = localStatusReader(managed,hubCredential,()=>controller!.settings.localAI,()=>mlx.list().map(m=>mlx.metadata(m.id)))
+    ollama.hubCredential = hubCredential
     app.once('before-quit', () => mlx.cancel())
     let context: ChatContextService
     let companionContext: ChatContextService
@@ -286,7 +306,7 @@ else {
         ? { provider, accountId: controller!.settings.thirdPartyConnectionId } : undefined,
       prepareACPComputer: (session, user, signal) => wantsChatTools(session, user.content)
         ? makeChatComputerTurn(session, user.content, user.id, signal) : undefined,
-      resolveComputerCommand:(session,text,id,signal)=>chatComputerInstruction(text) && /\b(?:Athena|conversation|chat)\b/i.test(text) && !/\b(?:browser|Chrome|screen|window|desktop|YouTube)\b/i.test(text)
+      resolveComputerCommand:(session,text,id,signal)=>session.config.accountRoute?.provider !== 'local' && chatComputerInstruction(text) && /\b(?:Athena|conversation|chat)\b/i.test(text) && !/\b(?:browser|Chrome|screen|window|desktop|YouTube)\b/i.test(text)
         ? context.resolveNativeVoiceCommand(session,text,id,signal,false) : Promise.resolve({handled:false}),
       mediaChanged: job => {
         if(job.requestId!==floatingMediaRequest) return
@@ -332,6 +352,7 @@ else {
       },
       usageProviderId: () => {
         const mode = currentChatProvider()
+        if (mode === 'local') return 'local-ai'
         if (mode === 'cloud') return 'openai-api'
         if (mode === 'subscription') return 'codex-subscription'
         if (mode === 'claude-api') return 'claude-api'
@@ -348,8 +369,14 @@ else {
         const singleton = { cursor: 'cursor', antigravity: 'antigravity', cloud: 'openai-api', 'claude-api': 'claude-api' } as const
         const configuredAccount = mode in singleton ? singleton[mode as keyof typeof singleton] :
           mode === 'subscription' ? 'codex-local' : mode === 'third-party' ? settings.thirdPartyConnectionId : undefined
-        if (mode === 'local' || mode === 'unconfigured') requireOnlineProvider({...settings, aiMode: mode})
-        if (route && !unifiedAccounts.isEnabled(route) || !route && configuredAccount && mode !== 'local' && mode !== 'unconfigured' && !unifiedAccounts.isEnabled({provider:mode,accountId:configuredAccount})) throw new ChatError('This account is disabled. Re-enable it in Settings → AI or choose another enabled model. The conversation history is preserved.')
+        if (mode === 'local') {
+          if (route?.accountId !== localRoute.accountId || !config.model) throw new ChatError('Choose an installed local model in the conversation composer.')
+          const model=managed.record(config.model)
+          if (child?.isolated && child.coding && !managed.metadata(model).capabilities.includes('tools')) throw new ChatError('This local model has no verified tool support.')
+          return managed.provider(model.name, (request,project)=>academy.instructionsFor(model.name,request,project))
+        }
+        if (mode === 'unconfigured') requireOnlineProvider({...settings, aiMode: mode})
+        if (route && !unifiedAccounts.isEnabled(route) || !route && configuredAccount && mode !== 'unconfigured' && !unifiedAccounts.isEnabled({provider:mode,accountId:configuredAccount})) throw new ChatError('This account is disabled. Re-enable it in Settings → AI or choose another enabled model. The conversation history is preserved.')
         if (route) {
           if (route.provider in singleton && configuredAccount !== route.accountId) throw new ChatError('The selected account reference is invalid. Choose its model again from the connected account catalog.')
         }
@@ -478,6 +505,7 @@ else {
       useCheckpoint: () => currentChatProvider() === 'cloud',
       effectiveModel: () => chat?.current().config.accountRoute ? chat.current().config.model : controller?.settings.aiMode === 'cursor' ? chat?.current().config.model ?? 'cursor-managed' : controller?.settings.aiMode === 'antigravity' ? chat?.current().config.model ?? null : controller?.settings.aiMode === 'subscription' ? chat?.current().config.model ?? null : controller?.settings.aiMode==='third-party'?chat?.current().config.model??null:null,
       modelSupportsEffort: (model, effort, route) => {
+        if (route?.provider === 'local') return effort === 'auto'
         if ((route?.provider ?? controller?.settings.aiMode) === 'antigravity') return antigravityACP.supportsEffortCached(model ?? '', effort)
         if (route?.provider === 'cloud' || !route && controller?.settings.aiMode === 'cloud') {
           if (effort === 'auto') return true
@@ -927,7 +955,7 @@ else {
       },
       complexAutomation:async(options,signal)=>{
         const {localChat,voiceOnly,userText,requestId}=options, preferences=controller!.settings
-        const localOnly=preferences.strictOffline || localChat===athenaChat || voiceOnly && (!preferences.automationPermissions.externalMessageSubmission || preferences.computerUse.planner==='local')
+        const localOnly=preferences.strictOffline || localChat.current().config.accountRoute?.provider==='local' || localChat===athenaChat || voiceOnly && (!preferences.automationPermissions.externalMessageSubmission || preferences.computerUse.planner==='local')
         const nativeLocal=localOnly || preferences.computerUse.planner==='local'
         const planner=nativeLocal ? (localChat===athenaChat?athenaChat!:companion!) : chat!
         const owner=localChat.current().id, scope=chat!.selectedSessionId()
@@ -1114,7 +1142,9 @@ else {
       if (previous.aiMode !== next.aiMode) {
         voice?.cancel('AI configuration changed. Please record again.')
       }
-      if (previous.strictOffline !== next.strictOffline || JSON.stringify(previous.localAI) !== JSON.stringify(next.localAI)) {
+      // Chat's default route is independent of an active Floating Athena turn.
+      const companionPreferencesChanged = JSON.stringify({ ...previous.localAI, defaultModel: null }) !== JSON.stringify({ ...next.localAI, defaultModel: null })
+      if (previous.strictOffline !== next.strictOffline || companionPreferencesChanged) {
         speech?.stop(); companion?.stop('Local model configuration changed. Retry with the updated settings.'); companion?.clearHandsFreeContext(); companionModel = undefined
         selectCompanionModel()
         if (previous.strictOffline !== next.strictOffline || JSON.stringify({ ...previous.localAI, model: null, visionModel: null }) !== JSON.stringify({ ...next.localAI, model: null, visionModel: null })) athenaChat?.stop('Local inference settings changed. Retry with the updated settings.')
@@ -1145,8 +1175,12 @@ else {
         finally { controller!.windows.dialogActive = false }
       },
       openFile: async (path) => { const error = await shell.openPath(path); if (error) throw new ChatError(error) },
-    }, filesAllowed, agentTools = new AgentTools(workspaces, app.getPath('userData'), () => false, undefined, () => permissions.isCapabilityAllowed('browserAutomation')), applications, desktopActions, screenCapture,
-    undefined, webSearch, () => onlineContextSettings(controller!.settings), resolveOpenAIWebSearch, undefined, artifacts, async (model, session) => {
+    }, filesAllowed, agentTools = new AgentTools(workspaces, app.getPath('userData'), () => currentChatProvider() === 'local' && controller!.settings.strictOffline, undefined, () => permissions.isCapabilityAllowed('browserAutomation')), applications, desktopActions, screenCapture,
+    session => {
+      const active = chatProvider(session) === 'local'
+      const model = active ? managed.list().find(m=>m.usable && m.name===session.config.model) : undefined
+      return {active,vision:!!model?.capabilities.includes('vision'),tools:!!model?.capabilities.includes('tools'),contextCharacters:(model ? managed.config(model).contextLength : 4096)*3}
+    }, webSearch, () => currentChatProvider() === 'local' ? localCompanionSettings(controller!.settings) : onlineContextSettings(controller!.settings), resolveOpenAIWebSearch, undefined, artifacts, async (model, session) => {
       const running = chat!.activeExecution()?.execution?.routing
       const account = session.config.accountRoute?.accountId ?? (running?.conversationId === session.id && running.provider === 'third-party' ? running.accountId : undefined)
       const profile=await thirdPartyInference.active(account ?? controller!.settings.thirdPartyConnectionId)
@@ -1154,7 +1188,7 @@ else {
       const caps=thirdPartyInference.runtimeCapabilities(profile,model ?? profile.defaultModel)
       return {contextWindow:caps.contextWindow,imageInput:caps.imageInput===true,toolCalling:caps.toolCalling===true||caps.functionCalling===true}
     })
-    companionCapture = new ScreenCaptureTools(new MacOSScreenCapture(process.platform,interactionOverlay), () => permissions.getPermissionStatus('screenCapture').enabled, () => permissions.isCapabilityAllowed('screenCapture'), () => `local Ollama model ${controller!.settings.localAI.model ?? ''}`)
+    companionCapture = new ScreenCaptureTools(new MacOSScreenCapture(process.platform,interactionOverlay), () => permissions.getPermissionStatus('screenCapture').enabled, () => permissions.isCapabilityAllowed('screenCapture'), () => `local model ${controller!.settings.localAI.model ?? ''}`)
     const companionDialog = async <T,>(operation: () => Promise<T>): Promise<T> => {
       controller!.windows.dialogActive = true
       try { return await operation() } finally { controller!.windows.dialogActive = false }
@@ -1167,7 +1201,7 @@ else {
     }, filesAllowed, companionAgentTools = new AgentTools(companionWorkspaces, companionDirectory, () => controller!.settings.strictOffline, undefined, () => permissions.isCapabilityAllowed('browserAutomation')), applications, desktopActions, companionCapture,
     () => ({ active: true, vision: companionModel?.capabilities.includes('vision') ?? false, tools: companionModel?.capabilities.includes('tools') ?? false, contextCharacters: controller!.settings.localAI.contextLength * 3 }),
     webSearch, () => localCompanionSettings(controller!.settings), undefined, (model, question, signal) => academy.retrieve(model, question, signal), artifacts)
-    athenaChatCapture = new ScreenCaptureTools(new MacOSScreenCapture(process.platform,interactionOverlay), () => permissions.getPermissionStatus('screenCapture').enabled, () => permissions.isCapabilityAllowed('screenCapture'), () => `local Ollama model ${athenaChat!.current().config.model ?? ''}`)
+    athenaChatCapture = new ScreenCaptureTools(new MacOSScreenCapture(process.platform,interactionOverlay), () => permissions.getPermissionStatus('screenCapture').enabled, () => permissions.isCapabilityAllowed('screenCapture'), () => `local model ${athenaChat!.current().config.model ?? ''}`)
     athenaChatContext = new ChatContextService(athenaChat, athenaChatAttachments, athenaChatWorkspaces, {
       files: () => companionDialog(async () => (await dialog.showOpenDialog(controller!.windows.control, { title: 'Attach files to Athena Chat', message: 'Files are used only by the selected local model.', properties: ['openFile', 'multiSelections'] })).filePaths),
       folder: () => companionDialog(async () => (await dialog.showOpenDialog(controller!.windows.control, { title: 'Authorize a local Athena Chat project', properties: ['openDirectory'] })).filePaths[0]),
@@ -1194,6 +1228,7 @@ else {
       const result = await dialog.showMessageBox(controller!.windows.panel.isVisible() ? controller!.windows.panel : controller!.windows.control, { type: 'question', title: 'Allow browser interaction?', message, detail: 'Check the target page. This may submit data or change the website. Athena will not repeat it automatically.', buttons: ['Cancel', 'Allow once'], defaultId: 0, cancelId: 0, noLink: true })
       return result.response === 1
     })
+    let existingChatBrowser: ExistingBrowser
     voiceBrowser = new VoiceBrowser(() => Boolean(!voiceDesktopLocked && controller?.settings.computerUse.enabled && controller.settings.automationPermissions.browserInteraction && controller.settings.automationPermissions.browserAccess && controller.settings.webAccess.webSearchEnabled), confirmBrowser, undefined, () => controller!.settings.computerUse.browser, async (kind,host,signal)=>{
       const authorized=()=>{
         const s=controller!.settings,p=s.automationPermissions
@@ -1208,7 +1243,7 @@ else {
       signal.throwIfAborted()
       if(!authorized())throw new ChatError('File transfer permission changed.')
       return path
-    },new ExistingBrowser({
+    },existingChatBrowser = new ExistingBrowser({
       chromeTab:desktopPlatform instanceof MacOSDesktopPlatform?(req,signal)=>desktopPlatform.backgroundYouTubeTab(req,signal):undefined,
       athenaPid:process.pid,
       requireBackground:()=>browserScope.getStore()?.requireBackground===true,
@@ -1252,6 +1287,13 @@ else {
       onOtherDisplay:(a,b)=>!!a.bounds && !!b.bounds && screen.getDisplayMatching(screenRect(a.bounds,true)).id!==screen.getDisplayMatching(screenRect(b.bounds,true)).id,
       launch:(id,signal)=>desktopPlatform.openApplication(id,signal),nativePage:(id,request,signal)=>desktopPlatform.browserPage(id,request,signal),
     }),()=>controller!.settings.computerUse)
+    context.setAuthorizedBrowserPageReader((url, signal) => {
+      const session = chat!.current()
+      return browserScope.run({owner:'local-page:'+session.id,objective:'Read the requested local page',voice:false}, async () => {
+        const page = await existingChatBrowser.readRequestedPage(url,signal)
+        return { ...page, url, links:[], retrievedAt:new Date().toISOString() }
+      })
+    })
     nativeActions.register(voiceDesktopActions(desktopActions, voiceBrowser,app=>!controller!.settings.computerUse.blockedApps.includes(app),{
       contextAction:async(input,text,signal,revalidate)=>{
         const focused=await foreground(signal), intent=contextualControl(text)
@@ -1331,6 +1373,7 @@ else {
       return 'chat:'+JSON.stringify([session.id,provider,route?.accountId ?? (provider==='third-party'?controller!.settings.thirdPartyConnectionId:null),session.config.model])
     }
     function wantsChatTools(session: Conversation, text: string) {
+      if (session.config.accountRoute?.provider === 'local') return false
       const owner = chatOwner(session)
       const customApp = controller!.settings.computerUse.authorizedApplications.some(app => app.enabled && text.toLocaleLowerCase().includes(app.name.toLocaleLowerCase()))
       if (customApp && /\b(?:use|open|launch|inspect|click|scroll|press|type|test)\b/i.test(text)) return true
@@ -2040,7 +2083,7 @@ else {
         const mode = route?.provider ?? controller!.settings.aiMode
         const legacyPrivate = controller!.settings.reviewLegacyLocalHistory && session.messages.some(m=>m.role==='assistant'&&m.ownership?.origin!=='online-chat')
         return { selected: mode === 'third-party' ? route?.accountId ?? controller!.settings.thirdPartyConnectionId ?? '' : mode,
-          model: session.config.model, offline: local || legacyPrivate || controller!.settings.strictOffline }
+          model: session.config.model, offline: local || mode === 'local' || legacyPrivate || controller!.settings.strictOffline }
       }, artifacts, async (session, attachment) => {
         if (attachment.kind === 'video') return { mime: attachment.mime, bytes: await files.original(session.id, attachment) }
         const file = await files.prepare(session.id, attachment)
@@ -2083,7 +2126,7 @@ else {
         return list
       },
       provider: async p => {
-        if (p.provider === 'local') { const model = (await ollama.status()).models.find(m => m.name === p.model); if (!model) throw new Error('Selected Ollama model is not installed. Install it in Local AI setup.'); return {provider:new MeetingOllamaProvider(ollama,p.model,controller!.settings.localAI,model),vision:model.capabilities.includes('vision')} }
+        if (p.provider === 'local') { const model = (await ollama.status()).models.find(m => m.name === p.model); if (!model) throw new Error('Select an installed model in Settings → AI → Local AI.'); return {provider:model.provider==='llama.cpp'?managed.provider(p.model):new MeetingOllamaProvider(ollama,p.model,controller!.settings.localAI,model),vision:model.capabilities.includes('vision')} }
         if (controller!.settings.strictOffline || !p.cloudConsent) throw new Error('Online meeting context is not authorized.')
         if (p.provider === 'subscription') { const { accessToken, model, accountId, requestIdentity, contextWindow } = await chatGPT.activeModel(p.model); return {provider:new OpenAIProvider(accessToken,model,undefined,controller!.settings.aiGeneration,true,rejected => chatGPT.accessTokenForRound(accountId,rejected),requestIdentity,usageLedger.forAccount('chatgpt-subscription',accountId),contextWindow),vision:supportsImageInput(model,'openai-responses')} }
         if (p.provider === 'claude-api') { const { apiKey,model,capacity } = await claudeAPI.getActiveConfiguration(p.model); if(model !== p.model) throw new Error('Selected model unavailable; no fallback used'); return {provider:new ClaudeAPIProvider(apiKey,model,undefined,capacity),vision:supportsImageInput(model,'openai-responses')} }
@@ -2109,7 +2152,7 @@ else {
         const permission = permissions.getPermissionStatus('microphone')
         if (!permission.enabled) throw new ChatError('Enable Microphone Access in Settings → Privacy before using push-to-talk.')
         if (controller!.settings.aiMode === 'subscription') {
-          if (!controller!.settings.localAI.speechModelPath) throw new ChatError('Configure a local speech recognition model in My Athena → Local AI setup → Local voice.')
+          if (!controller!.settings.localAI.speechModelPath) throw new ChatError('Configure a local speech recognition model in Settings → AI → Local AI → Local voice.')
         } else {
           await ai.getActiveConfiguration(chat!.current().config.model)
         }
@@ -2391,7 +2434,7 @@ else {
     if (controller) controller.windows.quitting = true
     const cleanup = [
       disposeProjectGit, () => automationFocus.dispose(), () => interactionOverlay?.dispose(), () => voiceBrowser?.dispose(),
-      () => startup?.dispose(), stopLlamaServer, () => chat?.dispose(), () => companion?.dispose(), () => athenaChat?.dispose(),
+      () => startup?.dispose(), closeLocal, () => chat?.dispose(), () => companion?.dispose(), () => athenaChat?.dispose(),
       () => screenCapture?.dispose(), () => companionCapture?.dispose(), () => athenaChatCapture?.dispose(), () => desktopActions?.dispose(),
       () => speech?.dispose(), () => localVoice?.dispose(), () => handsFree?.dispose(), () => audioDevices?.dispose(), () => voice?.dispose(),
       () => controller?.dispose(), () => tray?.destroy(), closeCursor, closeAntigravity, closeCodex, closeLiveVoice,

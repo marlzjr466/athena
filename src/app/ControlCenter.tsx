@@ -21,17 +21,17 @@ const mainNav = [
   { id: 'meetings', label: 'My Notes', icon: NotebookPen },
   { id: 'my-athena', label: 'My Athena', icon: BrainCircuit },
 ]
-const myAthenaNav = [{ id: 'my-athena-chat', label: 'Athena Chat', icon: MessageCircle }, { id: 'my-athena-local', label: 'Local AI setup', icon: Settings2 }, { id: 'my-athena-academy', label: 'Athena Academy', icon: Sparkles }]
+const myAthenaNav = [{ id: 'my-athena-chat', label: 'Athena Chat', icon: MessageCircle }, { id: 'my-athena-academy', label: 'Athena Academy', icon: Sparkles }]
 const settingsNav = [{ id: 'general', label: 'General', icon: Settings2 }, { id: 'appearance', label: 'Appearance', icon: Palette }, { id: 'floating', label: 'Floating & movement', icon: Focus }, { id: 'ai', label: 'AI', icon: Sparkles }, { id: 'notifications', label: 'Notifications', icon: Bell }, { id: 'voice', label: 'Voice', icon: Volume2 }, { id: 'shortcuts', label: 'Shortcuts', icon: Command }, { id: 'privacy', label: 'Privacy', icon: ShieldCheck }]
 const isMyAthenaPage = (page: string) => page === 'my-athena' || myAthenaNav.some((item) => item.id === page)
 
 export function ControlCenter() {
   const { page, setPage, snapshot, error, dismissError } = useAthena()
-  useEffect(() => { if (page === 'my-athena-voice') setPage('voice') }, [page, setPage])
+  useEffect(() => { if (page === 'my-athena-voice') setPage('voice'); if (page === 'my-athena-local') setPage('ai-local') }, [page, setPage])
   const [myAthenaExpanded, setMyAthenaExpanded] = useState(() => isMyAthenaPage(page))
   useEffect(() => { setMyAthenaExpanded(isMyAthenaPage(page)) }, [page])
   const myAthenaLabel = myAthenaNav.find((item) => item.id === page)?.label ?? (page === 'my-athena' ? 'Athena Chat' : undefined)
-  const label = myAthenaLabel ? `My Athena / ${myAthenaLabel}` : [...mainNav, ...settingsNav, { id: 'about', label: 'About Athena' }, { id: 'meeting-recorder', label: 'Original meeting recorder' }].find((item) => item.id === page)?.label ?? 'My companion'
+  const label = myAthenaLabel ? `My Athena / ${myAthenaLabel}` : [...mainNav, ...settingsNav, {id:'ai-local',label:'AI / Local AI'}, { id: 'about', label: 'About Athena' }, { id: 'meeting-recorder', label: 'Original meeting recorder' }].find((item) => item.id === page)?.label ?? 'My companion'
   const uiScale = snapshot?.settings.uiScale ?? 1
   return <>
     {snapshot?.settings.appearance === 'starry' && snapshot.controlVisible !== false && <Starfield
@@ -60,12 +60,12 @@ export function ControlCenter() {
           </div>}
         </div>
       })}</div>
-        <div className="nav-group"><span className="nav-label">MAKE IT YOURS</span>{settingsNav.map(({ id, label: name, icon: Icon }) => <button key={id} data-nav-page={id} className={`nav-item ${page === id ? 'active' : ''}`} onClick={() => setPage(id)} aria-current={page === id ? 'page' : undefined}><Icon size={17} /><span>{name}</span></button>)}</div>
+        <div className="nav-group"><span className="nav-label">MAKE IT YOURS</span>{settingsNav.map(({ id, label: name, icon: Icon }) => <button key={id} data-nav-page={id} className={`nav-item ${page === id || page === 'ai-local' && id === 'ai' ? 'active' : ''}`} onClick={() => setPage(id)} aria-current={page === id ? 'page' : undefined}><Icon size={17} /><span>{name}</span></button>)}</div>
       </nav>
       <div className="sidebar-bottom"><button className={`nav-item ${page === 'about' ? 'active' : ''}`} onClick={() => setPage('about')}><CircleHelp size={17} /><span>About Athena</span><span className="nav-version">v0.1</span></button><div className="profile"><span className="profile-avatar">Y</span><div><strong>Your personal space</strong><span>Local · Private · Yours</span></div><ShieldCheck size={14} /></div></div>
     </aside>
     <div className="workspace"><header className="topbar"><div className="breadcrumb">Your workspace <ChevronRight size={13} /><span>{label}</span></div><div className="topbar-actions"><span className="connection-status"><span className="status-dot" />{isDesktop ? 'Companion ready' : 'Browser preview'}</span><span className="topbar-divider" /><HandsFreeToggle /><AppearanceSelect inHeader /></div></header>
-      <main data-active-page={page} className={`main-content ${page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-content' : ''}`}><AnimatePresence mode="wait"><motion.div className={page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-route' : undefined} key={page} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>{page === 'meetings' ? <MeetingNotesPage /> : page === 'meeting-recorder' ? <div className="settings-page meeting-page-shell"><MeetingView /></div> : page === 'companion' ? <CompanionPage /> : page === 'conversation' ? <div className="conversation-page"><ChatView /></div> : isMyAthenaPage(page) ? <MyAthenaPage tab={page === 'my-athena-academy' ? 'academy' : page === 'my-athena-local' ? 'local' : 'chat'} /> : <SettingsPage page={page} />}</motion.div></AnimatePresence></main>
+      <main data-active-page={page} className={`main-content ${page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-content' : ''}`}><AnimatePresence mode="wait"><motion.div className={page === 'conversation' || page === 'my-athena' || page === 'my-athena-chat' ? 'conversation-route' : undefined} key={page} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>{page === 'meetings' ? <MeetingNotesPage /> : page === 'meeting-recorder' ? <div className="settings-page meeting-page-shell"><MeetingView /></div> : page === 'companion' ? <CompanionPage /> : page === 'conversation' ? <div className="conversation-page"><ChatView /></div> : isMyAthenaPage(page) ? <MyAthenaPage tab={page === 'my-athena-academy' ? 'academy' : 'chat'} /> : <SettingsPage page={page} />}</motion.div></AnimatePresence></main>
       <EmbeddedAutomationPreview />
       {(error || snapshot?.error) && <div className="error-toast" role="alert"><Info size={18} /><span>{error || snapshot?.error}</span><button aria-label="Dismiss error" className="icon-button" onClick={dismissError}><X size={15} /></button></div>}
       {!isDesktop && <div className="browser-notice">Design preview · Run the Electron app for desktop floating, dragging, tray, and saved preferences.</div>}

@@ -12,6 +12,7 @@ function runNode(script) {
 
 runNode('scripts/build-screen-ocr.mjs')
 runNode('scripts/prepare-dev.mjs')
+if (['darwin-arm64', 'win32-x64'].includes(process.platform + '-' + process.arch)) runNode('scripts/prepare-llama-runtime.mjs')
 const electronExecutable = await prepareLocalDevElectron()
 const viteCli = resolve(root, 'node_modules/electron-vite/bin/electron-vite.js')
 const child = spawn(process.execPath, [viteCli, 'dev', '--entry', 'out-dev'], {

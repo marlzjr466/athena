@@ -548,7 +548,7 @@ export function HandsFreeAssistant() {
       if (turnId.current !== turn || disposed.current) return
       void reportPlayback(false)
       trace('voice-turn-complete', undefined, `responseOk=${response.ok};playbackOk=${played};elapsedFromSpeechEndMs=${speechEndedAt.current === undefined ? 0 : Math.round(performance.now() - speechEndedAt.current)}`)
-      if (!played) { const message = 'Athena’s local voice could not finish. Check My Athena → Local AI setup → Local voice.'; if (followUpActive.current) { setStatus('follow-up', message); armFollowUpExpiry() } else { endVoiceConversation(); setStatus('error', message) } }
+      if (!played) { const message = 'Athena’s local voice could not finish. Check Settings → AI → Local AI → Local voice.'; if (followUpActive.current) { setStatus('follow-up', message); armFollowUpExpiry() } else { endVoiceConversation(); setStatus('error', message) } }
       else if (followUpActive.current) { setStatus('follow-up'); armFollowUpExpiry() }
       else endVoiceConversation()
     } catch {
@@ -727,7 +727,7 @@ export function HandsFreeAssistant() {
                 return
               }
               if (isPersistentSpeechServiceError(message)) {
-                setStatus('error', 'Local speech recognition needs attention. Check My Athena → Local AI setup → Local voice. Microphone clips stay on this Mac.')
+                setStatus('error', 'Local speech recognition needs attention. Check Settings → AI → Local AI → Local voice. Microphone clips stay on this Mac.')
                 void active.vad?.pause().catch(() => {})
                 return
               }

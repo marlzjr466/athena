@@ -49,7 +49,7 @@ export const IPC = {
   claudeStatus: 'athena:claude-status', claudeTest: 'athena:claude-test', claudeActivate: 'athena:claude-activate', claudeModel: 'athena:claude-model', claudeRemove: 'athena:claude-remove',
   cursorStatus: 'athena:cursor-status', cursorLogin: 'athena:cursor-login', cursorLogout: 'athena:cursor-logout',
   antigravityCommand: 'athena:antigravity-command',
-  localStatus: 'athena:local-status', localPull: 'athena:local-pull', localCancelPull: 'athena:local-cancel-pull', localDelete: 'athena:local-delete', localContextProbe: 'athena:local-context-probe', localProgress: 'athena:local-progress',
+  localStatus: 'athena:local-status', localManage: 'athena:local-manage', localProgress: 'athena:local-progress',
   academyProjectProgress: 'athena:academy-project-progress',
   academyGet: 'athena:academy-get', academyCommand: 'athena:academy-command', academyProgress: 'athena:academy-progress',
   academyTrainingGet: 'athena:academy-training-get', academyTrainingCommand: 'athena:academy-training-command', academyTrainingProgress: 'athena:academy-training-progress',

@@ -63,7 +63,11 @@ export function requestTools(full: ProjectTools | undefined, query: string) {
       return JSON.stringify({ matches: selected.map(tool => tool.name), page, pages: Math.ceil(matches.length / 4) })
     },
   }
-  return { all, initial, paged, project, advance() {
+  return { all, initial, paged, project, expose(name: string) {
+    const tool = all.find(tool=>tool.name === name)
+    if (tool && !visible.includes(tool)) visible = [...visible, tool]
+    return tool
+  }, advance() {
     if (next) { visible = [...new Set([...initial, ...next, directory])]; next = undefined }
     return visible
   } }

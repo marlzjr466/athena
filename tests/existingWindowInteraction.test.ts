@@ -22,6 +22,19 @@ function setup(state:WorkspaceState=before,overrides:Partial<ConstructorParamete
   return {api,invoke,allowed,launch,running,page,nativePage,confirm,publicURL}
 }
 describe('existing browser window routing',()=>{
+  it('reads only the exact authorized internal tab, with no navigation or input', async () => {
+    const url = 'https://jira.fixture.local:8443/browse/DEMO-42'
+    const f = setup({...before,windows:[{...win,address:url}]},{canDiscover:()=>true})
+    f.publicURL.mockResolvedValue(false)
+    f.page.pageURL = url
+    f.page.elements[0] = {...f.page.elements[0],role:'AXStaticText',label:'Approved internal text'}
+    expect(await f.api.readRequestedPage(url,signal)).toEqual({title:'Example',text:'Approved internal text'})
+    expect(f.confirm).toHaveBeenCalledOnce()
+    expect(f.invoke.mock.calls.every(([,request]) => request.operation === 'observe')).toBe(true)
+    expect(f.launch).not.toHaveBeenCalled()
+    f.page.pageURL = 'https://jira.fixture.local:8443/browse/OTHER'
+    await expect(f.api.readRequestedPage(url,signal)).rejects.toThrow('requested browser page changed')
+  })
   it.each(['two browsers','two windows','mismatched foreground browser','changed capture','wrong site','setting disabled'])('rejects unverified initial background search scope: %s',async scenario=>{
     const state:WorkspaceState={...structuredClone(before),focused:false,foreground:77,windows:[{...structuredClone(win),captureId:'window:5:0'}]}
     if(scenario==='two windows')state.windows.push({...structuredClone(win),id:'other',captureId:'window:6:0'})

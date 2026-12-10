@@ -1,0 +1,283 @@
+{
+  "date": "2026-12-04",
+  "environment": {
+    "macOS": "26.4",
+    "architecture": "arm64",
+    "processor": "Apple M5 Pro",
+    "unifiedMemoryGiB": 24
+  },
+  "productionApplication": {
+    "path": "release/mac-arm64/Athena.app",
+    "bundleId": "com.athena.companion",
+    "processIdAfterRestart": 86670,
+    "signatureAuthority": "Athena Local Development",
+    "cdhash": "19e7cfc322b67c7100f23c96458c5ec6d70dce07",
+    "verification": "codesign --verify --deep --strict and AppKit finished launching on the original profile",
+    "notarization": "Local development signature. Apple notarization was not performed."
+  },
+  "implementation": {
+    "existingInfrastructure": "Reused the llama.cpp provider and server, conversation routing, native project tools, permission and approval handling, continuation, Floating Athena and SearXNG. The former external runtime setup lived under My Athena and the previous llama.cpp server used a machine-specific model path.",
+    "setup": "Settings → AI → Local AI. Download an accepted Hugging Face file, import a GGUF, or validate a previously installed local model in place. Local Models appears in the normal composer.",
+    "catalog": "shared/localModelCatalog.json contains eight pinned variants across seven families. Runtime file metadata and probes determine capabilities.",
+    "runtime": {
+      "engine": "llama.cpp b12774",
+      "source": "https://github.com/ggml-org/llama.cpp/releases/tag/b12774",
+      "distribution": "Pinned checksum-verified native archives bundled with Athena and updated through the app build. The service binds to an OS-assigned IPv4 loopback port and uses a randomly generated credential.",
+      "defaults": {
+        "contextTokens": "Up to 8192, capped by trained context, user settings and estimated KV memory",
+        "outputTokens": "Up to configured 4096 by default and at most one third of allocated context",
+        "temperature": 0.5,
+        "batch": 256,
+        "kvCache": "f16",
+        "threads": "Available logical processors minus two, minimum one",
+        "gpuOffload": "Automatic. Zero selects CPU.",
+        "idleMinutes": 10
+      },
+      "platforms": "macOS arm64 Metal or CPU. Windows x64 packaging includes Vulkan and a separate CPU distribution."
+    },
+    "capabilities": "Single-file GGUF v2/v3. A generated-token check precedes registration. A model must return a correctly formed dummy tool call with the challenge value to receive tool access. Vision requires a compatible locally selected projector and runtime confirmation. Known reasoning support comes from pinned model metadata."
+  },
+  "acceptance": {
+    "A": {
+      "status": "passed",
+      "profile": "Fresh isolated profile with machine-discovered subscriptions disabled",
+      "model": {
+        "model": "Qwen2.5 3B Instruct",
+        "capabilities": [
+          "completion",
+          "tools"
+        ],
+        "context": 32768,
+        "quant": "Q4_K_M"
+      },
+      "engine": "athena-sandbox",
+      "provider": "local-ai",
+      "distinctStreamingUpdates": 10
+    },
+    "B": {
+      "status": "passed",
+      "hubFile": {
+        "repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+        "file": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+        "bytes": 105454432,
+        "revision": "09816acd5d99df7be770d85ea30822623dab342c"
+      },
+      "downloaded": {
+        "digest": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+        "bytes": 105454432,
+        "capabilities": [
+          "completion"
+        ]
+      },
+      "savedBytesBeforePause": 14479,
+      "verified": [
+        "Explicit download confirmation",
+        "Cancel and remove partial data",
+        "Resume a paused download after relaunch",
+        "Reject malformed GGUF",
+        "Register a valid external GGUF",
+        "Use the configured default on new conversations",
+        "Select a usable replacement for a missing default",
+        "Independent per-conversation model switching",
+        "Confirm permanent removal for managed downloads",
+        "Keep imported source files after removal",
+        "Persist route and history across restart"
+      ]
+    },
+    "C": {
+      "status": "passed",
+      "project": "Disposable test project",
+      "localGitStatus": {
+        "engine": "athena-sandbox",
+        "tool": "git_status",
+        "exitCode": 0,
+        "independentlyObserved": "?? result.txt"
+      },
+      "read": {
+        "assistantStatus": "complete",
+        "assistantResponse": "The content of `source.txt` from line 1 to line 1 is as follows:\n\n```\n1: LILAC-742\n```\n\nWould you like to inspect more lines or perform another operation?",
+        "sandboxActivities": [
+          {
+            "tool": "read_file",
+            "status": "complete"
+          }
+        ]
+      },
+      "create": {
+        "assistantStatus": "complete",
+        "assistantResponse": "The sandbox created result.txt and verified its saved contents (SHA-256 22a3b080b69913dc3504dfc3b8eb1b69c86f25f371b276b279d8a7a4248a94be).",
+        "sandboxActivities": [
+          {
+            "tool": "create_file",
+            "status": "complete"
+          }
+        ]
+      },
+      "edit": {
+        "assistantStatus": "complete",
+        "assistantResponse": "Update `result.txt` — completed. Saved contents match the approved change. Syntax validation unavailable for this format.",
+        "sandboxActivities": [
+          {
+            "tool": "read_file",
+            "status": "complete"
+          },
+          {
+            "tool": "inspect_project_instructions",
+            "status": "complete"
+          },
+          {
+            "tool": "edit_file",
+            "status": "complete"
+          },
+          {
+            "tool": "read_file",
+            "status": "complete"
+          }
+        ]
+      },
+      "terminal": {
+        "assistantStatus": "complete",
+        "assistantResponse": "The sandbox command finished with exit code 0.\n\n```\n> test\n> node verify.cjs\n\nSANDBOX_TEST_PASSED\n```",
+        "sandboxActivities": [
+          {
+            "tool": "execute_command",
+            "status": "complete"
+          }
+        ]
+      },
+      "verifiedContents": "READY LILAC-742",
+      "testCommand": "npm test",
+      "exitCode": 0,
+      "stdoutMarker": "SANDBOX_TEST_PASSED",
+      "independentFileAssertionExitCode": 0
+    },
+    "D": {
+      "status": "passed",
+      "searchAttempts": [
+        {
+          "provider": "searxng",
+          "status": "success"
+        }
+      ],
+      "retrievedEvidenceObservedInLoopbackModelRequest": true,
+      "returnedOfficialDocumentation": true,
+      "inferenceHosts": [
+        "127.0.0.1"
+      ],
+      "bundledSearxngTestsPassed": 3
+    },
+    "E": {
+      "status": "passed",
+      "networkControl": "Strict Offline enabled, renderer network disabled and non-loopback fetch blocked in the isolated application",
+      "persistedHistory": {
+        "messages": 2
+      },
+      "offlineReply": "local chat works",
+      "localProjectOperations": "C ran under the same offline restrictions",
+      "offlineSearchReportedUnavailable": true,
+      "attachments": {
+        "receivedBoth": true,
+        "answeredBoth": true,
+        "firstReply": "I found two text files attached. The first one is `fixture-note.txt` and the second is `observations.txt`. I will extract the codes from `observations.txt` for you.\n\nFrom `observations.txt`, the first code is:\n- AMBER-620\n\nWould you like the second code now?"
+      }
+    },
+    "F": {
+      "status": "Verified routing and isolation for disabled online accounts",
+      "signedDisabledAccountRoutes": {
+        "F disabled signed route subscription": {
+          "engine": "codex-app-server",
+          "status": "error"
+        },
+        "F disabled signed route antigravity": {
+          "engine": "antigravity-acp",
+          "status": "error"
+        },
+        "F disabled signed route cursor": {
+          "engine": "cursor-acp",
+          "status": "error"
+        },
+        "F disabled signed route copilot": {
+          "engine": "athena-sandbox",
+          "status": "error"
+        },
+        "F disabled signed route claude-api": {
+          "engine": "athena-sandbox",
+          "status": "error"
+        },
+        "F disabled signed route cloud": {
+          "engine": "athena-sandbox",
+          "status": "error"
+        },
+        "F disabled signed route third-party": {
+          "engine": "athena-sandbox",
+          "status": "error"
+        }
+      },
+      "scope": "The seven disabled accounts exercised existing routes and failure handling. Live paid accounts were outside this test.",
+      "separateSignedThirdPartyFixture": "Verified third-party routing against its own loopback endpoint, including real sandbox file, command, test and Git operations.",
+      "managedInferenceDestinations": [
+        "127.0.0.1"
+      ]
+    },
+    "G": {
+      "status": "passed",
+      "metalLayers": 37,
+      "gpuProcessResidentMiB": 2182,
+      "cpuProcessResidentMiB": 368,
+      "forcedCpuGpuLayers": 0,
+      "verified": [
+        "G single GPU instance",
+        "B new chat chooses configured default independently of previous chat",
+        "G forced CPU and switch",
+        "G crash recovery",
+        "G conversation isolation",
+        "G active unload refused, second conversation completes after cancellation",
+        "G idle release",
+        "B missing default selects smallest usable installed model",
+        "G memory refusal",
+        "G clean shutdown"
+      ],
+      "memoryMeasurement": "Point-in-time resident sizes from ps for the native inference process. These are not peak unified-memory measurements."
+    },
+    "H": {
+      "status": "Verified local chat, Floating and appearance in the signed app",
+      "floatingReply": "lilac",
+      "sameRuntimeProcess": true,
+      "configuredVoiceEngine": "live",
+      "voiceSettingsPreserved": true,
+      "themes": [
+        "light",
+        "dark",
+        "starry"
+      ],
+      "history": "Restored the same conversation, model and messages after restarting the isolated app."
+    }
+  },
+  "regressionSuite": {
+    "passed": 2805,
+    "skipped": 62,
+    "typecheck": "passed",
+    "diffWhitespace": "passed"
+  },
+  "limitations": [
+    "Windows x64 Vulkan/CPU binaries were not run on Windows hardware. The existing native terminal sandbox uses macOS sandbox-exec.",
+    "Live paid subscription/API inference, GPT-Live/GPT Realtime audio, microphone input and external desktop UI interaction were not exercised. The existing app exposes Claude API and marks Claude subscription unavailable.",
+    "No compatible vision projector or gated private repository credential was available for an end-to-end test. Split GGUF distributions are unsupported.",
+    "Small models can misread or incompletely summarize attachments. Returned citations and sandbox receipts provide independently observable evidence.",
+    "Existing Academy embedding indexes can retain their optional legacy embedding backend. Managed text inference, chat and model management run independently of it."
+  ],
+  "repeatability": {
+    "signedHarness": "scripts/verify-managed-local.cjs",
+    "scenarios": [
+      "chat",
+      "download",
+      "lifecycle",
+      "routes"
+    ],
+    "fixtures": "Set ATHENA_LOCAL_BINARY to the signed executable and ATHENA_TEST_GGUF to a tool-capable Qwen GGUF. The lifecycle scenario also uses ATHENA_TEST_SMALL_GGUF. The download scenario retrieves the public 105 MB fixture into a disposable profile.",
+    "routingTests": "tests/providerExecutionRouting.test.ts",
+    "transferTests": "tests/managedLocalRuntime.test.ts",
+    "thirdPartySigned": "tests/desktop/thirdPartyProjectTools.spec.ts",
+    "sourceValidation": "tests/llamaContinuation.test.ts"
+  }
+}

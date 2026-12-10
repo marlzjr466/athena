@@ -30,7 +30,9 @@ export const localAIPresets: Record<Exclude<LocalAIPreset, 'custom'>, LocalInfer
 }
 
 export const localAISettingsSchema = z.object({
+  /** Read-only compatibility for older Academy installations. */
   endpoint: localEndpointSchema.default('http://127.0.0.1:11434'),
+  defaultModel: localModelIdSchema.nullable().default(null),
   model: localModelIdSchema.nullable().default(null),
   visionModel: localModelIdSchema.nullable().default(null),
   ...localInferenceSettingsSchema.shape,
@@ -46,6 +48,11 @@ export const localAIDefaults = (): LocalAISettings => localAISettingsSchema.pars
 export interface LocalModel {
   /** Runtime identifier. New local adapters can register their provider
    * without changing project-awareness policy or filesystem tooling. */
+  source?: 'imported' | 'downloaded'
+  usable?: boolean
+  parameters?: string
+  projector?: boolean
+  config?: import('./managedLocal').ModelConfiguration
   provider?: string
   label?: string
   name: string
@@ -67,6 +74,7 @@ export function localChatCompatibility(model: Pick<LocalModel, 'capabilities'>):
   return model.capabilities.length ? 'unsupported' : 'unknown'
 }
 export interface LocalStatus {
+  managed?: import('./managedLocal').ManagedStatus
   connected: boolean
   message: string
   models: LocalModel[]

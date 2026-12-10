@@ -190,10 +190,7 @@ export interface AthenaAPI {
   selectChatGPTModel(input: { model: string; accountId?: string }): Promise<ChatGPTStatus>
   openChatGPTUsage(): Promise<void>
   getLocalStatus(): Promise<LocalStatus>
-  probeLocalContext(input: { model: string; tokens: number }): Promise<{ ok: boolean; message: string }>
-  pullLocalModel(input: { model: string }): Promise<{ ok: boolean; message: string }>
-  cancelLocalPull(): Promise<{ ok: boolean }>
-  deleteLocalModel(input: { model: string }): Promise<{ ok: boolean; message: string }>
+  manageLocalModel(input: import('./managedLocal').LocalCommand): Promise<import('./managedLocal').LocalCommandResult>
   onLocalProgress(callback: (progress: LocalPullProgress) => void): () => void
   getAcademy(): Promise<AcademySnapshot>
   academyCommand(input: AcademyCommand): Promise<AcademyResult>

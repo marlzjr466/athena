@@ -96,7 +96,7 @@ export function AthenaChat() {
   useEffect(() => connectAthenaChat(), [])
   useEffect(() => {
     let live = true
-    void desktop.getLocalStatus().then(value => { if (live) setStatus(value) }).catch(() => { if (live) setNotice('Ollama status could not be loaded.') })
+    void desktop.getLocalStatus().then(value => { if (live) setStatus(value) }).catch(() => { if (live) setNotice('Local runtime status could not be loaded.') })
     return () => { live = false }
   }, [])
   useEffect(() => { setDraft(snapshot.draft ?? ''); setNotice(''); follow.current = true }, [sessionId])
@@ -222,7 +222,7 @@ export function AthenaChat() {
   return <div className={`conversation-workbench athena-chat-layout ${sidebar ? 'with-sidebar' : ''}`} aria-label="Private Athena Chat">
     <section className="athena-chat-main ai-chat">
       <div className="chat-toolbar"><button type="button" className="chat-action" aria-label="Toggle local conversation sidebar" aria-expanded={sidebar} onClick={() => setSidebar(value => !value)}><PanelRight size={17} /></button></div>
-      {!isDesktop ? <p role="status" className="athena-chat-notice">Athena Chat requires the macOS desktop app.</p> : !connected ? <p role="status" className="athena-chat-notice">Ollama is unavailable. Start it or check its endpoint in Local AI setup.</p> : !modelReady ? <p role="status" className="athena-chat-notice">Choose an installed chat-capable local model for this conversation. No online provider will be used.</p> : null}
+      {!isDesktop ? <p role="status" className="athena-chat-notice">Athena Chat requires the desktop app.</p> : !connected ? <p role="status" className="athena-chat-notice">The local runtime is unavailable. Open Local AI in Settings → AI.</p> : !modelReady ? <p role="status" className="athena-chat-notice">Choose an installed chat-capable local model for this conversation. No online provider will be used.</p> : null}
       {snapshot.automationProgress?.engine && <ApplicationAutomationProgress progress={snapshot.automationProgress}/>}
       {snapshot.automationProgress && !snapshot.automationProgress.engine && <section className="automation-progress athena-automation-progress" role="status" aria-label="Athena automation progress">
         <header><strong>{snapshot.automationProgress.phase === 'running' ? 'Working on your request' : snapshot.automationProgress.phase === 'complete' ? 'Request complete' : 'Request stopped'}</strong>{snapshot.automationProgress.phase === 'running' && snapshot.automationProgress.cancelTarget === 'chat' && <button type="button" aria-label="Cancel automation" onClick={() => void stop()}><X size={13} /></button>}</header>
@@ -267,8 +267,8 @@ export function AthenaChat() {
           }} menuPlacement="up" className={`athena-chat-permissions ${snapshot.config?.agentMode === 'full-access' ? 'full-access-active' : ''}`} />}<CustomSelect ariaLabel="Athena Chat model" value={activeModel ?? ''} disabled={busy || pending || !connected} options={[...activeModel && !status?.models.some(item => item.name === activeModel) ? [{ value: activeModel, label: `${activeModel} · unavailable`, disabled: true }] : [], ...(status?.models.map(item => ({ value: item.name, label: `${item.label ?? item.name} · ${item.provider === 'mlx' ? 'MLX' : 'Ollama'}${localChatCompatibility(item) === 'unsupported' ? ' · no chat' : ''}`, disabled: localChatCompatibility(item) === 'unsupported' })) ?? [])]} onChange={name => void changeModel(name)} menuPlacement="up" className="conversation-model-selector" /></div>
           {busy && draft.trim() && <button className="chat-send" type="submit" aria-label="Send local follow-up" disabled={midTurn.sending || pending || uploading}><ArrowUp size={19}/></button>}{busy ? <button className="chat-send" type="button" aria-label="Stop local response" onClick={() => void stop()}><Square size={16} /></button> : <button className="chat-send" type="submit" aria-label="Send local message" disabled={!draft.trim() || !modelReady || pending || uploading}><ArrowUp size={19} /></button>}</div>
       </form></div>
-      <p className="chat-privacy-note">AI can make mistakes · History saved on this Mac · Requests use your selected local model · {model?.provider === 'mlx' ? 'MLX inference' : 'Ollama inference'}</p>
+      <p className="chat-privacy-note">AI can make mistakes · History saved on this Mac · Requests use your selected local model · {model?.provider === 'mlx' ? 'MLX inference' : 'llama.cpp inference'}</p>
     </section>
-    {sidebar && <AthenaChatSidebar linked={settings?.athenaChatAvatarLinked ?? true} onLink={linked => void update({ athenaChatAvatarLinked: linked })} onManageModels={() => setPage('my-athena-local')} />}
+    {sidebar && <AthenaChatSidebar linked={settings?.athenaChatAvatarLinked ?? true} onLink={linked => void update({ athenaChatAvatarLinked: linked })} onManageModels={() => setPage('ai-local')} />}
   </div>
 }

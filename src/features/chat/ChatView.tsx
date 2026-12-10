@@ -81,7 +81,8 @@ export function ChatView() {
     try { const r = await desktop.mediaGeneration({action:'compose',sessionId:snapshot.sessionId,mode}); if ('ok' in r && !r.ok) setContextIssue(r.message ?? 'Could not change generation mode.') } catch { setContextIssue('Could not change generation mode.') }
     setSelectedSlash(null); setSlashOpen(false); composer.current?.focus()
   }
-  const available = configured && online || !!mediaRequest
+  const localRoute = snapshot.config?.accountRoute?.provider === 'local'
+  const available = configured && (online || localRoute) || !!mediaRequest
   const sessionRef = useRef(snapshot.sessionId)
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const unsavedDraft = useRef<{ id: string; text: string } | undefined>(undefined)
@@ -300,10 +301,11 @@ export function ChatView() {
       const state = JSON.stringify([status.phase, status.identity, status.models])
       if (state !== lastCodexState) { lastCodexState = state; void load() }
     })
+    const offLocal=desktop.onLocalProgress?.(event=>{if(event.done){void load();void useChat.getState().refresh()} else if(event.status==='runtime')void desktop.getUnifiedAccounts().then(value=>{if(live)setCatalog(value)}).catch(()=>{})})
     void load()
     const network = () => setOnline(navigator.onLine)
     window.addEventListener('online', network); window.addEventListener('offline', network)
-    return () => { live = false; off?.(); disconnect(); window.removeEventListener('online', network); window.removeEventListener('offline', network) }
+    return () => { live = false; off?.(); offLocal?.(); disconnect(); window.removeEventListener('online', network); window.removeEventListener('offline', network) }
   }, [settings?.aiMode, settings?.chatGPTCodingBackend])
   useEffect(() => {
     const preferences = settings?.unifiedAccountEnabled ?? {}
@@ -507,11 +509,15 @@ export function ChatView() {
     </div>
     {!!editorIssue?.message && editorIssue.sessionId === snapshot.sessionId && editorIssue.workspaceId === snapshot.workspaces?.[0]?.id && <div className="chat-context-notice project-editor-notice" role="alert">{editorIssue.message}<button className="chat-action" aria-label="Dismiss VS Code notice" onClick={() => setEditorIssue(undefined)}>×</button></div>}
     {loading ? <p role="status">Loading AI configuration…</p> : !configured || (!snapshot.config?.accountRoute && configurationError) ? <div className="chat-setup" role="status">
-      <p>{unavailableOpenAIAPIModel ? `The saved OpenAI API model ${model} is unavailable in the current GPT-5.6+ catalog. Choose an available model from the conversation selector; Athena preserved this model and the conversation history.` : snapshot.config?.accountRoute && routedAccount?.enabled === false ? 'The selected account is disabled. Re-enable it in Settings → AI or choose another enabled model before sending. Your conversation history is preserved.' : snapshot.config?.accountRoute && routedAccount && !['connected', 'limited'].includes(routedAccount.state) ? 'The selected account needs attention. Reconnect it in Settings → AI; your conversation is preserved.' : snapshot.config?.accountRoute && !routedModel?.available ? 'This model is unavailable for its selected account. Refresh the catalog or choose another model.' : selectionRequired ? 'Connect an AI account in Settings → AI, then choose its model here. Your local model remains available through floating Athena.' : configurationError || (unavailableAntigravityModel ? `The saved Antigravity model ${model} is no longer available. Choose a model from the conversation dropdown before chatting.` : !config.active ? 'Connect an AI account in Settings → AI, then choose a model.' : config.provider === 'Cursor Subscription' ? 'Select an available Cursor model in the conversation dropdown before chatting.' : 'Select a text model in the conversation dropdown before chatting.')}</p>
+      <p>{unavailableOpenAIAPIModel ? `The saved OpenAI API model ${model} is unavailable in the current GPT-5.6+ catalog. Choose an available model from the conversation selector; Athena preserved this model and the conversation history.` : snapshot.config?.accountRoute && routedAccount?.enabled === false ? 'The selected account is disabled. Re-enable it in Settings → AI or choose another enabled model before sending. Your conversation history is preserved.' : snapshot.config?.accountRoute && routedAccount && !['connected', 'limited'].includes(routedAccount.state) ? 'The selected account needs attention. Reconnect it in Settings → AI; your conversation is preserved.' : snapshot.config?.accountRoute && !routedModel?.available ? 'This model is unavailable for its selected account. Refresh the catalog or choose another model.' : selectionRequired ? 'Choose an installed local model or connect an AI account.' : configurationError || (unavailableAntigravityModel ? `The saved Antigravity model ${model} is no longer available. Choose a model from the conversation dropdown before chatting.` : !config.active ? 'Connect an AI account in Settings → AI, then choose a model.' : config.provider === 'Cursor Subscription' ? 'Select an available Cursor model in the conversation dropdown before chatting.' : 'Select a text model in the conversation dropdown before chatting.')}</p>
+      <button className="button secondary" onClick={()=>useAthena.getState().setPage('ai-local')}>Local AI Setup</button>
       {!unavailableAntigravityModel && !unavailableOpenAIAPIModel && <button className="button primary" onClick={() => useAthena.getState().setPage('ai')}>Open AI settings</button>}
     </div> : null}
     {configured && routedAccount?.state === 'limited' && <p role="status" className="chat-gateway-notice">{routedAccount.message ?? 'This gateway declined its last test request. Other discovered models can still be tried.'}</p>}
-    {!online && <p role="alert" className="chat-error">Athena is offline. Cloud chat is unavailable; local companion controls still work.</p>}
+    {localRoute && routedModel?.localState==='loading' && <p role="status" className="chat-gateway-notice">Loading local model…</p>}
+    {localRoute && settings?.localAI.defaultModel && settings.localAI.defaultModel!==model && !routedAccount?.models.some(m=>m.id===settings.localAI.defaultModel) && <p role="status" className="chat-gateway-notice">The default local model is unavailable. This conversation uses {routedModel?.label}.</p>}
+    {!online && localRoute && <p role="status" className="chat-gateway-notice">Offline · Local chat is available. Web search requires an internet connection.</p>}
+    {!online && !localRoute && <p role="alert" className="chat-error">Athena is offline. Cloud chat is unavailable; local companion controls still work.</p>}
     {snapshot.error && <p role="alert" className="chat-error">{snapshot.error}</p>}
     {!isDesktop && <p role="status">Use the desktop app for Athena chat.</p>}
     {projectBrowser && <WorkspacePanel key={snapshot.sessionId} close={() => setProjectBrowser(false)} report={setContextIssue} />}

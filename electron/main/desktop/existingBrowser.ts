@@ -644,7 +644,29 @@ export class ExistingBrowser {
       this.savePin(app,state.pid,win,pageURL,undefined,pageReference)
     return receipt
   }
-  private async nativePageAction(command:VoiceBrowserAction,app:BrowserApp,pid:number,win:WorkspaceWindow,signal:AbortSignal,pinned?:BackgroundScope,project?:ProjectBrowserTab) {
+  async readRequestedPage(url: string, signal: AbortSignal): Promise<{title:string;text:string}> {
+    const target = new URL(url)
+    if (target.protocol !== 'https:' || target.username || target.password)
+      throw new ChatError('The existing-browser fallback requires an HTTPS address without embedded credentials.')
+    const s = this.service
+    if (s.canDiscover?.() !== true) throw new ChatError('Enable authorized browser interaction to read an already signed-in tab.')
+    const browser = await s.context.browser(undefined, signal)
+    if (!browser) throw new ChatError('Open the requested page in your signed-in browser and select that tab.')
+    this.check(browser,false,signal)
+    const state = await s.context.observe(browser,signal)
+    const matching = state.windows.filter(window => !window.hidden && !window.minimized && window.address &&
+      sameAddress(url,window.address) && window.tabs?.filter(tab => tab.selected).length === 1)
+    const win = matching.length === 1 ? matching[0] : undefined
+    const tab = win?.tabs?.find(tab => tab.selected)
+    if (!win || !tab || !state.pid) throw new ChatError('Select the exact requested page in one signed-in browser window.')
+    if (!await s.confirm('Read the already open page on ' + target.host + ' for this local conversation?'))
+      throw new ChatError('Browser page reading was declined.')
+    await this.restoreAfterApproval(browser,state.pid,win,tab.id,false,signal)
+    const receipt = await this.nativePageAction({action:'read'},browser,state.pid,win,signal,undefined,undefined,url)
+    if (!receipt.ok || typeof receipt.message !== 'string') throw new ChatError('The browser did not expose readable page text. Check whether you are signed in.')
+    return {title:tab.title.slice(0,200) || target.hostname,text:receipt.message.replace(/^Page excerpt: /,'')}
+  }
+  private async nativePageAction(command:VoiceBrowserAction,app:BrowserApp,pid:number,win:WorkspaceWindow,signal:AbortSignal,pinned?:BackgroundScope,project?:ProjectBrowserTab & {restoreFocus?:boolean}, exactReadURL?: string) {
     const service=this.service,perform=service.nativePage,tab=win.tabs?.find(t=>t.selected)
     const scopedSearch=service.handsFreeSearch?.()===true
     const supported=['inspect','read','click','click-observed','type','submit-search','scroll','media','first-video','video-result']
@@ -676,7 +698,9 @@ export class ExistingBrowser {
       if(!view.ok || !view.pageURL || !view.windowToken)throw new ChatError('The browser did not expose an authorized public page or project preview.')
       if(project && view.pageURL!==project.url)throw new ChatError('The selected project document changed before inspection completed.')
       const selected={app,pid,window:win.id,tab:tab.id,url:view.pageURL}
-      if(!await service.publicURL(view.pageURL,selected) || service.allowSelectedPage?.(selected)===false)throw new ChatError('The browser did not expose an authorized public page or project preview.')
+      const exactRequestedPage = exactReadURL && command.action === 'read' && view.pageURL === exactReadURL
+      if(exactReadURL && !exactRequestedPage)throw new ChatError('The requested browser page changed. Its contents were withheld.')
+      if((!exactRequestedPage && !await service.publicURL(view.pageURL,selected)) || service.allowSelectedPage?.(selected)===false)throw new ChatError('The browser did not expose an authorized public page or project preview.')
       if(pinned && (view.pageURL!==pinned.url || view.pageReference!==pinned.document))throw new ChatError('The pinned background page changed. Its contents were withheld.')
       this.check(app,input,signal)
       checkPin()
@@ -708,7 +732,7 @@ export class ExistingBrowser {
       return {ok:true,message:'Active page: '+tab.title.slice(0,200),data:{controls},pageURL:view.url,pageReference:view.document}
     }
     if(command.action==='read'){
-      const excerpt=view.controls.filter(e=>/(?:StaticText|\.Text|Heading)$/i.test(e.role)).map(e=>e.value??e.label).filter(t=>t && !/^(?:text|heading)$/i.test(t)).slice(0,12).join(' ').slice(0,780)
+      const excerpt=view.controls.filter(e=>/(?:StaticText|\.Text|Heading)$/i.test(e.role)).map(e=>e.value??e.label).filter(t=>t && !/^(?:text|heading)$/i.test(t)).slice(0,exactReadURL?80:12).join(' ').slice(0,exactReadURL?4500:780)
       return {ok:!!excerpt,message:excerpt?'Page excerpt: '+excerpt:'No accessible page text was available.'}
     }
     if(command.action==='first-video' || command.action==='video-result'){

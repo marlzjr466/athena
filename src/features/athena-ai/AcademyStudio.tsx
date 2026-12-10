@@ -42,7 +42,7 @@ export function AcademyStudio({ model }: { model: string }) {
   const meetings = data.meetings.filter(item => item.model === model && `${item.summary} ${item.transcript}`.toLowerCase().includes(search.toLowerCase()))
   const attempts = data.attempts.filter(item => item.model === model)
   return <>
-    <Section title="Interview practice" description="Ask a question and receive constructive feedback through the selected local Ollama model. This is practice—not covert assistance or an objectively scored assessment.">
+    <Section title="Interview practice" description="Ask a question and receive constructive feedback through the selected local model. This is practice—not covert assistance or an objectively scored assessment.">
       <div className="academy-studio-fields">
         <label htmlFor="academy-interview-topic">Topic</label><input id="academy-interview-topic" value={topic} maxLength={120} onChange={event => setTopic(event.target.value)} placeholder="For example, React architecture or system design" disabled={!available || busy} />
         <label htmlFor="academy-interview-mode">Response mode</label><CustomSelect ariaLabel="Interview response mode" value={mode} options={[{ value: 'practice', label: 'Interview Practice' }, { value: 'quick', label: 'Quick Answer' }, { value: 'detailed', label: 'Detailed Answer' }, { value: 'technical', label: 'Technical Answer' }]} onChange={value => setMode(value as InterviewMode)} />

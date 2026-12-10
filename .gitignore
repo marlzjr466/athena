@@ -44,3 +44,4 @@ __pycache__/
 /build/native/athena-desktop-accessibility
 /build/native/athena-meeting-audio
 /build/search-runtime/
+/build/llama-runtime/

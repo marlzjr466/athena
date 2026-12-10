@@ -226,7 +226,7 @@ export class AgentCommands {
     }
   }
   async execute(root: string, request: CommandRequest, signal: AbortSignal, onOutput?: (redactedOutput: string) => void): Promise<CommandResult> {
-    if (this.strictOffline() && (request.network || request.install)) throw new ChatError('Strict Offline Mode blocks network commands and dependency installation. Disable it in My Athena → Local AI setup before approving this operation.')
+    if (this.strictOffline() && (request.network || request.install)) throw new ChatError('Strict Offline Mode blocks network commands and dependency installation. Disable it in Settings → AI → Local AI before approving this operation.')
     if (!await this.supported()) throw new ChatError('Command execution is disabled: a verified macOS sandbox is unavailable. File tools still work; run validation manually.')
     signal.throwIfAborted()
     const executable = this.executable(request.executable)

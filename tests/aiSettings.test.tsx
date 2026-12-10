@@ -11,6 +11,7 @@ import { AISettings } from '../src/features/settings/AISettings'
 import { AntigravitySettings } from '../src/features/settings/AntigravitySettings'
 import { WebToolsSettings } from '../src/features/settings/WebToolsSettings'
 import { MyAthenaPage } from '../src/features/athena-ai/MyAthenaPage'
+import { LocalAISettings } from '../src/features/settings/LocalAISettings'
 const active = { ...emptyAIStatus(), active: true, hasKey: true, models: ['model-a'], lastVerifiedAt: 1 }
 beforeEach(() => { vi.resetAllMocks(); useAthena.setState({ snapshot: { settings: { ...defaultSettings }, state: 'idle' } as Snapshot }); api.getAIStatus.mockResolvedValue({ ok: true, status: emptyAIStatus(), message: '' }); api.getOpenAIAccountStatus.mockResolvedValue({ ok: true, status: emptyAIStatus(), message: '' }); api.getUnifiedAccounts.mockResolvedValue({ accounts: [], refreshedAt: Date.now() }); api.getWebSearchStatus.mockResolvedValue({ hasKey: false, provider: 'Brave Search API', active: false, model: null, availableModels: [], validated: false, strictOffline: false, note: '' }); api.testWebSearch.mockResolvedValue({ ok: false, message: 'No key.' }); api.saveWebSearchKey.mockResolvedValue({ ok: false, message: 'No key.' }); api.removeWebSearchKey.mockResolvedValue({ ok: true, message: '' }); api.getChat.mockResolvedValue(emptyChatSnapshot()); api.onChat.mockReturnValue(() => {}); api.getLocalStatus.mockResolvedValue({ connected: false, message: 'Unavailable', models: [], arch: 'arm64', totalMemoryBytes: 0, freeMemoryBytes: 0, whisperInstalled: false, macSpeechAvailable: false, macVoices: [] }); api.onLocalProgress.mockReturnValue(() => {}); api.getAcademy.mockResolvedValue({ profiles: [], sources: [], evaluations: [] }) })
 describe('AI settings controls', () => {
@@ -39,16 +40,16 @@ describe('AI settings controls', () => {
   })
   it('mounts local setup before settings arrive and discovers compatible models without changing online AI', async () => {
     useAthena.setState({ snapshot: null })
-    api.getLocalStatus.mockResolvedValue({ connected: true, message: 'Ollama ready', models: [
-      { name: 'qwen2.5:3b', capabilities: ['completion', 'tools'], size: 1000, family: 'qwen2', contextLength: 32768 },
+    api.getLocalStatus.mockResolvedValue({ connected: true, message: 'Bundled runtime ready', models: [
+      { provider:'llama.cpp',usable:true,name: 'qwen2.5:3b', capabilities: ['completion', 'tools'], size: 1000, family: 'qwen2', contextLength: 32768 },
       { name: 'nomic-embed-text:latest', capabilities: ['embedding'], size: 1000 },
     ], macVoices: [], totalMemoryBytes: 24 * 1024 ** 3 })
-    render(<MyAthenaPage tab="local" />)
+    render(<LocalAISettings />)
     act(() => useAthena.setState({ snapshot: { settings: { ...defaultSettings, aiMode: 'subscription' }, state: 'idle' } as Snapshot }))
-    expect(await screen.findByText('Chat ready')).toBeInTheDocument()
-    expect(screen.getByText('No chat completion')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('combobox', { name: 'Active companion model' }))
-    expect(screen.getByRole('option', { name: 'nomic-embed-text:latest · Ollama · no chat support' })).toBeDisabled()
+    expect(await screen.findByText(/Verified tool calls/)).toBeInTheDocument()
+    expect(screen.queryByRole('option',{name:/nomic-embed-text/})).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('combobox', { name: 'Floating Athena local model' }))
+    expect(screen.queryByRole('option', { name: /nomic-embed-text/ })).not.toBeInTheDocument()
     expect(useAthena.getState().snapshot?.settings.aiMode).toBe('subscription')
   })
   it('does not present the local offline preference as blocking online search', async () => {
@@ -59,12 +60,12 @@ describe('AI settings controls', () => {
     expect(screen.queryByText(/all public web requests are blocked before networking/i)).not.toBeInTheDocument()
   })
   it('selects a local companion model without changing the online provider', async () => {
-    api.getLocalStatus.mockResolvedValue({ connected: true, models: [{ name: 'qwen2.5:3b', capabilities: ['completion'], size: 1000 }], macVoices: [], totalMemoryBytes: 24 * 1024 ** 3 })
+    api.getLocalStatus.mockResolvedValue({ connected: true, models: [{ provider:'llama.cpp',usable:true,name: 'qwen2.5:3b', capabilities: ['completion'], size: 1000 }], macVoices: [], totalMemoryBytes: 24 * 1024 ** 3 })
     api.updateSettings.mockResolvedValue({ settings: { ...defaultSettings, localAI: { ...defaultSettings.localAI, model: 'qwen2.5:3b' } }, state: 'idle' })
-    render(<MyAthenaPage tab="local" />)
+    render(<LocalAISettings />)
     expect(screen.queryByRole('group', { name: 'AI execution mode' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('combobox', { name: 'Active companion model' }))
-    fireEvent.click(await screen.findByRole('option', { name: 'qwen2.5:3b · Ollama' }))
+    fireEvent.click(screen.getByRole('combobox', { name: 'Floating Athena local model' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'qwen2.5:3b' }))
     await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith({ localAI: { ...defaultSettings.localAI, model: 'qwen2.5:3b' } }))
     expect(screen.queryByRole('tablist', { name: 'My Athena sections' })).not.toBeInTheDocument()
   })
@@ -87,7 +88,7 @@ describe('AI settings controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add Account' }))
     expect(screen.getByRole('group', { name: 'Add AI account' })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Local models' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('combobox', { name: 'Active companion model' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Floating Athena local model' })).not.toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: 'Model' })).not.toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Automatic Continuation & Context Management' })).toBeInTheDocument()
   })

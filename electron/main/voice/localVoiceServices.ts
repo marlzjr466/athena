@@ -17,17 +17,17 @@ const whisperLocations = ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisp
 async function whisperBinary(explicit?: string): Promise<string> {
   if (explicit) { if (!isAbsolute(explicit) || !(await stat(explicit)).isFile()) throw new ChatError('Select an installed Whisper executable'); return explicit }
   for (const path of whisperLocations) { try { if ((await stat(path)).isFile()) return path } catch { /* try next */ } }
-  throw new ChatError('Local speech recognition is unavailable. Install whisper.cpp and configure a GGML model in My Athena → Local AI setup → Local voice.')
+  throw new ChatError('Local speech recognition is unavailable. Install whisper.cpp and configure a GGML model in Settings → AI → Local AI → Local voice.')
 }
 
 export class LocalWhisperTranscription implements TranscriptionService {
   constructor(private settings: () => Settings) {}
   async transcribe(clip: VoiceClip, signal: AbortSignal, options?: { language?: string; binary?: string; model?: string; vocabulary?:string; meetingRoot?:string }): Promise<string> {
     const selected = this.settings().localAI
-    if (selected.speechEngine !== 'whisper-cli' && !options?.model) throw new ChatError('Local speech recognition is disabled in My Athena → Local AI setup → Local voice.')
+    if (selected.speechEngine !== 'whisper-cli' && !options?.model) throw new ChatError('Local speech recognition is disabled in Settings → AI → Local AI → Local voice.')
     const binary = await whisperBinary(options?.binary)
     const model = options?.model || selected.speechModelPath
-    if (!isAbsolute(model) || !(await stat(model).catch(() => null))?.isFile()) throw new ChatError('Select an existing local Whisper model file in My Athena → Local AI setup → Local voice.')
+    if (!isAbsolute(model) || !(await stat(model).catch(() => null))?.isFile()) throw new ChatError('Select an existing local Whisper model file in Settings → AI → Local AI → Local voice.')
     if (clip.mimeType !== 'audio/wav') throw new ChatError('This recording could not be converted to local WAV audio. Please record again.')
     const directory=options?.meetingRoot ? join(options.meetingRoot,'.temporary-'+randomUUID()) : await mkdtemp(join(tmpdir(),'athena-whisper-'))
     if(options?.meetingRoot)await mkdir(directory,{mode:0o700})
@@ -44,7 +44,7 @@ export class LocalWhisperTranscription implements TranscriptionService {
       if (signal.aborted) throw new ChatError('Voice input cancelled.')
       if (error instanceof ChatError) throw error
       const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined
-      if (code === 'ENOENT' || code === 'EACCES') throw new ChatError('Local Whisper could not start. Check its installation in My Athena → Local AI setup → Local voice.')
+      if (code === 'ENOENT' || code === 'EACCES') throw new ChatError('Local Whisper could not start. Check its installation in Settings → AI → Local AI → Local voice.')
       if (code === 'ETIMEDOUT') throw new ChatError('Speech recognition took too long. Please try a shorter phrase.')
       // whisper.cpp exits non-zero when it cannot decode an utterance. Keep
       // implementation details out of Athena's spoken clarification path.

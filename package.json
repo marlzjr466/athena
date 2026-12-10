@@ -21,7 +21,8 @@
     "prepare:search": "node scripts/prepare-search-runtime.mjs",
     "package": "npm run prepare:search && npm run build && npm run generate:icon && electron-builder --mac --dir",
     "dist:mac": "npm run prepare:search && npm run build && npm run generate:icon && electron-builder --mac",
-    "dist:win": "npm run prepare:search && npm run build && electron-builder --win --x64"
+    "dist:win": "npm run prepare:search && npm run build && electron-builder --win --x64",
+    "prepare:llama": "node scripts/prepare-llama-runtime.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock": "^3.1172.0",
@@ -113,6 +114,14 @@
           "assets/VOICE_REFERENCE.md",
           "assets/athena-us-amy-reference.mp3"
         ]
+      },
+      {
+        "from": "build/llama-runtime/${platform}-${arch}",
+        "to": "llama-runtime"
+      },
+      {
+        "from": "scripts/llama-supervisor.cjs",
+        "to": "llama-supervisor.cjs"
       }
     ],
     "mac": {

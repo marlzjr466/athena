@@ -36,7 +36,7 @@ export function AcademyAdvanced({ model, selectedModel, profile, snapshot, track
     </Section>
     <Section title="Learn from verified corrections" description="You approve and control each reusable example. These records stay in this model's private Academy profile; they are not weight updates or cloud training data.">
       <SettingRow title="Use matching corrections" description="Off by default. When on, up to two relevant examples for this exact model digest may be added to new local requests; they never grant tool permissions."><Toggle label="Learn from verified corrections" checked={profile.learnFromCorrections} onChange={enabled => void run({ action: 'learning-toggle', model, enabled })} /></SettingRow>
-      {!profile.digest && <p className="chat-message-note">Ollama has not reported a stable digest. Athena will not apply saved examples until this model version can be verified.</p>}
+      {!profile.digest && <p className="chat-message-note">This model has no verified digest. Athena will not apply saved examples until this model version can be verified.</p>}
       <div className="academy-studio-fields">
         <label htmlFor="academy-correction-kind">Correction type</label><CustomSelect ariaLabel="Correction type" value={kind} options={kinds} onChange={value => setKind(value as CorrectionKind)} />
         <label htmlFor="academy-correction-prompt">Original request or situation</label><textarea id="academy-correction-prompt" value={prompt} maxLength={1200} onChange={event => setPrompt(event.target.value)} placeholder="Describe when this correction is relevant…" />

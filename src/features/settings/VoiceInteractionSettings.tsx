@@ -41,11 +41,11 @@ export function VoiceInteractionSettings() {
     let cancelled = false
     void desktop.getLocalStatus().then((status) => {
       if (cancelled) return
-      setSpeechService(!status.whisperInstalled ? 'Whisper is unavailable. Install/configure it in My Athena → Local AI setup → Local voice.'
-        : !settings?.localAI.speechModelPath ? 'Choose a local Whisper model in My Athena → Local AI setup → Local voice.'
-          : status.whisperModelAvailable === false ? 'The selected Whisper model file is unavailable. Re-select it in My Athena → Local AI setup → Local voice.'
+      setSpeechService(!status.whisperInstalled ? 'Whisper is unavailable. Install/configure it in Settings → AI → Local AI → Local voice.'
+        : !settings?.localAI.speechModelPath ? 'Choose a local Whisper model in Settings → AI → Local AI → Local voice.'
+          : status.whisperModelAvailable === false ? 'The selected Whisper model file is unavailable. Re-select it in Settings → AI → Local AI → Local voice.'
             : 'Local speech recognition is ready.')
-    }).catch(() => { if (!cancelled) setSpeechService('Could not check local Whisper. Open My Athena → Local AI setup → Local voice.') })
+    }).catch(() => { if (!cancelled) setSpeechService('Could not check local Whisper. Open Settings → AI → Local AI → Local voice.') })
     return () => { cancelled = true }
   }, [settings?.localAI.speechModelPath])
   if (!settings || !interaction) return null
@@ -83,7 +83,7 @@ export function VoiceInteractionSettings() {
     <SettingRow title="Allow speech interruption" description="Speaking over Athena stops playback immediately and routes your new utterance through local recognition."><Toggle label="Allow speech interruption" checked={interaction.allowSpeechInterruption} onChange={(allowSpeechInterruption) => change({ allowSpeechInterruption })} /></SettingRow>
     <SettingRow title="Spoken responses" description="Reply through the selected voice engine. Turning this off keeps voice requests silent."><Toggle label="Automatic spoken replies" checked={interaction.autoVoiceResponse} onChange={(autoVoiceResponse) => change({ autoVoiceResponse })} /></SettingRow>
     <SettingRow title="Floating indicators" description="Show compact status and latest voice-only reply near Athena without a waveform or chat transcript."><div className="voice-actions"><Toggle label="Show floating reply preview" checked={settings.showFloatingBubble} onChange={(showFloatingBubble) => void update({ showFloatingBubble })} /><Toggle label="Show active project" checked={settings.showFloatingProject} onChange={(showFloatingProject) => void update({ showFloatingProject })} /></div></SettingRow>
-    <p className="chat-privacy-note">Wake detection uses short-utterance local Whisper recognition with silence endpointing. It is less lightweight than a dedicated trained wake-word model, but does not require cloud inference, a vendor account, or an Athena-specific model. Configure the local Whisper engine and model in My Athena → Local AI setup → Local voice.</p>
+    <p className="chat-privacy-note">Wake detection uses short-utterance local Whisper recognition with silence endpointing. It is less lightweight than a dedicated trained wake-word model, but does not require cloud inference, a vendor account, or an Athena-specific model. Configure the local Whisper engine and model in Settings → AI → Local AI → Local voice.</p>
     {notice && <p role="status" className="chat-message-note">{notice}</p>}
   </Section>
 }

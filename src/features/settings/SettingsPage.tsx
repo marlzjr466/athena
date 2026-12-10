@@ -31,7 +31,7 @@ export function SettingsPage({ page }: { page: string }) {
   const { snapshot, update, command } = useAthena()
   const [openShortcut, setOpenShortcut] = useState<string | null>(null)
   const [toggleShortcut, setToggleShortcut] = useState<string | null>(null)
-  if (page === 'ai') return <AISettings />
+  if (page === 'ai' || page === 'ai-local') return <AISettings localPanel={page === 'ai-local'} />
   if (page === 'voice') return <VoiceSettings />
   if (!snapshot) return null
   const s = snapshot.settings

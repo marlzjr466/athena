@@ -4,11 +4,11 @@ import type { ModelContextLimits } from './subagentContext'
 
 export const claudeSubscriptionUnavailable = 'Anthropic’s terms restrict using personal Claude plans through Claude Code ACP in Athena. Use Claude Code directly or choose another connected account.'
 
-export const accountProviderSchema = z.enum(['subscription', 'cursor', 'copilot', 'antigravity', 'cloud', 'claude-api', 'third-party'])
+export const accountProviderSchema = z.enum(['subscription', 'cursor', 'copilot', 'antigravity', 'cloud', 'claude-api', 'third-party', 'local'])
 export type AccountProvider = z.infer<typeof accountProviderSchema>
 export const accountRouteSchema = z.object({ provider: accountProviderSchema, accountId: z.string().min(1).max(200) }).strict()
 export type AccountRoute = z.infer<typeof accountRouteSchema>
-export interface AccountModel { contextLimits?: ModelContextLimits; id: string; label: string; aliases?: string[]; efforts?: ReasoningEffort[]; effortDefault?: ReasoningEffort; /** Cursor's selected reasoning and Fast choices are encoded in its model ID. */ effortModelIds?: Partial<Record<ReasoningEffort, string>>; fastModelIds?: Partial<Record<ReasoningEffort, { enabled: string; disabled: string }>>; capabilities?: string[]; available: boolean }
+export interface AccountModel { localState?: string; contextLimits?: ModelContextLimits; id: string; label: string; aliases?: string[]; efforts?: ReasoningEffort[]; effortDefault?: ReasoningEffort; /** Cursor's selected reasoning and Fast choices are encoded in its model ID. */ effortModelIds?: Partial<Record<ReasoningEffort, string>>; fastModelIds?: Partial<Record<ReasoningEffort, { enabled: string; disabled: string }>>; capabilities?: string[]; available: boolean }
 export interface ConnectedAccount { antigravityAccessModes?: import('./agent').AgentMode[]; route: AccountRoute; name: string; plan?: string; identity?: string; enabled: boolean; state: 'checking' | 'connected' | 'limited' | 'disconnected' | 'expired' | 'unavailable'; message?: string; lastVerifiedAt?: number | null; models: AccountModel[]; legacyCodexRoute?: boolean; modelCatalog?: 'verified' | 'stale' | 'unavailable' }
 export interface UnifiedAccountCatalog { accounts: ConnectedAccount[]; refreshedAt: number; incomplete?: boolean }
 export const modelSelectionSchema = accountRouteSchema.extend({ model: z.string().min(1).max(300) })

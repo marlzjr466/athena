@@ -1,22 +1,26 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { defaultSettings, type Settings } from '../shared/settings'
+import { localRoute } from '../shared/managedLocal'
 import { defaultConversationConfig, type ConversationConfig } from '../shared/conversations'
 import { newConversation } from '../electron/main/ai/conversationRepository'
 import { ChatContextService, selectRequestAttachments } from '../electron/main/ai/chatContextService'
 import type { ChatController } from '../electron/main/ai/chatController'
 import type { AttachmentService } from '../electron/main/ai/attachmentService'
 import type { WorkspaceService } from '../electron/main/ai/workspaceService'
-import type { WebSearchService } from '../electron/main/ai/webSearchService'
+import { corporateBrowserPage, privateSearchTarget, InternalWebPageError, type WebSearchService } from '../electron/main/ai/webSearchService'
 
-function setup(overrides: Partial<Settings> = {}) {
-  const session = newConversation({ ...defaultConversationConfig(), model: 'gpt-5.5' as ConversationConfig['model'] })
+function setup(overrides: Partial<Settings> = {}, tools = true) {
+  const session = newConversation({ ...defaultConversationConfig(), model: 'gpt-5.5' as ConversationConfig['model'],
+    ...(overrides.aiMode === 'local' ? { accountRoute:localRoute } : {}) })
   const chat = {
     current: () => session,
     activeExecution: () => undefined,
     recordSearchAttempts: vi.fn(),
     getSession: () => session,
     beforeAction: vi.fn(async () => {}),
+    activity: vi.fn(() => 'activity'),
+    finishActivity: vi.fn(),
   } as unknown as ChatController
   const settings: Settings = { ...defaultSettings, ...overrides, aiMode: overrides.aiMode ?? 'subscription',
     webAccess: { ...defaultSettings.webAccess, webSearchEnabled: true, searchProvider: 'openai-built-in' as const } }
@@ -28,12 +32,13 @@ function setup(overrides: Partial<Settings> = {}) {
   }))
   const rememberResults = vi.fn()
   const search = vi.fn(async () => [{ title: 'React Blog', url: 'https://react.dev/blog', source: 'react.dev', snippet: 'Current release information.', retrievedAt: new Date().toISOString() }])
+  const fetchPage = vi.fn(async (url: string) => ({url,title:'Fixture page',text:'Requested page evidence.',links:[],retrievedAt:new Date().toISOString()}))
   const service = new ChatContextService(chat, {} as AttachmentService, workspaces, { files: async () => [], folder: async () => undefined }, () => true,
-    undefined, undefined, undefined, undefined, () => ({ active: settings.aiMode === 'local', vision: false, tools: true, contextCharacters: 4096 }),
-    { searchOpenAI, rememberResults, search } as unknown as WebSearchService, () => settings,
+    undefined, undefined, undefined, undefined, () => ({ active: settings.aiMode === 'local', vision: false, tools, contextCharacters: 4096 }),
+    { searchOpenAI, rememberResults, search, fetchPage } as unknown as WebSearchService, () => settings,
     async () => ({ apiKey: 'sk-test-openai-search-key', model: 'gpt-5.5', validated: false }))
   const message = { id: 'request-1', role: 'user', content: 'Search the web for the latest React release', status: 'complete', createdAt: 1 } as const
-  return { service, session, message, searchOpenAI, rememberResults, search, chat, settings, workspaces }
+  return { service, session, message, searchOpenAI, rememberResults, search, fetchPage, chat, settings, workspaces }
 }
 
 describe('provider-independent OpenAI web search preparation', () => {
@@ -97,14 +102,46 @@ describe('provider-independent OpenAI web search preparation', () => {
   })
 
   it('keeps OpenAI search out of local inference while allowing public page reading', async () => {
-    const { service, session, message, searchOpenAI, settings } = setup({ aiMode: 'local', automationPermissions: { ...defaultSettings.automationPermissions, browserAccess: true } })
+    const { service, session, message, searchOpenAI, search, settings } = setup({ aiMode: 'local', automationPermissions: { ...defaultSettings.automationPermissions, browserAccess: true } })
     session.config.model = 'gpt-oss:20b'
     const context = await service.prepare(session, [message], new AbortController().signal)
     expect(searchOpenAI).not.toHaveBeenCalled()
-    expect(context.projectTools?.definitions.map((tool) => tool.name)).not.toContain('web_search')
+    expect(search).toHaveBeenCalledWith('the latest React release', expect.any(Number), expect.any(Number), false, undefined, expect.any(AbortSignal), 'searxng')
+    expect(context.projectTools?.definitions.map((tool) => tool.name)).toContain('web_search')
     expect(context.projectTools?.definitions.map((tool) => tool.name)).toContain('open_web_page')
     expect(context.repositoryText).not.toContain('OpenAI Responses live web-search evidence')
     expect(settings.aiMode).toBe('local')
+  })
+  it('reads the requested page even on a chat-only local model and sends no public query', async () => {
+    const {service,session,message,fetchPage,search,searchOpenAI} = setup({aiMode:'local',automationPermissions:{...defaultSettings.automationPermissions,browserAccess:true}},false)
+    const url = 'https://example.com/guide'
+    const input = {...message,content:'Check the content of ' + url}
+    const context = await service.prepare(session,[input],new AbortController().signal)
+    expect(fetchPage).toHaveBeenCalledWith(url,expect.any(Number),12_000,expect.any(AbortSignal),0,true)
+    expect(context.repositoryText).toContain('Requested page evidence.')
+    expect(context.projectTools).toBeUndefined()
+    expect(search).not.toHaveBeenCalled()
+    expect(searchOpenAI).not.toHaveBeenCalled()
+  })
+  it('uses the authorized browser for an internal URL, with public searching disabled for the turn', async () => {
+    const {service,session,message,fetchPage,search,searchOpenAI} = setup({aiMode:'local',automationPermissions:{...defaultSettings.automationPermissions,browserAccess:true}})
+    const url = 'https://jira.fixture.local:8443/browse/DEMO-42'
+    fetchPage.mockRejectedValueOnce(new InternalWebPageError('Sign-in is required.'))
+    const browser = vi.fn(async () => ({url,title:'Private fixture',text:'Local-only ticket evidence.',links:[],retrievedAt:new Date().toISOString()}))
+    service.setAuthorizedBrowserPageReader(browser)
+    const input = {...message,content:'Check the latest content of ' + url}
+    const context = await service.prepare(session,[input],new AbortController().signal)
+    expect(browser).toHaveBeenCalledExactlyOnceWith(url,expect.any(AbortSignal))
+    expect(context.repositoryText).toContain('Local-only ticket evidence.')
+    expect(context.projectTools?.definitions.map(tool=>tool.name)).not.toContain('web_search')
+    expect(search).not.toHaveBeenCalled()
+    expect(searchOpenAI).not.toHaveBeenCalled()
+  })
+  it('reports blocked URL access without making a request in Strict Offline Mode', async () => {
+    const {service,session,message,fetchPage,search} = setup({aiMode:'local',strictOffline:true})
+    await expect(service.prepare(session,[{...message,content:'Read https://example.com/'}],new AbortController().signal)).rejects.toThrow('Strict Offline Mode')
+    expect(fetchPage).not.toHaveBeenCalled()
+    expect(search).not.toHaveBeenCalled()
   })
 
   it('does not spend OpenAI API search credits when Antigravity is selected', async () => {
@@ -159,3 +196,17 @@ describe('request-scoped attachment selection', () => {
   })
 })
 vi.mock('../electron/main/ai/projectGitService', () => ({ ProjectGitService: class { async guard() { return () => {} } } }))
+
+it('limits explicitly scoped corporate browser documents to HTTPS and corporate addresses', async () => {
+  const signal = new AbortController().signal
+  expect(await corporateBrowserPage('https://10.11.12.13:8443/browse/EX-1',signal)).toBe(true)
+  for (const url of ['http://10.11.12.13','https://user:pass@10.11.12.13','https://127.0.0.1','https://[::1]','https://8.8.8.8'])
+    expect(await corporateBrowserPage(url,signal)).toBe(false)
+  await expect(corporateBrowserPage('https://169.254.169.254',signal)).rejects.toThrow('blocked')
+})
+
+it('keeps internal ticket links out of public search even on publicly resolvable hosts', () => {
+  expect(privateSearchTarget('Look up https://tickets.example.com/browse/TEST-1')).toBe(true)
+  expect(privateSearchTarget('Internal link https://company.example.com/item')).toBe(true)
+  expect(privateSearchTarget('Public documentation https://docs.example.com/guide')).toBe(false)
+})

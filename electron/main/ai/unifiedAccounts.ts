@@ -24,8 +24,12 @@ export class UnifiedAccounts {
   private pendingIsRefresh = false
   private epoch = 0
   private pendingEpoch = 0
-  constructor(private services: { codex?: import('./codexCLIService').CodexCLIService; ai: AIConfiguration; chatGPT: ChatGPTAuth; cursor: CursorACPService; copilot: CopilotService; claude: ClaudeAPIConfiguration; antigravity: AntigravityACPService; thirdParty: ThirdPartyInferenceService }, private enabledPreferences: () => Record<string, boolean> = () => ({}), private statusTimeoutMs = 8_000) {}
+  constructor(private services: { local?: () => ConnectedAccount; codex?: import('./codexCLIService').CodexCLIService; ai: AIConfiguration; chatGPT: ChatGPTAuth; cursor: CursorACPService; copilot: CopilotService; claude: ClaudeAPIConfiguration; antigravity: AntigravityACPService; thirdParty: ThirdPartyInferenceService }, private enabledPreferences: () => Record<string, boolean> = () => ({}), private statusTimeoutMs = 8_000) {}
   async list(refresh = false): Promise<UnifiedAccountCatalog> {
+    const online = await this.listOnline(refresh)
+    return this.services.local ? { ...online, accounts: [...online.accounts, this.services.local()] } : online
+  }
+  private async listOnline(refresh = false): Promise<UnifiedAccountCatalog> {
     // Keep the account/model snapshot stable while users move between screens
     // and conversations. Account mutations invalidate it; Settings also has
     // an explicit refresh action for provider-side changes made elsewhere.
@@ -56,9 +60,10 @@ export class UnifiedAccounts {
     })
     this.pending = request
     const result = await request
-    return epoch === this.epoch ? result : this.list()
+    return epoch === this.epoch ? result : this.listOnline()
   }
   async listForProvider(provider: AccountRoute['provider']): Promise<UnifiedAccountCatalog> {
+    if (provider === 'local') return { accounts:this.services.local ? [this.services.local()] : [], refreshedAt:Date.now() }
     if (provider === 'subscription') return this.list()
     const cached = this.cached
     if (cached.refreshedAt && Date.now() - cached.refreshedAt < 5 * 60_000) return cached
@@ -77,7 +82,7 @@ export class UnifiedAccounts {
       void Promise.resolve().then(read).then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
     })
   }
-  model(route: AccountRoute, id: string) { return this.cached.accounts.find(account => account.route.provider === route.provider && account.route.accountId === route.accountId)?.models.find(model => model.id === id || Object.values(model.effortModelIds ?? {}).includes(id) || Object.values(model.fastModelIds ?? {}).some(pair => pair.enabled === id || pair.disabled === id)) }
+  model(route: AccountRoute, id: string) { if (route.provider === 'local') return this.services.local?.().models.find(m=>m.id===id); return this.cached.accounts.find(account => account.route.provider === route.provider && account.route.accountId === route.accountId)?.models.find(model => model.id === id || Object.values(model.effortModelIds ?? {}).includes(id) || Object.values(model.fastModelIds ?? {}).some(pair => pair.enabled === id || pair.disabled === id)) }
   private async collect(refresh: boolean, includeCodex = true): Promise<UnifiedAccountCatalog> {
     const s = this.services
     const previous = new Map(this.cached.accounts.map(account => [`${account.route.provider}:${account.route.accountId}`, account]))

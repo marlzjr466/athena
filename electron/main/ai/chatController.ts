@@ -191,6 +191,7 @@ export class ChatController {
     if (this.hooks.resource === 'local' && config.accountRoute) throw new ChatError('This local conversation cannot launch an online account through its local runtime. Choose Inherit parent model for local workers, or start the worker from an online conversation.')
     if ((await this.hooks.accountIdentity?.() ?? null) !== accountId) throw new ChatError('The selected account changed. Continue with the original account before launching a sub-agent.')
     const parent = this.generation?.executionProvider ?? this.executionProvider()
+    if (parent === 'local' && (config.accountRoute && config.accountRoute.provider !== 'local' || config.model !== this.current().config.model)) throw new ChatError('Local workers must inherit the active local model.')
     if (parent === 'third-party') {
       const parentRoute = this.generation?.config.accountRoute ?? this.current().config.accountRoute ?? this.hooks.defaultAccountRoute?.(parent)
       if (config.accountRoute && (config.accountRoute.provider !== parent || config.accountRoute.accountId !== parentRoute?.accountId)) {
@@ -1176,7 +1177,7 @@ export class ChatController {
     const abort = new AbortController()
     const generation: Generation = { id: reply.id, queueContext: this.followupContext(session), abort, queued: true, startedAt: performance.now(), config, executionProvider: provider }
     this.generation = generation
-    reply.ownership = { origin: this.hooks.origin ?? 'online-chat', sessionId: this.current().id, correlationId: reply.id }
+    reply.ownership = { origin: provider === 'local' ? 'athena-local' : this.hooks.origin ?? 'online-chat', sessionId: this.current().id, correlationId: reply.id }
     this.state.messages.push(reply)
     this.state.error = null
     this.publish()
@@ -2086,6 +2087,7 @@ export class ChatController {
           return output
         } }
       }
+      let recordedCompactions = 0
       for await (const chunk of provider.streamMessage(messages, { signal: generation.abort.signal, effort: config.effort, context, contextSettings: policy, checkpoint, storeArtifact: this.hooks.storeArtifact,
         continuation,
         turnInput: {
@@ -2145,8 +2147,7 @@ export class ChatController {
         },
         onUsage: (usage) => {
           if (this.generation !== generation || !reply.execution) return
-          const previous = reply.execution.contextUsage?.compactions ?? 0
-          for (let index = previous; index < usage.compactions; index++) {
+          for (; recordedCompactions < usage.compactions; recordedCompactions++) {
             this.recordStreamActivity(reply, { type: 'activity', id: randomUUID(), tool: 'context_compaction', label: 'Compacted context', status: 'complete',
               summary: `Provider context after compaction: ${usage.contextTokens.toLocaleString()} tokens.` })
           }
@@ -2337,7 +2338,7 @@ export class ChatController {
       // Local providers share the guarded filesystem executor. Preserve the
       // same partial-change summary for Ollama and future local runtimes; the
       // model identifier must not decide whether cancellation is reported.
-      const localExecution = this.hooks.resource === 'local' || this.hooks.origin === 'athena-local' || this.current().config.model?.startsWith('mlx:')
+      const localExecution = generation.executionProvider === 'local' || this.hooks.resource === 'local' || this.hooks.origin === 'athena-local' || this.current().config.model?.startsWith('mlx:')
       if (!failed && localExecution && this.current().workspaces.length) {
         const applied = [...new Set(reply.execution.activities.flatMap(activity => (activity.changes ?? []).filter(change => change.status === 'applied').map(change => change.path)))]
         const summary = applied.length

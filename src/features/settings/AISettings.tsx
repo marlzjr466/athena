@@ -1,3 +1,4 @@
+import { LocalAISettings } from './LocalAISettings'
 import { CopilotSettings } from './CopilotSettings'
 import { useEffect, useRef, useState } from 'react'
 import { Bot, Cloud, Github, RefreshCw, ShieldCheck } from 'lucide-react'
@@ -52,7 +53,7 @@ function loadAccountCatalogOnce(): Promise<UnifiedAccountCatalog> {
   return firstAccountLoad
 }
 
-export function AISettings() {
+export function AISettings({localPanel=false}:{localPanel?:boolean}={}) {
   const chat = useChat()
   const aiMode = useAthena((state) => state.snapshot?.settings.aiMode) ?? 'cloud'
   const backgroundTasks = useAthena((state) => state.snapshot?.settings.backgroundTasks)
@@ -113,6 +114,7 @@ export function AISettings() {
     } finally { setAccountToggleBusy(null) }
   }
   useEffect(() => {
+    if (localPanel) return
     catalogMounted.current = true
     let lastCodexState = ''
     const off = desktop.onCodexStatus?.(status => {
@@ -123,7 +125,7 @@ export function AISettings() {
     })
     void refreshAccounts(false, !savedAccountCatalog)
     return () => { catalogMounted.current = false; off?.() }
-  }, [])
+  }, [localPanel])
   const [status, setStatus] = useState(emptyAIStatus)
   // Draft secrets are component-local, never part of Zustand or persisted renderer state.
   const [key, setKey] = useState('')
@@ -134,6 +136,7 @@ export function AISettings() {
   const [failed, setFailed] = useState(false)
   const live = useRef(true)
   useEffect(() => {
+    if (localPanel) return
     const disconnectChat = connectChat()
     let active = true
     live.current = true
@@ -142,7 +145,7 @@ export function AISettings() {
       setStatus(result.status); setNotice(result.message); setFailed(!result.ok); setBusy(null)
     }).catch(() => { if (active) { setNotice('Could not load AI configuration. Reopen Settings to try again.'); setFailed(true); setBusy(null) } })
     return () => { active = false; live.current = false; disconnectChat() }
-  }, [])
+  }, [localPanel])
   const run = async (label: string, operation: () => Promise<AIResult>, clearDraft = false) => {
     if (busy) return
     setBusy(label); setNotice(''); setConfirmRemove(false)
@@ -157,10 +160,12 @@ export function AISettings() {
     } finally { if (live.current) setBusy(null) }
   }
   const editing = !status.hasKey || replacing
-  const visibleAccounts = catalog.accounts.filter(account => !account.legacyCodexRoute)
+  const visibleAccounts = catalog.accounts.filter(account => account.route.provider !== 'local' && !account.legacyCodexRoute)
   const disabled = Boolean(busy) || !isDesktop
   return <div className="settings-page ai-settings">
-    <div className="page-heading"><div><div className="eyebrow">YOUR WORKSPACE / ONLINE AI</div><h1>Connected AI accounts.</h1><p>Connect an account here, then choose any available model directly in the conversation composer. Floating Athena uses the model configured in My Athena.</p></div><span className="subtle-badge">ONLINE AI</span></div>
+    <div className="page-heading"><div><h1>AI settings</h1><p>Choose how Athena runs your conversations.</p></div></div>
+    <div className="ai-actions" role="group" aria-label="AI settings sections"><button type="button" className={'button '+(!localPanel?'primary':'secondary')} aria-pressed={!localPanel} onClick={()=>useAthena.getState().setPage('ai')}>Connected accounts</button><button type="button" className={'button '+(localPanel?'primary':'secondary')} aria-pressed={localPanel} onClick={()=>useAthena.getState().setPage('ai-local')}>Local AI</button></div>
+    {localPanel ? <LocalAISettings/> : <>
     <Section title="Connected Accounts" description="Models from connected accounts appear together in Chat Conversation. Subscription plan names appear only when an integration verifies them.">
       <div className="ai-actions"><button className="button primary" onClick={() => setShowAdd(value => !value)}>{showAdd ? 'Close account options' : 'Add Account'}</button><button className="button secondary" disabled={accountsRefreshing} onClick={() => void refreshAccounts(true)}><RefreshCw size={15}/> {accountsRefreshing ? 'Refreshing accounts…' : 'Refresh accounts and models'}</button></div>
       {visibleAccounts.length ? <div className="connected-account-list">{visibleAccounts.map(account => { const key = accountPreferenceKey(account.route); const openAIAPI = account.route.provider === 'cloud' && account.route.accountId === 'openai-api'; const availableModels = account.models.filter(model => model.available).length; const modelCount = account.state === 'checking' ? 'Checking models…' : account.modelCatalog === 'stale' ? `${account.models.length} cached models · unverified` : account.modelCatalog === 'unavailable' ? 'Model catalog unavailable' : openAIAPI ? `${availableModels} GPT model${availableModels === 1 ? '' : 's'} available` : `${availableModels} available models`; return <div key={key} className={`connected-account-card ${account.enabled ? '' : 'is-disabled'}`}><button type="button" className="connected-account-details" onClick={() => setSelectedPanel(account.route.provider)} aria-label={`Manage ${account.name}`}><span className="connected-account-icon">{account.route.provider === 'copilot' ? <Github size={19}/> : account.route.provider === 'cloud' || account.route.provider === 'third-party' ? <Cloud size={19}/> : <Bot size={19}/>}</span><span><strong>{account.name}{account.plan ? ` (${account.plan})` : ''}</strong><small>{[account.identity, modelCount, account.modelCatalog && account.state !== 'connected' ? account.message : '', account.lastVerifiedAt ? `Verified ${new Date(account.lastVerifiedAt).toLocaleString()}` : ''].filter(Boolean).join(' · ')}</small></span></button><div className="connected-account-actions"><span className={`ai-status ${account.state === 'connected' ? 'ai-active' : ''}`}>{account.route.provider === 'subscription' && checkingCodex ? 'checking' : account.state}</span><div className="connected-account-toggle"><Toggle checked={account.enabled} label={`Enable ${account.name}`} disabled={accountToggleBusy === key || !isDesktop} onChange={enabled => void toggleAccount(account, enabled)}/><small>{account.enabled ? 'ON' : 'OFF'}</small></div></div></div> })}</div> : <p className="card-description">{catalogLoading ? 'Loading connected accounts…' : 'No connected AI accounts found. Add one below to make its models available in chat.'}</p>}
@@ -216,5 +221,6 @@ export function AISettings() {
     <ContextSettings catalog={catalog} provider={chat.snapshot.config?.accountRoute?.provider ?? aiMode} disabled={chat.pending || chat.snapshot.phase !== 'idle'} subscriptionMode={(chat.snapshot.config?.accountRoute?.provider ?? aiMode) === 'subscription'} />
     <SubagentSettings catalog={catalog} />
     <div className="privacy-banner"><ShieldCheck size={26} /><div><h2>Secure by design.</h2><p>Cloud credentials stay in macOS Keychain. Coding tools retain your conversation permissions.</p></div></div>
+    </>}
   </div>
 }

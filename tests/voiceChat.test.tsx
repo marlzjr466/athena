@@ -110,7 +110,7 @@ describe('voice into the existing conversation', () => {
       expect(screen.getByRole('textbox', { name: 'Message Athena' })).toHaveValue('')
     } finally { view.unmount(); vi.unstubAllGlobals() }
   })
-  it('requires an explicit online choice for legacy local profiles without silently sending a request', async () => {
+  it('offers setup to legacy profiles with no usable model and keeps unsent drafts available', async () => {
     useAthena.setState({ snapshot: { settings: { ...defaultSettings, aiMode: 'local', strictOffline: true, localAI: { ...defaultSettings.localAI, model: 'gpt-oss:20b' } } } as Snapshot })
     mock.getAIStatus.mockResolvedValue({ ok: true, status: { active: false, models: [] } })
     mock.getChat.mockResolvedValue({ ...emptyChatSnapshot(), sessionId, revision: 1, config: { ...defaultConversationConfig(), model: null }, draft: '', attachments: [], workspaces: [] })
@@ -118,7 +118,7 @@ describe('voice into the existing conversation', () => {
     const view = render(<ChatView />)
     try {
       const input = await screen.findByRole('textbox', { name: 'Message Athena' })
-      await screen.findByText(/Connect an AI account in Settings/)
+      await screen.findByText(/Choose an installed local model or connect an AI account/)
       expect(input).not.toBeDisabled() // Drafting and explicit media remain available without a text model.
       expect(screen.getByRole('button',{name:'Send message'})).toBeDisabled()
       fireEvent.click(screen.getByRole('button', { name: 'Send message' }))

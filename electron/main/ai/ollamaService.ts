@@ -3,7 +3,7 @@ import os from 'node:os'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
-import { localEndpointSchema, localModelIdSchema, type LocalModel, type LocalPullProgress, type LocalStatus } from '../../../shared/localAI'
+import { localEndpointSchema, localModelIdSchema, type LocalModel, type LocalStatus } from '../../../shared/localAI'
 import type { MLXInference } from './mlxInference'
 import { ChatError } from './AIProvider'
 
@@ -30,7 +30,7 @@ function readModelCard(info: Record<string, unknown>): Pick<LocalModel, 'context
   return { contextLength: cardNumber(info, '.context_length'), architecture, ropeScaling, generationLimit: cardNumber(info, '.generation_length') ?? cardNumber(info, '.max_new_tokens') }
 }
 
-async function installedMacVoices(): Promise<LocalStatus['macVoices']> {
+export async function installedMacVoices(): Promise<LocalStatus['macVoices']> {
   if (process.platform !== 'darwin' || !existsSync('/usr/bin/say')) return []
   try {
     const { stdout } = await run('/usr/bin/say', ['-v', '?'], { timeout: 5000, maxBuffer: 64 * 1024 })
@@ -64,8 +64,10 @@ export async function* ndjson(response: Response, signal?: AbortSignal): AsyncIt
 }
 
 export class OllamaService {
-  private pull?: AbortController
   private ggufPaths = new Map<string, string | null>()
+  hubCredential?: import('./localManagementIPC').ModelHubCredential
+  managed?: import('./managedModels').ManagedModels
+  managedStatus?: () => Promise<LocalStatus>
   mlx?: MLXInference
   constructor(private endpoint: () => string, private request: typeof fetch = providerFetch) {}
   private url(path: string): string {
@@ -80,6 +82,23 @@ export class OllamaService {
       if (path !== 'api/chat') throw new ChatError(`MLX model does not support ${path}.`)
       return this.mlx.call(body, signal)
     }
+    if (this.managed) {
+      if (path === 'api/tags') return Response.json({models:this.managed.list()})
+      if (path === 'api/chat' && model) {
+        const entry=await this.managed.resolve(model)
+        const request=body as {messages:unknown[];format?:unknown;options?:{temperature?:number;num_predict?:number}}
+        const config=this.managed.config(entry), lease=await this.managed.runtime.acquire(entry,config,signal)
+        try {
+          const result=await fetch(lease.url+'/v1/chat/completions',{method:'POST',redirect:'error',signal:signal ?? AbortSignal.timeout(timeout),headers:{Authorization:'Bearer '+lease.key,'Content-Type':'application/json'},body:JSON.stringify({model,messages:request.messages,temperature:request.options?.temperature ?? config.temperature,max_tokens:Math.min(request.options?.num_predict ?? config.maxOutputTokens,lease.context/2),...(request.format?{response_format:request.format==='json'?{type:'json_object'}:{type:'json_schema',json_schema:{name:'result',schema:request.format}}}:{})})})
+          if (!result.ok) throw new ChatError('The local runtime rejected the Academy request.')
+          const data=await result.json() as {choices:Array<{message:{content:string}}>}
+          return Response.json({message:data.choices[0].message,done:true})
+        } finally {lease.release()}
+      }
+      // Previously configured Academy embedding indexes retain their original
+      // optional backend. Managed chat never calls a legacy text endpoint.
+      if (path !== 'api/embed') throw new ChatError('This operation is unavailable for the selected local model.')
+    }
     const deadline = path === 'api/chat' && signal ? signal : AbortSignal.timeout(timeout)
     let response: Response
     try {
@@ -88,10 +107,10 @@ export class OllamaService {
       if (signal?.aborted) throw signal.reason
       if (path === 'api/chat') throw error // Preserve transport classification for the shared recovery controller.
       if (deadline.aborted) throw new ChatError('Ollama took too long to respond. Check the selected model and system memory.')
-      throw new ChatError('Cannot reach Ollama on this Mac. Start Ollama and check its endpoint in My Athena → Local AI setup.')
+      throw new ChatError('Cannot reach Ollama on this Mac. Start Ollama and check its endpoint in Settings → AI → Local AI.')
     }
     if (!response.ok) {
-      if (response.status === 404) throw new ChatError('The selected Ollama model is not installed. Choose an installed model in My Athena → Local AI setup.')
+      if (response.status === 404) throw new ChatError('The selected Ollama model is not installed. Choose an installed model in Settings → AI → Local AI.')
       if (response.status === 400) throw new ChatError('Ollama rejected this model or request. Check model capabilities and local settings.')
       if (response.status === 503 || response.status === 500) throw new ChatError('Ollama could not load the model. Check available memory and its server status.')
       throw new ChatError(`Ollama request failed (HTTP ${response.status}).`)
@@ -99,6 +118,7 @@ export class OllamaService {
     return response
   }
   async ggufPath(name: string): Promise<string | null> {
+    if (this.managed) return this.managed.record(name).path
     if (this.ggufPaths.has(name)) return this.ggufPaths.get(name) ?? null
     if (name.startsWith('mlx:')) { this.ggufPaths.set(name, null); return null }
     try {
@@ -114,12 +134,14 @@ export class OllamaService {
   }
   async modelDetails(name: string): Promise<LocalModel> {
     if (name.startsWith('mlx:')) { if (!this.mlx) throw new ChatError('Native MLX inference is unavailable.'); return this.mlx.metadata(name) }
+    if (this.managed) return this.managed.metadata(await this.managed.resolve(name))
     const response = await this.call('api/show', { model: localModelIdSchema.parse(name) }, undefined, 15_000)
     const result = await response.json() as { capabilities?: string[]; details?: { family?: string; quantization_level?: string }; model_info?: Record<string, unknown>; size?: number }
     const card = readModelCard(result.model_info ?? {})
     return { name, size: result.size ?? 0, capabilities: Array.isArray(result.capabilities) ? result.capabilities : [], family: result.details?.family, quantization: result.details?.quantization_level, ...card }
   }
   async status(): Promise<LocalStatus> {
+    if (this.managedStatus) return this.managedStatus()
     const hardware = { arch: os.arch(), totalMemoryBytes: os.totalmem(), freeMemoryBytes: os.freemem(),
       whisperInstalled: ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli', '/opt/homebrew/bin/whisper-cpp', '/usr/local/bin/whisper-cpp'].some(existsSync),
       macSpeechAvailable: process.platform === 'darwin' && existsSync('/usr/bin/say') && existsSync('/usr/bin/afconvert'),
@@ -134,23 +156,5 @@ export class OllamaService {
       }))
       return { connected: true, message: 'Ollama is available on this Mac.', models: [...models, ...(this.mlx?.list().map(m => this.mlx!.metadata(m.id)) ?? [])], mlxDiagnostics: this.mlx?.status(), ...hardware }
     } catch { const models = this.mlx?.list().map(m => this.mlx!.metadata(m.id)) ?? []; return { connected: models.length > 0, message: models.length ? 'Native MLX models available; Ollama is unavailable.' : 'Ollama is unavailable. Install or start Ollama, then try again.', models, mlxDiagnostics: this.mlx?.status(), ...hardware } }
-  }
-  async pullModel(name: string, progress: (value: LocalPullProgress) => void): Promise<void> {
-    if (this.pull) throw new ChatError('A model download is already in progress.')
-    const model = localModelIdSchema.parse(name), abort = new AbortController(); this.pull = abort
-    try {
-      const response = await this.call('api/pull', { model, stream: true }, abort.signal, 3_600_000)
-      for await (const event of ndjson(response, abort.signal)) {
-        if (typeof event.error === 'string') throw new ChatError('Ollama could not download this model. Check disk space and connectivity.')
-        progress({ model, status: String(event.status ?? 'Downloading'), completed: typeof event.completed === 'number' ? event.completed : undefined, total: typeof event.total === 'number' ? event.total : undefined })
-      }
-      progress({ model, status: 'Complete', done: true })
-    } finally { if (this.pull === abort) this.pull = undefined }
-  }
-  cancelPull(): void { this.pull?.abort() }
-  async deleteModel(name: string): Promise<void> {
-    if (name.startsWith('mlx:')) throw new ChatError('MLX adapters are preserved in Academy. Switch models using the model selector or Step 7 rollback.')
-    const response = await this.request(this.url('api/delete'), { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: localModelIdSchema.parse(name) }), signal: AbortSignal.timeout(15_000), redirect: 'error' })
-    if (!response.ok) throw new ChatError('Ollama could not remove this model.')
   }
 }

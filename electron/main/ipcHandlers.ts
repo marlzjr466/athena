@@ -20,8 +20,8 @@ import type { CopilotService } from './ai/copilotService'
 import type { AntigravityACPService, AntigravityGeneralWorkspace } from './ai/antigravityACP'
 import { antigravityCommandSchema } from '../../shared/antigravity'
 import { app, clipboard, dialog, ipcMain, net, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
-import { open as openMediaFile, stat, writeFile } from 'node:fs/promises'
-import { constants as fileFlags, existsSync, readFileSync } from 'node:fs'
+import { open as openMediaFile, writeFile } from 'node:fs/promises'
+import { constants as fileFlags } from 'node:fs'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { VROID_ACTION_IDS } from '../../shared/vroidActions'
@@ -43,10 +43,8 @@ import type { ApplicationDetectionController } from './applicationDetection/appl
 import { ChatError } from './ai/AIProvider'
 import type { OllamaService } from './ai/ollamaService'
 import { localModelIdSchema } from '../../shared/localAI'
-import { allocationNotice } from '../../shared/contextEngine'
-import { contextConfirmations, contextDecisionFor, latestPromptUsage, probeLocalContext } from './ai/contextEngineRuntime'
-import { localEngineReport } from './ai/engineSupportRuntime'
-import { isLlamaValidation, llamaLongGguf, llamaLongMetadata } from '../../shared/llamaLongContext'
+import { registerLocalManagement } from './ai/localManagementIPC'
+import { localRoute } from '../../shared/managedLocal'
 import { localVoicePreviewSchema, VOICE_PREVIEW_TEXT } from '../../shared/localVoice'
 import type { SpeechService } from './voice/speechService'
 import { emptyVoiceEngines } from '../../shared/localVoice'
@@ -432,7 +430,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if (command.action === 'turn-input') return athenaChat.chat.turnInput(command)
     if (['configure', 'configure-effort', 'project-permissions'].includes(command.action)) return { ok: false, message: 'This configuration is not available in Athena Chat.' }
     if (command.action === 'configure-model') {
-      if (!ollama) return { ok: false, message: 'Ollama is unavailable.' }
+      if (!ollama) return { ok: false, message: 'Local inference is unavailable.' }
       const model = localModelIdSchema.safeParse(command.model)
       if (!model.success) return { ok: false, message: 'Choose a valid installed local model.' }
       try {
@@ -632,7 +630,7 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       return { ...result, ownership }
     }
     if (event.sender.id !== controller.windows.control.webContents.id) throw new Error('Enable hands-free voice from Settings.')
-    if (controller.settings.localAI.speechEngine !== 'whisper-cli' || !controller.settings.localAI.speechModelPath) return { ok: false, message: 'Select a local Whisper model in My Athena → Local AI setup → Local voice before enabling always-listening.' }
+    if (controller.settings.localAI.speechEngine !== 'whisper-cli' || !controller.settings.localAI.speechModelPath) return { ok: false, message: 'Select a local Whisper model in Settings → AI → Local AI → Local voice before enabling always-listening.' }
     const preference = permissions.setPreference({ permission: 'microphone', enabled: true })
     if (!preference.ok) return { ok: false, message: preference.message }
     let permission = permissions.getPermissionStatus('microphone')
@@ -1082,51 +1080,8 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     return status
   })
   aiHandle(IPC.chatGPTUsage, () => shell.openExternal('https://chatgpt.com/settings/usage'))
-  aiHandle(IPC.localStatus, async () => {
-    const status = await ollama!.status()
-    const modelPath = controller.settings.localAI.speechModelPath
-    const model = modelPath ? await stat(modelPath).catch(() => null) : null
-    const selected = status.models.find((entry) => entry.name === controller.settings.localAI.model) ?? null
-    const engines = await localEngineReport(ollama!, selected, status.connected).catch(() => null)
-    let llamaValidation = null
-    try { const parsed = JSON.parse(readFileSync(join(app.getPath('userData'), 'llama-context-validation.json'), 'utf8')); llamaValidation = isLlamaValidation(parsed) ? parsed : null } catch { llamaValidation = null }
-    const models = existsSync(llamaLongGguf) && !status.models.some((entry) => entry.name === llamaLongMetadata().name) ? [...status.models, llamaLongMetadata()] : status.models
-    return { ...status, models, whisperModelAvailable: Boolean(model?.isFile()), contextAllocations: contextConfirmations(), lastPromptUsage: latestPromptUsage(), engineFindings: engines?.findings, longContextNote: engines?.note, llamaValidation }
-  })
-  aiHandle(IPC.localContextProbe, async (input) => {
-    if (!ollama) throw new ChatError('Local model management is unavailable.')
-    const { model, tokens } = z.object({ model: localModelIdSchema, tokens: z.number().int().min(2048).max(262144) }).strict().parse(input)
-    const details = await ollama.modelDetails(model)
-    const decision = contextDecisionFor(details, tokens, undefined)
-    const notice = allocationNotice(decision)
-    if (!notice.measureAllowed) return { ok: false, message: notice.measureReason }
-    const result = await probeLocalContext(ollama, model, tokens)
-    return { ok: result.ok, message: result.message }
-  })
-  aiHandle(IPC.localPull, async (input) => {
-    if (!ollama) throw new ChatError('Local model management is unavailable.')
-    const model = localModelIdSchema.parse(z.object({ model: localModelIdSchema }).strict().parse(input).model)
-    const confirmation = await dialog.showMessageBox(controller.windows.control, {
-      type: 'warning', title: 'Download local AI model?',
-      message: `Download ${model} with Ollama?`,
-      detail: 'This is a user-approved network download, even when Strict Offline Mode is on. Large models may use substantial disk space and may not fit this Mac’s memory. Athena will not send your conversations to the model registry.',
-      buttons: ['Cancel', 'Download'], defaultId: 0, cancelId: 0,
-    })
-    if (confirmation.response !== 1) return { ok: false, message: 'Download cancelled.' }
-    void ollama.pullModel(model, (progress) => { if (!controller.windows.control.isDestroyed()) controller.windows.control.webContents.send(IPC.localProgress, progress) })
-      .catch(() => { if (!controller.windows.control.isDestroyed()) controller.windows.control.webContents.send(IPC.localProgress, { model, status: 'Download failed or cancelled', done: true, error: 'Model download did not complete.' }) })
-    return { ok: true, message: `Downloading ${model}.` }
-  })
-  aiHandle(IPC.localCancelPull, () => { ollama?.cancelPull(); return { ok: true } })
-  aiHandle(IPC.localDelete, async (input) => {
-    if (!ollama) throw new ChatError('Local model management is unavailable.')
-    const { model } = z.object({ model: localModelIdSchema }).strict().parse(input)
-    if (controller.settings.localAI.model === model || controller.settings.localAI.visionModel === model) throw new ChatError('Select a different local model before removing this one.')
-    const result = await dialog.showMessageBox(controller.windows.control, { type: 'warning', title: 'Remove local model?', message: `Remove ${model} from Ollama?`, buttons: ['Cancel', 'Remove'], defaultId: 0, cancelId: 0 })
-    if (result.response !== 1) return { ok: false, message: 'Removal cancelled.' }
-    await ollama.deleteModel(model)
-    return { ok: true, message: `${model} removed.` }
-  })
+  if (ollama?.managed && ollama.managedStatus && ollama.hubCredential)
+    registerLocalManagement(aiHandle,controller.windows.control,ollama.managed,ollama.hubCredential,ollama.managedStatus)
   aiHandle(IPC.academyGet, () => academy?.snapshot() ?? { profiles: [], sources: [], evaluations: [] })
   aiHandle(IPC.academyTrainingGet, async () => {
     if (!academyTraining) return { runtime: { ready: false, metalAvailable: false, message: 'Training service is unavailable.' }, profiles: [], jobs: [], comparisons: [] }
@@ -1377,7 +1332,26 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       return { ok: true, snapshot: academy.snapshot(), ...(academyMessage ? { message: academyMessage } : {}) }
     } catch (error) { return { ok: false, snapshot: academy.snapshot(), message: error instanceof Error ? error.message : 'Academy operation failed.' } }
   })
+  const initializeLocal = async (newSession = false) => {
+    const session=chat.current?.()
+    if (!session || session.nativeCodex || session.messages.length || !ollama?.managed || !unifiedAccounts) return
+    const previousModel = session.config.model, previousRoute = session.config.accountRoute
+    const inheritedLocal = newSession && previousRoute?.provider === 'local'
+    if (!inheritedLocal && (previousRoute || previousModel)) return
+    if (!ollama.managed.list().some(m=>m.usable)) return
+    const catalog=await unifiedAccounts.list()
+    if (chat.current().id !== session.id || session.config.accountRoute !== previousRoute || session.config.model !== previousModel || session.messages.length) return
+    const subscriptions=['subscription','cursor','antigravity','copilot']
+    const connected=catalog.accounts.some(a=>a.enabled && a.state==='connected' && (subscriptions.includes(a.route.provider) || a.route.provider===controller.settings.aiMode))
+    if (connected) return
+    const valid=ollama.managed.list().filter(m=>m.usable && m.capabilities.includes('completion'))
+    const model=valid.find(m=>m.name===controller.settings.localAI.defaultModel) ?? valid.sort((a,b)=>a.size-b.size)[0]
+    if (model && model.name !== previousModel) chat.command({action:'select-account-model',id:session.id,route:localRoute,model:model.name})
+  }
   conversationHandle(IPC.chatGet, async () => {
+    await initializeLocal()
+    if (chat.current?.()?.config?.accountRoute?.provider === 'local') return chat.snapshot()
+
     await chat.refreshNativeHistory?.().catch(()=>{})
     const session = chat.current?.()
     if (session?.config?.accountRoute) return chat.snapshot()
@@ -1502,6 +1476,11 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
     if ((event.sender.id === controller.windows.panel.webContents.id || event.sender.id === controller.windows.floating.webContents.id) && !['draft', 'agent-approval'].includes(command.action)) return { ok: false, message: 'Open the full conversation for session management.' }
     if (command.action === 'turn-input') return chat.turnInput(command)
     if (command.action === 'select-account-model') {
+      const previous=chat.getSession(command.id)
+      if (command.route.provider !== 'local' && previous?.config.accountRoute?.provider === 'local' && previous.messages.length) {
+        const choice=await dialog.showMessageBox(controller.windows.control,{type:'question',message:'Use this conversation with the selected online account?',detail:'Future requests can send this local conversation and its authorized attachment context to that provider.',buttons:['Cancel','Use online account'],cancelId:0,defaultId:0})
+        if (choice.response!==1) return {ok:false,message:'Kept the local model.'}
+      }
       const catalog = await (unifiedAccounts?.listForProvider?.(command.route.provider) ?? unifiedAccounts?.list())
       const account = catalog?.accounts.find(item => item.route.provider === command.route.provider && item.route.accountId === command.route.accountId)
       if (!account) return { ok: false, message: 'This account is disconnected. Reconnect it in Settings → AI.' }
@@ -1587,7 +1566,9 @@ export function registerIPC(controller: AthenaController, ai: AIConfiguration, c
       }
       return result
     }
-    return chat.command(command, resolvedCommand)
+    const result=chat.command(command, resolvedCommand)
+    if (result.ok && command.action==='create') await initializeLocal(true)
+    return result
   }, true)
   conversationHandle(IPC.chatSend, async (input) => {
     const parsed = chatInputSchema.safeParse(input)

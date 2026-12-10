@@ -21,6 +21,7 @@ const routes: AccountRoute[] = [
   { provider: 'cloud', accountId: 'openai-api' },
   { provider: 'third-party', accountId: 'first-connection' },
   { provider: 'third-party', accountId: 'second-connection' },
+  { provider: 'local', accountId: 'athena-llama' },
 ]
 const prepared = { attachments: [], repositoryText: '', sources: [] }
 

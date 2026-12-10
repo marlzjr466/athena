@@ -56,7 +56,9 @@ function literalEdit(request: string): z.infer<typeof editDraftSchema> | undefin
   const match = new RegExp('\\b(?:to\\s+)?replace\\s+(?:the\\s+unique\\s+expression\\s+)?' + text + '\\s+with\\s+' + text + '(?=\\.\\s|[.!]?$)', 'i').exec(request)
   if (!match) return
   const take = (start: number) => match.slice(start, start + 3).find(v => v !== undefined) ?? match[start + 3].trim()
-  return { old_text: take(1), new_text: take(5) }
+  const replacement = take(5)
+  if (match[8] && /\b(?:and|then|but)\b/i.test(replacement)) return
+  return { old_text: take(1), new_text: replacement }
 }
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const raw = (read: any): string => String(read.content ?? '').replace(/^\d+: ?/gm, '')

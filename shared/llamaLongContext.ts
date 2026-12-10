@@ -1,7 +1,6 @@
 import type { LocalModel } from './localAI'
 
 export const llamaLongModelId = 'llama.cpp:qwen2.5-coder-3b'
-export const llamaLongGguf = '/Users/mariojrlangomez/.ollama/models/blobs/sha256-4a188102020e9c9530b687fd6400f775c45e90a0d7baafe65bd0a36963fbb7ba'
 
 export interface LlamaLevelResult {
   id: string

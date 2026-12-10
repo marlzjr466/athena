@@ -47,7 +47,7 @@ export interface ProjectTools {
   additionalCostUsd?(): number
 }
 export interface DeterministicActionResult { handled: boolean; success?: boolean; action?: string; text?: string }
-export interface PreparedContext { repositoryRef?: string; projectInstructions?: string; attachments: PreparedAttachment[]; repositoryText: string; sources: SourceReference[]; notice?: string; projectTools?: ProjectTools; resolveDeterministicAction?: (request: string, signal: AbortSignal) => Promise<DeterministicActionResult>; projectName?: string; authorizedProject?: boolean; realtimeInstructions?: string; webSources?: WebCitation[] }
+export interface PreparedContext { repositoryRef?: string; projectInstructions?: string; attachments: PreparedAttachment[]; repositoryText: string; sources: SourceReference[]; notice?: string; projectTools?: ProjectTools; resolveDeterministicAction?: (request: string, signal: AbortSignal) => Promise<DeterministicActionResult>; projectName?: string; authorizedProject?: boolean; realtimeInstructions?: string; webSources?: WebCitation[]; requestedPageRead?: boolean }
 
 export interface ModelRequestBudget { inputTokens: number; inputEstimated: boolean; contextWindow: number; maxOutputTokens: number; limitsVerified: boolean; outputLimitEnforced: boolean }
 /** One response, not cumulative task totals. Reasoning is a subset of outputTokens. */

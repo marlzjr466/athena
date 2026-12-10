@@ -5,6 +5,7 @@ import { lookup } from 'node:dns/promises'
 import { request as httpRequest, type RequestOptions as HttpRequestOptions } from 'node:http'
 import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https'
 import { isIP } from 'node:net'
+import { getCACertificates } from 'node:tls'
 import { z } from 'zod'
 import { apiKeySchema, modelIdSchema } from '../../../shared/ai'
 import type { WebCitation, WebAccessSettings } from '../../../shared/webAccess'
@@ -56,26 +57,69 @@ function privateAddress(address: string): boolean {
   return first < 0x2000 || first > 0x3fff || normalized.startsWith('2001:db8:')
 }
 
-async function resolvePublicHost(hostname: string, signal?: AbortSignal): Promise<{ address: string; family: 4 | 6 }> {
+const hostName = (hostname: string) => hostname.toLowerCase().replace(/^\[|\]$|\.$/g, '')
+function privateName(host: string): boolean {
+  return isIP(host) ? privateAddress(host) : !host.includes('.') || /\.(?:localhost|local|internal|intranet|corp|lan|home\.arpa)$/.test(host)
+}
+function corporateAddress(address: string): boolean {
+  const [first, second] = address.split('.').map(Number)
+  return isIP(address) === 4
+    ? first === 10 || first === 172 && second >= 16 && second <= 31 || first === 192 && second === 168
+    : /^f[cd][a-f\d]{2}:/i.test(address)
+}
+export function explicitPageUrls(text: string): string[] {
+  return [...new Set([...text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)].flatMap(([value]) => {
+    try {
+      const url = new URL(value.replace(/[),.;!?]+$/, ''))
+      url.hash = ''
+      return url.href.length <= 2048 ? [url.href] : []
+    } catch { return [] }
+  }))].slice(0, 4)
+}
+export function privateSearchTarget(query: string): boolean {
+  const urls = explicitPageUrls(query)
+  if (urls.length && /\b(?:jira|intranet|internal (?:site|url|link|ticket))\b/i.test(query)) return true
+  if (urls.some(value => {
+    const url = new URL(value)
+    return privateName(hostName(url.hostname)) || /\/browse\/[A-Z][A-Z0-9_]*-\d+\b/i.test(url.pathname)
+  })) return true
+  return (query.match(/\b(?:[a-z\d-]+\.)+[a-z\d-]+\b/gi) ?? []).some(host => privateName(hostName(host)))
+}
+export class InternalWebPageError extends ChatError {}
+
+async function resolvePageHost(hostname: string, signal?: AbortSignal, explicit = false): Promise<{ address: string; family: 4 | 6; internal: boolean }> {
+  hostname = hostName(hostname)
   signal?.throwIfAborted()
   const literalFamily = isIP(hostname)
-  if (literalFamily) {
-    if (privateAddress(hostname)) throw new ChatError('That page address is on a private or local network, so Athena will not access it.')
-    return { address: hostname, family: literalFamily as 4 | 6 }
-  }
-  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) throw new ChatError('That page address is local or private, so Athena will not access it.')
+  const internalName = privateName(hostname)
+  if (!explicit && internalName) throw new ChatError('That page address is on a private or local network, so Athena will not access it.')
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')) throw new ChatError('Loopback pages require Athena’s separately authorized project browser.')
   let addresses: Array<{ address: string; family: number }>
   try {
-    addresses = await new Promise((resolve, reject) => {
+    addresses = literalFamily ? [{address:hostname,family:literalFamily}] : await new Promise((resolve, reject) => {
       const abort = () => reject(new ChatError('Website lookup was cancelled or timed out.'))
       signal?.addEventListener('abort', abort, { once: true })
       void lookup(hostname, { all: true, verbatim: true }).then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort))
     })
   }
-  catch { throw new ChatError('Athena could not resolve that website address.') }
-  if (!addresses.length || addresses.some((entry) => privateAddress(entry.address))) throw new ChatError('That website resolves to a private or local network address, so Athena will not access it.')
+  catch {
+    signal?.throwIfAborted()
+    if (explicit && internalName) throw new InternalWebPageError('Athena could not resolve the internal site. Check the corporate network or VPN.')
+    throw new ChatError('Athena could not resolve that website address.')
+  }
+  const internal = internalName || addresses.some(entry => privateAddress(entry.address))
+  if (!addresses.length || internal && (!explicit || !addresses.every(entry => corporateAddress(entry.address)))) throw new ChatError('That address does not resolve to an allowed website. Local services and mixed public/private addresses are blocked.')
   const selected = addresses[0]
-  return { address: selected.address, family: selected.family as 4 | 6 }
+  return { address: selected.address, family: selected.family as 4 | 6, internal }
+}
+
+// Use the same DNS policy as an explicitly requested internal page read.
+export async function corporateBrowserPage(value: string, signal: AbortSignal) {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  if (url.protocol !== 'https:' || url.username || url.password ||
+      url.hostname === 'localhost' || url.hostname.endsWith('.localhost') || url.hostname.startsWith('127.') || url.hostname === '[::1]') return false
+  return (await resolvePageHost(url.hostname, signal, true)).internal
 }
 
 function decodeEntities(value: string): string {
@@ -171,11 +215,12 @@ export class WebSearchService {
   async hasKey(): Promise<boolean> { return Boolean(await this.credentials.read()) }
   async saveKey(key: string): Promise<void> { await this.credentials.write(braveKeySchema.parse(key)) }
   async removeKey(): Promise<void> { await this.credentials.remove() }
-  async search(query: string, count: number, timeoutMs: number, news = false, apiKeyOverride?: string, requestSignal?: AbortSignal): Promise<SearchResult[]> {
+  async search(query: string, count: number, timeoutMs: number, news = false, apiKeyOverride?: string, requestSignal?: AbortSignal, engine?: 'searxng'): Promise<SearchResult[]> {
     this.assertInternet()
     requestSignal = AbortSignal.any([this.network.signal, ...(requestSignal ? [requestSignal] : [])])
     const q = z.string().trim().min(1).max(500).parse(query)
-    if (this.configuration?.().webAccess.searchProvider === 'searxng' && !apiKeyOverride) {
+    if (privateSearchTarget(q)) throw new ChatError('Internal addresses cannot be sent to a public search engine. Request a direct page read.')
+    if (engine === 'searxng' || this.configuration?.().webAccess.searchProvider === 'searxng' && !apiKeyOverride) {
       if (!this.runtime) throw new SearchError('disconnected', 'Local SearXNG is unavailable. Retry Initialization in Tools & Web Access.')
       try {
         const parsed = z.object({ results: z.array(z.object({ title: z.string(), url: z.string(), content: z.string().optional(), publishedDate: z.string().nullable().optional() }).passthrough()), unresponsive_engines: z.array(z.array(z.unknown())).optional() }).safeParse(await this.runtime.search(q, news, timeoutMs, requestSignal))
@@ -189,7 +234,7 @@ export class WebSearchService {
         return response.results.flatMap(item => {
           try {
             const url = new URL(item.url)
-            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || seen.has(url.href) || url.hostname === 'localhost' || isIP(url.hostname) && privateAddress(url.hostname)) return []
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || seen.has(url.href) || (!url.hostname.includes('.') && !isIP(url.hostname)) || /(?:^|\.)(?:localhost|local|internal)$/.test(url.hostname) || isIP(url.hostname) && privateAddress(url.hostname)) return []
             seen.add(url.href)
             return [{ title: decodeEntities(item.title).slice(0, 300), url: url.href, snippet: decodeEntities(item.content ?? '').replace(/<[^>]+>/g, ' ').slice(0, 1600), source: hostDomain(url.href), retrievedAt, ...(item.publishedDate ? { publicationDate: item.publishedDate.slice(0, 100) } : {}) }]
           } catch { return [] }
@@ -233,41 +278,61 @@ export class WebSearchService {
     } finally { controller.abort() }
   }
 
-  async fetchPage(input: string, timeoutMs: number, maxCharacters = 12_000, signal?: AbortSignal, redirectCount = 0): Promise<ExtractedPage> {
+  async fetchPage(input: string, timeoutMs: number, maxCharacters = 12_000, signal?: AbortSignal, redirectCount = 0, explicitlyRequested = false): Promise<ExtractedPage> {
     this.assertInternet()
     signal = AbortSignal.any([this.network.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
     const url = z.string().url().max(2048).parse(input)
     let target: URL
     try { target = new URL(url) } catch { throw new ChatError('Enter a valid HTTP or HTTPS web address.') }
-    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || (target.port && target.port !== '80' && target.port !== '443')) throw new ChatError('Athena can open only public HTTP or HTTPS pages on standard ports.')
-    const address = await resolvePublicHost(target.hostname, signal)
+    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new ChatError('Use an HTTP or HTTPS page address without embedded credentials.')
+    const address = await resolvePageHost(target.hostname, signal, explicitlyRequested && redirectCount === 0)
+    if (address.internal ? target.protocol !== 'https:' : target.port && target.port !== '80' && target.port !== '443')
+      throw new ChatError(address.internal ? 'Internal page reading requires HTTPS.' : 'Public page reading requires a standard HTTP or HTTPS port.')
+    const hostname = hostName(target.hostname)
     const merged = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs)])
     const requestOptions = {
-      protocol: target.protocol, hostname: target.hostname, port: target.port || undefined,
+      protocol: target.protocol, hostname, port: target.port || undefined,
       path: `${target.pathname}${target.search}`, method: 'GET', agent: false,
       headers: { 'User-Agent': 'AthenaDesktop/1.0 (public page reader)', Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9', 'Accept-Encoding': 'identity' },
       lookup: ((hostname: string, options: { all?: boolean }, callback: (error: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void) => {
-        if (hostname.toLowerCase() !== target.hostname.toLowerCase()) { callback(Object.assign(new Error('Unexpected DNS lookup.'), { code: 'EINVAL' }), ''); return }
+        if (hostName(hostname) !== hostName(target.hostname)) { callback(Object.assign(new Error('Unexpected DNS lookup.'), { code: 'EINVAL' }), ''); return }
         if (options.all) callback(null, [address])
         else callback(null, address.address, address.family)
       }) as NonNullable<HttpsRequestOptions['lookup']> & NonNullable<HttpRequestOptions['lookup']>,
-      ...(target.protocol === 'https:' && !isIP(target.hostname) ? { servername: target.hostname } : {}),
+      ...(target.protocol === 'https:' && !isIP(hostname) ? { servername: hostname } : {}),
+      ...(address.internal ? { ca: [...getCACertificates('default'), ...getCACertificates('system')], rejectUnauthorized: true } : {}),
     }
     return new Promise<ExtractedPage>((resolve, reject) => {
       let settled = false
-      const fail = (error: unknown) => { if (settled) return; settled = true; reject(error instanceof ChatError ? error : merged.aborted ? new ChatError('The page request timed out or was cancelled.') : new ChatError('Athena could not retrieve that public web page.')) }
+      const fail = (error: unknown) => {
+        if (settled) return
+        settled = true
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
+        reject(error instanceof ChatError ? error : address.internal
+          ? new InternalWebPageError(/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ISSUER/.test(code)
+            ? 'The internal site’s TLS certificate could not be verified. Connect to the corporate network and use its trusted certificate configuration.'
+            : 'Athena could not reach the internal site. Check the corporate network, VPN, or proxy.')
+          : merged.aborted ? new ChatError('The page request timed out or was cancelled.') : new ChatError('Athena could not retrieve that public web page.'))
+      }
       const client = target.protocol === 'https:' ? httpsRequest(requestOptions, (response) => consume(response)) : httpRequest(requestOptions, (response) => consume(response))
       const consume = (response: import('node:http').IncomingMessage) => {
         const status = response.statusCode ?? 0
         if ([301, 302, 303, 307, 308].includes(status)) {
           const location = response.headers.location
           response.resume()
+          if (address.internal) { fail(new InternalWebPageError('The internal site redirected the request. Sign in and open the requested page in your authorized browser.')); return }
           if (!location || redirectCount >= 4) { fail(new ChatError('The page redirected too many times or omitted its destination.')); return }
           const next = new URL(location, target).toString()
           void this.fetchPage(next, timeoutMs, maxCharacters, signal, redirectCount + 1).then((result) => { if (!settled) { settled = true; resolve(result) } }, fail)
           return
         }
-        if (status < 200 || status >= 300) { response.resume(); fail(new ChatError(`The page returned HTTP ${status}.`)); return }
+        if (status < 200 || status >= 300) {
+          response.resume()
+          fail(address.internal && (status === 401 || status === 403)
+            ? new InternalWebPageError(`The internal site returned HTTP ${status}. Sign in or check your access in the browser.`)
+            : new ChatError(status === 401 ? 'This website requires authentication (HTTP 401).' : `The page returned HTTP ${status}.`))
+          return
+        }
         const contentType = response.headers['content-type']?.toLowerCase() ?? ''
         if (!/(?:text\/html|application\/xhtml\+xml|text\/plain)/.test(contentType)) { response.resume(); fail(new ChatError('That page does not provide readable HTML or plain text.')); return }
         const declared = Number(response.headers['content-length'] ?? 0)
@@ -385,6 +450,7 @@ export class WebSearchService {
     const parsedKey = apiKeySchema.safeParse(apiKey)
     const parsedModel = modelIdSchema.safeParse(model)
     if (!parsedQuery.success) throw new ChatError('The OpenAI search query is empty or too long. Narrow the search request and retry.')
+    if (privateSearchTarget(parsedQuery.data)) throw new ChatError('Internal addresses cannot be sent to a public search engine. Request a direct page read.')
     if (!parsedKey.success || !parsedModel.success) throw new ChatError('OpenAI web search needs a valid API configuration. Check Settings → AI → Tools & Web Access.')
     const controller = new AbortController()
     const responseTimeoutMs = Math.max(25_000, Math.min(90_000, timeoutMs))

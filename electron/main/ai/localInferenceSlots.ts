@@ -1,7 +1,7 @@
 import { ChatError } from './AIProvider'
 
-/** One active desktop Ollama chat turn across Athena Chat and the floating companion. */
-class LocalInferenceSlots {
+/** Abortable FIFO gate for shared local inference resources. */
+export class LocalInferenceSlots {
   private active = false
   private waiters: Array<{ grant(): void; cancel(): void }> = []
   acquire(signal: AbortSignal): Promise<() => void> {
