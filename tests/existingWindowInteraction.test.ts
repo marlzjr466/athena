@@ -256,6 +256,33 @@ describe('existing browser window routing',()=>{
     expect(nativePage).not.toHaveBeenCalled()
     expect(invoke.mock.calls.every(([,request])=>request.operation==='observe')).toBe(true)
   })
+  it.each([51,72])('rechecks project focus before input when process %i takes the foreground',async foreground=>{
+    const url='https://localhost:20443/form'
+    const state={...before,windows:[{...win,address:url}]}
+    const target={app:'chrome' as const,pid:8,window:win.id,tab:'tab1',url,allowed:()=>true}
+    const {api,invoke,nativePage,page}=setup(state,{athenaPid:51})
+    page.pageURL=url
+    let observations=0
+    invoke.mockImplementation(async(_app,request)=>{
+      if(request.operation==='activate'){
+        state.focused=true;state.foreground=state.pid;state.windows[0].focused=true
+        return {ok:true,message:'Verified'}
+      }
+      if(++observations===2){
+        state.focused=false;state.foreground=foreground;state.windows[0].focused=false
+      }
+      return state
+    })
+    const action=api.run({action:'click',label:'Run'},signal,'Test the form',target)
+    if(foreground===51){
+      await expect(action).resolves.toMatchObject({verified:true})
+      expect(invoke.mock.calls.filter(([,request])=>request.operation==='activate')).toHaveLength(1)
+    }else{
+      await expect(action).rejects.toThrow(/still selected but has lost focus/)
+      expect(nativePage).not.toHaveBeenCalled()
+      expect(invoke.mock.calls.every(([,request])=>request.operation==='observe')).toBe(true)
+    }
+  })
   it('keeps static page text and actionable names in native inspection while withholding field values',async()=>{
     const actual=[
       {role:'AXWebArea',label:'web area',enabled:true}, {role:'AXGroup',label:'group',enabled:true},

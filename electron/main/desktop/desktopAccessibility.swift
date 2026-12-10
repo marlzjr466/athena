@@ -219,7 +219,11 @@ struct SearchScope: Decodable {
     let capture:String?
 }
 struct GestureFrame:Decodable {let x:Double;let y:Double;let width:Double;let height:Double}
+struct ObservedPageControl: Decodable {
+    let window:String, tab:String, url:String, control:[String:String]
+}
 struct WindowGesture: Decodable {
+    let pageControl:ObservedPageControl?
     let operation:String?
     let scrollX:Int32?
     let scrollY:Int32?
@@ -317,6 +321,20 @@ func visualInput(_ bundle: String, _ data: String, _ preview:Bool) throws -> [St
     if gesture.to != nil {for point in path {try verify(point)}}
     if preview {return ["ok":true,"frame":rectData(rect),"point":["x":start.x,"y":start.y]]}
     try verify(start)
+    if let expected = gesture.pageControl {
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard gesture.operation == "click", let window = axElement(application,"AXFocusedWindow"),
+              String(CFHash(window)) == expected.window, let doc = pageDocument(window), documentURL(doc) == expected.url,
+              browserChrome(window).tabs.filter(selectedTab).map({String(CFHash($0))}) == [expected.tab],
+              let (element,receipt) = pageControlAtPoint(start,document:doc), receipt == expected.control else {
+            throw WindowTargetFailure(code:"window-target-changed",message:"The observed page control changed before input. Inspect the target again.")
+        }
+        try verify(start)
+        guard AXUIElementPerformAction(element,kAXPressAction as CFString) == .success else {
+            throw Failure(message:"The browser did not confirm the control press. Inspect its effect before retrying.")
+        }
+        return ["ok":true]
+    }
     if gesture.operation=="move" {
         guard CGWarpMouseCursorPosition(start) == .success else {throw Failure(message:"The pointer could not be moved.")}
         try post(.mouseMoved,start)
@@ -368,6 +386,15 @@ func pageDocument(_ window:AXUIElement) -> AXUIElement? {
             continue
         }
         if !["AXMenu","AXMenuBar","AXToolbar"].contains(role), let children=attribute(element,"AXChildren") as? [AXUIElement] {queue.append(contentsOf:children.prefix(256))}
+    }
+    if documents.count > 1 {
+        // Docked Chromium DevTools exposes a second top-level web area beside the
+        // inspected tab. Exclude only its built-in frontend, never another site.
+        documents.removeAll { document in
+            let raw=attribute(document,"AXURL")
+            let url=(raw as? URL) ?? URL(string:text(raw))
+            return url?.scheme=="devtools" && url?.host=="devtools" && url?.path.hasPrefix("/bundled/")==true
+        }
     }
     return documents.count==1 ? documents[0] : nil
 }
@@ -526,6 +553,37 @@ func browserChrome(_ win:AXUIElement,findAddress:Bool=true) -> (tabs:[AXUIElemen
     }
     return (tabs,address)
 }
+// Resolve the actual topmost accessible control, including occlusion by other windows.
+func pageControlAtPoint(_ point: CGPoint, document: AXUIElement) -> (AXUIElement,[String:String])? {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success else { return nil }
+    var node = hit, control: (AXUIElement,[String:String])?
+    for _ in 0..<30 {
+        guard let element = node else { return nil }
+        if CFEqual(element, document) { return control }
+        let role = text(attribute(element, "AXRole"))
+        if secure(element) || ["AXWebArea","AXDocument","AXHTMLContent","AXDialog","AXSheet"].contains(role) ||
+            attribute(element, "AXEnabled") as? Bool == false { return nil }
+        if ["AXButton","AXTab","AXRadioButton","AXCheckBox","AXPopUpButton","AXTextField","AXSearchField","AXComboBox","AXLink"].contains(role) {
+            guard control == nil else { return nil }
+            let name = pageTextRole(role) ? pageFieldLabel(element) : text(attribute(element,"AXTitle"))
+            let description = text(attribute(element,"AXDescription"))
+            let title = [name,description].filter { !$0.isEmpty }.joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !title.isEmpty, title.utf16.count <= 160 else { return nil }
+            var actions:CFArray?
+            guard AXUIElementCopyActionNames(element,&actions) == .success,
+                  (actions as? [String])?.contains(kAXPressAction as String) == true else { return nil }
+            var receipt = ["id":String(CFHash(element)),"role":role,"label":title]
+            if role == "AXLink" {
+                guard let href = documentURL(element), href.utf16.count <= 2048 else { return nil }
+                receipt["url"] = href
+            }
+            control = (element,receipt)
+        }
+        node = axElement(element,"AXParent")
+    }
+    return nil
+}
 struct WorkspaceRequest: Decodable {
     var operation:String
     var pid:Int32?
@@ -535,6 +593,7 @@ struct WorkspaceRequest: Decodable {
     var tab:String?
     var url:String?
     var query:String?
+    var pointInWindow:[String:Double]?
     var linkLabel:String?
     var tabs:Bool?
     var details:Bool?
@@ -1001,6 +1060,13 @@ func workspaceAction(_ bundle:String,_ data:String) throws -> [String:Any] {
                     if !windowTitle.isEmpty,windowTitle.utf16.count<=1024,
                        list.filter({text(attribute($0,"AXTitle"))==windowTitle}).count==1 {
                         item["uniqueWindowTitle"]=windowTitle
+                    }
+                    if let point=r.pointInWindow,let x=point["x"],let y=point["y"],
+                       (0..<1).contains(x),(0..<1).contains(y),r.url==address,isFront(w),matchesRequestedTab(),
+                       let frame=elementFrame(w),
+                       let control=pageControlAtPoint(CGPoint(x:frame.minX+x*frame.width,y:frame.minY+y*frame.height),document:doc),
+                       isFront(w),matchesRequestedTab(),documentURL(doc)==address {
+                        item["pointControl"]=control.1
                     }
                     if let name=r.linkLabel,r.url==address,matchesRequestedTab(),
                        let destination=linkDestination(doc,named:name),matchesRequestedTab(),documentURL(doc)==address {

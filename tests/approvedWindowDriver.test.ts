@@ -27,6 +27,20 @@ function fixture(codexWindowGrants?:Set<string>,scoped?:WindowDriverServices['sc
 }
 const click={type:'click',button:'left',x:110,y:60} as const
 describe('authorized window driver',()=>{
+  it('captures the pinned background tab without focusing it and withholds replacement pages',async()=>{
+    const pin={app:'chrome' as const,pid:40,window:'front',capture:'window:11:0',tab:'tab-1',url:'https://example.org/'}
+    const f=fixture(undefined,{authorize:vi.fn(),check:()=>true,snapshotTarget:pin})
+    f.state.focused=false
+    f.state.foreground=70
+    const driver=await f.open()
+    expect(await driver.capture(f.signal)).toBe('before')
+    await expect(driver.run(click,f.signal)).rejects.toThrow(/focused window changed/)
+    expect(f.point).not.toHaveBeenCalled()
+    expect(f.workspace.mock.calls.every(([,r])=>r.operation==='observe')).toBe(true)
+    f.state.windows[0].address+='other'
+    await expect(driver.capture(f.signal)).rejects.toThrow(/page changed/)
+    expect(f.captureWindow).toHaveBeenCalledTimes(1)
+  })
   it('reuses authorized snapshot and control scopes for pointer movement but reviews an unclassified click',async()=>{
     let active=true
     const authorize=vi.fn(async()=>{})
@@ -41,6 +55,35 @@ describe('authorized window driver',()=>{
     active=false
     await expect(driver.run({type:'move',x:110,y:60},f.signal)).rejects.toThrow(/not authorized/)
     expect(f.point).toHaveBeenCalledTimes(2)
+  })
+  it.each([
+    ['Filter products', 0], ['Delete product', 1], ['Sign out', 1],
+  ])('checks the observed control before reusing full-access chat consent for %s', async (label, prompts) => {
+    const f = fixture(undefined, {handsFreeChat:true,authorize:vi.fn(),check:()=>true})
+    Object.assign(f.state.windows[0], {pointControl:{id:'filter',role:'AXButton',label}})
+    const driver = await f.open()
+    await driver.capture(f.signal)
+    await driver.run(click, f.signal)
+    await driver.capture(f.signal)
+    await driver.run(click, f.signal)
+    expect(f.point).toHaveBeenCalledTimes(2)
+    expect(f.confirm).toHaveBeenCalledTimes(2 * Number(prompts))
+  })
+
+  it('withholds a previously recognized click if its target changes during verification', async () => {
+    const f = fixture(undefined, {handsFreeChat:true,authorize:vi.fn(),check:()=>true})
+    let hitTests = 0
+    f.workspace.mockImplementation(async (_app, request) => {
+      const state = structuredClone(f.state)
+      if ('pointInWindow' in request) Object.assign(state.windows[0], {
+        pointControl:{id:String(++hitTests),role:'AXButton',label:'Filter products'},
+      })
+      return state
+    })
+    const driver = await f.open()
+    await driver.capture(f.signal)
+    await expect(driver.run(click, f.signal)).rejects.toThrow(/control changed/)
+    expect(f.point).not.toHaveBeenCalled()
   })
   it('captures an updated title in the same native window and tab after input',async()=>{
     const f=fixture(),driver=await f.open()

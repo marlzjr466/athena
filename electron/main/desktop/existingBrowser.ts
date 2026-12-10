@@ -491,7 +491,9 @@ export class ExistingBrowser {
       if(result.ok)selectedProjectWindow(await s.context.observe(app,signal,target),{...target,url:dest.href})
       return {...result,verified:result.ok}
     }
-    const {pageURL,pageReference,...receipt}=await this.nativePageAction(command,app,pid,win,signal,background,target)
+    const {pageURL,pageReference,...receipt}=await this.nativePageAction(command,app,pid,win,signal,background,{
+      ...target, restoreFocus:input && !requestsBackgroundOnly(utterance)
+    })
     return receipt
   }
   async run(command:VoiceBrowserAction,signal:AbortSignal,utterance:string,project?:ProjectBrowserTab):Promise<Record<string,unknown>|undefined> {
@@ -684,8 +686,16 @@ export class ExistingBrowser {
     const inspect=async(kind:NativePageRequest['action']='inspect')=>{
       this.check(app,input,signal)
       checkPin()
-      const state=await service.context.observe(app,signal,project)
-      if(project)selectedProjectWindow(state,project)
+      let state=await service.context.observe(app,signal,project)
+      if(project){
+        const selected=selectedProjectWindow(state,project)
+        if(!pinned && (!state.focused || !selected.focused)){
+          if(!project.restoreFocus || !service.athenaPid || state.foreground!==service.athenaPid)
+            throw new ChatError('The authorized project tab is still selected but has lost focus. Focus it before continuing.')
+          state=await this.restoreAfterApproval(app,pid,selected,tab.id,input,signal,project)
+          selectedProjectWindow(state,project)
+        }
+      }
       if(state.pid!==pid || !state.windows.some(w=>w.id===win.id && (pinned ? w.captureId===pinned.capture && !w.hidden && !w.minimized : state.focused && w.focused) && w.tabs?.some(t=>t.selected && t.id===tab.id)))throw new ChatError('The authorized browser window or selected tab changed. Inspect the page again.')
       let view:NativePageResult
       try{view=await perform(app,pinned ? {action:'background-inspect',token:JSON.stringify(pinned)} : {action:kind},signal)}catch(error){

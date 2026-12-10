@@ -4,6 +4,7 @@ import { ChatError } from '../ai/AIProvider'
 
 export const windowStateSchema = z.object({
   id: z.string(), captureId: z.string().optional(), focused: z.boolean(), minimized: z.boolean(), hidden: z.boolean(), maximized: z.boolean().nullable(),
+  pointControl: z.object({id:z.string(),role:z.string(),label:z.string().max(160),url:z.string().max(2048).optional()}).optional(),
   bounds: desktopRectSchema.optional(), address:z.string().max(2048).optional(), documentTitle:z.string().max(512).optional(), uniqueWindowTitle:z.string().max(1024).optional(), linkDestination:z.string().max(4096).optional(), tabs: z.array(z.object({id:z.string(), title:z.string(), selected:z.boolean(), bounds:desktopRectSchema.optional()})).optional(),
 })
 export const workspaceStateSchema = z.object({
@@ -16,6 +17,7 @@ export class BrowserFocusRequired extends ChatError {}
 export interface WorkspaceRequest {
   operation:'observe'|'running'|'activate'|'current'|'new-tab'|'new-window'|'navigate'|'select'|'back'|'forward'|'close-tab'
   pid?:number; foregroundWindow?:string; window?:string; foreground?:number; tab?:string; query?:string; url?:string; tabs?:boolean; path?:string; details?:boolean
+  pointInWindow?:{x:number;y:number}
   linkLabel?:string
 }
 export type WorkspaceInvoke = (app:AppIdentifier, request:WorkspaceRequest, signal:AbortSignal)=>Promise<unknown>

@@ -77,7 +77,7 @@ export class MacOSScreenCapture implements ScreenCapturePlatform {
     try {
       timeout.throwIfAborted()
       const operation=gesture.operation ?? (gesture.to?'drag':'click')
-      const request={id:Number(id),width:image.width,height:image.height,from:gesture.from,to:gesture.to,path:gesture.path,operation,scrollX:gesture.scrollX,scrollY:gesture.scrollY,cancelFile}
+      const request={id:Number(id),width:image.width,height:image.height,from:gesture.from,to:gesture.to,path:gesture.path,operation,scrollX:gesture.scrollX,scrollY:gesture.scrollY,pageControl:gesture.pageControl,cancelFile}
       const perform=async(preview:boolean,expected?:import('../../../shared/desktopActions').DesktopRect)=>{
         const data={...request,expected,preview,overlay:this.feedback?.nativeWindowId()}
         if(this.platform==='win32'){
