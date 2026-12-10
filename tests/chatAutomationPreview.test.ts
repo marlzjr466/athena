@@ -61,6 +61,7 @@ it.each([
   'Use desktop automation to continue creating the mini-app, im already in the version. Check it in my chrome browser, i opened the app',
   'Use desktop automation to continue developing the mini-app from its current version. I already have it open in Chrome. Use that existing tab and show its live preview in this chat as you work.',
   'Please use browser automation to inspect my current tab.',
+  'Use background desktop automation to inspect the currently open Calculator window with target_window.',
   'Use the existing Chrome tab.\n1. Check the current version.',
 ])('routes an explicit existing-browser request to chat computer use: %s', text => {
   expect(requestsChatComputer(text,true)).toBe(true)
@@ -69,6 +70,29 @@ it.each([
 
 it('recognizes a project check in Chrome and leaves instructions about automation as text', () => {
   expect(requestsChatComputer('Test that workflow in Chrome.',true)).toBe(true)
-  for (const text of ['How can I use desktop automation to test my app?', 'Do not use desktop automation to test my app.', 'Document the phrase "use desktop automation" in the README.', 'Document this example: "Register it. Use desktop automation and live preview."', 'Register the release. Do not use desktop automation.'])
+  for (const text of ['How can I use desktop automation to test my app?', 'Do not use desktop automation to test my app.', 'Document the phrase "use desktop automation" in the README.', 'Document this example: "Register it. Use desktop automation and live preview."', 'Register the release. Do not use desktop automation.', 'Build first. Do not use background desktop automation.'])
     expect(requestsChatComputer(text,true)).toBe(false)
+})
+
+it.each([
+  ['Inspect the attached screenshot of my browser window.', false],
+  ['Check Keycloak accounts using the configuration and authorized backend APIs.', false],
+  ['Test the Android application on the connected device with ADB.', false],
+  ['Review the configuration for https://example.com.', false],
+  ['Visually test the web application.', true],
+  ['Check the rendered page on the running development server.', true],
+  ['Inspect the Calculator window.', true],
+  ['Click the next result.', true],
+  ['Build the application without using the browser.', false],
+])('routes the requested target for %s', (text,expected) => {
+  expect(requestsChatComputer(String(text),true,true)).toBe(expected)
+})
+
+it.each([
+  'Continue what you are working on first, then open Jira and review the ticket.',
+  "Check what's currently displayed on my screen.",
+  'Run the application and visually verify the changes.',
+  'Open Chrome and test the functionality.',
+])('recognizes a visual follow-up independently of the original coding request: %s', text => {
+  expect(requestsChatComputer(text,false)).toBe(true)
 })

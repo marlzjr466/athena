@@ -1,3 +1,5 @@
+import { MAX_ATTACHMENTS } from './attachments'
+export { attachmentSchema, MAX_ATTACHMENTS, type Attachment } from './attachments'
 import { z } from 'zod'
 import { questionAnswersSchema } from './codex'
 import { modelIdSchema } from './ai'
@@ -13,14 +15,13 @@ const conversationModelIdSchema = z.union([modelIdSchema, cursorModelIdSchema])
 export const conversationConfigSchema = z.object({ mediaMode: z.enum(['image','video']).nullable().optional(), mediaParentId: z.string().uuid().optional(), mediaOperation: z.enum(['edit-image','animate','edit-video','extend-video','gif']).optional(), provider: z.literal('OpenAI').default('OpenAI'), model: conversationModelIdSchema.nullable().default(null), accountRoute: accountRouteSchema.optional(), cursorModel: cursorModelIdSchema.nullable().optional(), cursorPendingModel: cursorModelIdSchema.optional(), cursorMode: cursorModeSchema.optional(), effort: effortSchema.default('auto'), thirdPartyEfforts: z.record(z.string().max(500), effortSchema).optional(), agentMode: agentModeSchema.optional(), fullAccessWorkspaceId: z.string().uuid().optional(), codexFullAccessConfirmed: z.literal(true).optional(), contextSettings: contextSettingsSchema.optional() })
 export type ConversationConfig = z.infer<typeof conversationConfigSchema>
 export const defaultConversationConfig = (): ConversationConfig => ({ provider: 'OpenAI', model: null, effort: 'auto' })
-export const attachmentSchema = z.object({ id: z.string().uuid(), name: z.string().max(255), mime: z.string().max(100), size: z.number().int().nonnegative(), kind: z.enum(['image', 'video', 'pdf', 'text']), characters: z.number().int().nonnegative().default(0), origin: z.enum(['file', 'paste']).optional() })
-export type Attachment = z.infer<typeof attachmentSchema>
 export const workspaceSchema = z.object({ id: z.string().uuid(), name: z.string().max(255), fingerprint: z.string().length(64).regex(/^[a-f0-9]+$/).optional() })
 export type WorkspaceReference = z.infer<typeof workspaceSchema>
 export interface ConversationSummary { id: string; title: string; updatedAt: number; createdAt: number; config: ConversationConfig; project?: WorkspaceReference; executionStatus?: 'running' | 'waiting-input' | 'queued' | 'recovering' | 'paused' | 'waiting-approval'; unreadCompletion?: 'complete' | 'failed'; pendingApprovalId?: string }
 export const sessionCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('cursor-mode'), id: z.string().uuid(), mode: cursorModeSchema }).strict(),
-  z.object({action:z.literal('turn-input'),id:z.string().uuid(),executionId:z.string().uuid(),inputId:z.string().uuid(),text:z.string().trim().min(1).max(12000),choicePrompt:z.string().max(48000).optional()}).strict(),
+  z.object({action:z.literal('turn-input'),id:z.string().uuid(),executionId:z.string().uuid(),inputId:z.string().uuid(),text:z.string().trim().min(1).max(12000),choicePrompt:z.string().max(48000).optional(),attachmentIds:z.array(z.string().uuid()).min(1).max(MAX_ATTACHMENTS).optional()}).strict(),
+  z.object({action:z.literal('restore-turn-input'),id:z.string().uuid(),inputId:z.string().uuid()}).strict(),
   z.object({action:z.literal('codex-answer'),id:z.string().uuid(),requestId:z.string().max(200),eventId:z.string().uuid(),answers:questionAnswersSchema}).strict(),
   z.object({ action: z.literal('cancel-subagent'), id: z.string().uuid(), subagentId: z.string().uuid().optional() }).strict(),
   z.object({ action: z.literal('configure-context'), id: z.string().uuid(), settings: contextSettingsSchema }).strict(),
@@ -97,4 +98,3 @@ export const MAX_TEXT_ATTACHMENT_CHARACTERS = 1_000_000
 export const MAX_DRAFT_LENGTH = MAX_TEXT_ATTACHMENT_CHARACTERS
 /** Pasting at or above this size creates a managed text attachment. */
 export const LONG_TEXT_PASTE_THRESHOLD = 12_000
-export const MAX_ATTACHMENTS = 25

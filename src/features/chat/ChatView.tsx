@@ -1,5 +1,6 @@
 import { ChatAutomationPreview } from './ChatAutomationPreview'
 import { useTurnInput } from './useTurnInput'
+import { clipboardFiles, importComposerFiles } from './composerFiles'
 import { ComposerActions } from './ComposerActions'
 import { mediaIntent } from '../../../shared/mediaGeneration'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
@@ -12,6 +13,7 @@ import { voiceControlIntent } from '../../../shared/voiceIntent'
 import { emptyAIStatus } from '../../../shared/ai'
 import type { UnifiedAccountCatalog } from '../../../shared/unifiedAccounts'
 import { ChatMessage } from './ChatMessage'
+import { conversationMessageRows } from './agentTimelinePresentation'
 import { ApplicationAutomationProgress } from './ApplicationAutomationProgress'
 import { clipboardHtmlToMarkdown } from './richPaste'
 import { ConversationSidebar } from './ConversationSidebar'
@@ -24,7 +26,7 @@ import { HeldPermissionPrompt } from '../../components/PermissionPrompt'
 import { conversationScrollKey } from './conversationScrollKey'
 import { PushToTalk } from '../voice/PushToTalk'
 import { useSpeechOutput } from '../voice/useSpeechOutput'
-import { LONG_TEXT_PASTE_THRESHOLD, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_DRAFT_LENGTH, type Attachment, type ContextCommand } from '../../../shared/conversations'
+import { LONG_TEXT_PASTE_THRESHOLD, MAX_ATTACHMENTS, MAX_DRAFT_LENGTH, type Attachment, type ContextCommand } from '../../../shared/conversations'
 import { inferPastedTextName } from '../../../shared/textAttachments'
 import { isAvailableOpenAIAPIGptModel } from '../../../shared/modelCatalog'
 import { BUILTIN_SLASH_COMMANDS, commandAtStart, filterSlashCommands, resolveSlashCommand, slashQuery, type SlashCommandCatalog, type SlashCommandDefinition } from '../../../shared/slashCommands'
@@ -222,17 +224,21 @@ export function ChatView() {
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
   }, [command])
+  const fileRequest = useRef(false)
   const contextRequest = async (request: ContextCommand) => {
+    if (fileRequest.current) return false
+    fileRequest.current = true
     setContextIssue(''); setUploading(true)
     try { const result = await desktop.chatContext(request); if (!result.ok) setContextIssue(result.message ?? 'Could not complete file request.'); return result.ok }
     catch { setContextIssue('Could not access the selected item. Try again.'); return false }
-    finally { setUploading(false) }
+    finally { fileRequest.current = false; setUploading(false) }
   }
   const createPastedTextAttachment = async (text: string): Promise<boolean> => {
     const sessionId = snapshot.sessionId
-    if (!sessionId) return false
+    if (!sessionId || fileRequest.current) return false
     if (snapshot.attachments?.length && snapshot.attachments.length >= MAX_ATTACHMENTS) { setContextIssue(`Attach up to ${MAX_ATTACHMENTS} files per message.`); return false }
     if (!text.trim()) { setContextIssue('The pasted text is empty.'); return false }
+    fileRequest.current = true
     setContextIssue(''); setUploading(true)
     try {
       const name = inferPastedTextName(text, snapshot.attachments?.map((attachment) => attachment.name) ?? [])
@@ -246,11 +252,13 @@ export function ChatView() {
   }
   const restoreTextAttachment = async (attachment: Attachment) => {
     const sessionId = snapshot.sessionId
-    if (!sessionId || uploading) return
+    if (!sessionId || fileRequest.current) return
+    fileRequest.current = true
     setContextIssue(''); setUploading(true)
     try {
       const result = await desktop.chatContext({ action: 'preview', sessionId, id: attachment.id })
       if (!result.ok || result.text === undefined) { setContextIssue(result.message ?? 'Could not load the pasted text.'); return }
+      if (sessionId !== sessionRef.current) return
       const combined = input ? `${input}\n\n${result.text}` : result.text
       if (combined.length > MAX_DRAFT_LENGTH) { setContextIssue('This attachment is larger than Athena’s editable draft limit. Keep it attached or split it into smaller sections.'); return }
       changeInput(combined, { start: combined.length, end: combined.length })
@@ -258,23 +266,17 @@ export function ChatView() {
       if (!removed.ok) { setContextIssue(removed.message ?? 'The text was restored, but the attachment could not be removed.') }
       requestAnimationFrame(() => composer.current?.focus())
     } catch { setContextIssue('Could not restore the pasted text to the composer.') }
-    finally { setUploading(false) }
+    finally { fileRequest.current = false; setUploading(false) }
   }
   const droppedFiles = async (files: File[]) => {
     const sessionId = snapshot.sessionId
     setDraggingFiles(false)
-    if (!sessionId || busy || uploading) return
-    setDraggingFiles(false); setContextIssue(''); setUploading(true)
-    try {
-      if (files.length + (snapshot.attachments?.length ?? 0) > MAX_ATTACHMENTS) throw new Error(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
-      for (let index = 0; index < files.length; index++) {
-        const file = files[index]
-        if (!file.size || file.size > MAX_ATTACHMENT_BYTES) throw new Error('Each file must be non-empty and no larger than 20 MB.')
-        const result = await desktop.chatContext({ action: 'import', sessionId, name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })
-        if (!result.ok) throw new Error(result.message ?? 'File could not be attached.')
-      }
-    } catch (error) { setContextIssue(error instanceof Error ? error.message : 'Could not attach files.') }
-    finally { setUploading(false) }
+    if (!sessionId || !files.length || fileRequest.current) return
+    fileRequest.current = true
+    setContextIssue(''); setUploading(true)
+    try { await importComposerFiles(desktop.chatContext, sessionId, files, snapshot.attachments?.length ?? 0) }
+    catch (error) { if (sessionId === sessionRef.current) setContextIssue(error instanceof Error ? error.message : 'Could not attach files.') }
+    finally { fileRequest.current = false; setUploading(false) }
   }
   useEffect(() => {
     const disconnect = connectChat()
@@ -397,10 +399,12 @@ export function ChatView() {
   const midTurn = useTurnInput(desktop.chatSession)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
+    if (fileRequest.current) return
     if (busy) {
       const sessionId = snapshot.sessionId
-      if (!input.trim() || pending || uploading || voiceActive) return
-      const result = await midTurn.submit(sessionId, snapshot.messages.at(-1), input)
+      if ((!input.trim() && !hasAttachments) || pending || uploading || voiceActive) return
+      if (input.length > MAX_MESSAGE_LENGTH) { setSlashNotice('The follow-up is too long. Attach the text as a file or shorten your message.'); return }
+      const result = await midTurn.submit(sessionId, snapshot.messages.findLast(message => message.status === 'streaming'), input, snapshot.attachments?.map(file => file.id))
       if (sessionId !== sessionRef.current) return
       if (result.ok && composer.current?.value === input) changeInput('')
       else if (result.message) setSlashNotice(result.message)
@@ -497,7 +501,8 @@ export function ChatView() {
       else if (composer.current?.value === combined) changeInput(combined)
     })
   }
-  const last = snapshot.messages.at(-1)
+  const rows = conversationMessageRows(snapshot.messages)
+  const last = rows.at(-1)?.message
   return <div className={`conversation-workbench ${sidebar ? 'with-sidebar' : ''}`}><section className={`ai-chat ${draggingFiles ? 'files-over' : ''}`} aria-label="Athena conversation" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDraggingFiles(true) } }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDraggingFiles(false) }} onDrop={(event) => { event.preventDefault(); void droppedFiles([...event.dataTransfer.files]) }}>
     <div className="chat-toolbar">
       {!!snapshot.workspaces?.length && <div className="chat-workspace-strip">
@@ -526,11 +531,22 @@ export function ChatView() {
     }} onScroll={() => { if (!autoScrolling.current) updateFollowFromPosition() }}>
       {snapshot.hasMore && <button className="chat-action chat-load-more" onClick={() => { follow.current = false; void command({ action: 'more', id: snapshot.sessionId! }) }}>Load earlier messages</button>}
       {!snapshot.messages.length && !snapshot.voiceSearchPreview && <div className="chat-empty"><div className="chat-empty-symbol"><Sparkles size={28} /></div><span className="chat-empty-eyebrow">A LITTLE CLARITY. A LITTLE POSSIBILITY.</span><h1>What’s on your mind?</h1><p>A question, an idea, a little help with your code.<br />Let’s work through it together.</p><div className="chat-starters">{[{ icon: Code2, title: 'Work through code', text: 'Help me understand a piece of code.' }, { icon: Lightbulb, title: 'Explore an idea', text: 'Help me brainstorm an idea.' }].map(({ icon: Icon, title, text }) => <button key={title} disabled={loading || !available || !isDesktop} onClick={() => { changeInput(text); composer.current?.focus() }}><Icon size={18} /><span>{title}</span><ArrowUp size={14} /></button>)}</div></div>}
-      {snapshot.messages.filter(message => !message.queuedFrom || !snapshot.messages.some(parent => parent.id === message.queuedFrom)).map((message) => <ChatMessage key={message.id} message={message} sessionId={snapshot.sessionId} workspaceRoot={activityWorkspaceRoot} speaking={speechStatus.phase === 'playing' && speechStatus.messageId === message.id} onSpeak={() => { if (snapshot.sessionId) void speakMessage(snapshot.sessionId, message.id) }} onStopSpeaking={stopSpeaking} canRetry={message.id === last?.id} retryDisabled={busy || pending || !available} onRetry={() => void retry()} onAnswerChoice={message.id === last?.id && message.role === 'assistant' ? async (answer) => {
+      {rows.map(({ message, mediaMessages }) => <ChatMessage key={message.id} message={message} mediaMessages={mediaMessages} sessionId={snapshot.sessionId} workspaceRoot={activityWorkspaceRoot} speaking={speechStatus.phase === 'playing' && speechStatus.messageId === message.id} onSpeak={() => { if (snapshot.sessionId) void speakMessage(snapshot.sessionId, message.id) }} onStopSpeaking={stopSpeaking} canRetry={message.id === last?.id} retryDisabled={busy || pending || !available} onRetry={() => void retry()} onAnswerChoice={message.id === last?.id && message.role === 'assistant' ? async (answer) => {
         if (busy || pending || uploading || !available || voiceActive) return false
         follow.current = true
         return send(answer)
-      } : undefined} choiceDisabled={busy || pending || uploading || !available || voiceActive} onEdit={(text) => {
+      } : undefined} choiceDisabled={busy || pending || uploading || !available || voiceActive} restoreInput={async inputId => {
+        const id = snapshot.sessionId
+        if (!id || fileRequest.current) return
+        clearTimeout(draftTimer.current)
+        const draft = unsavedDraft.current
+        if (draft?.id === id) {
+          const saved = await desktop.chatSession({action:'draft',...draft})
+          if (!saved.ok || unsavedDraft.current !== draft) return
+          unsavedDraft.current = undefined
+        }
+        await command({action:'restore-turn-input',id,inputId})
+      }} onEdit={(text) => {
         const resolution = resolveSlashCommand(text, slashCatalog.commands)
         if (resolution?.status === 'unknown') { setSlashNotice(`${resolution.parsed.name} is not registered in this conversation.`); return Promise.resolve(false) }
         if (resolution?.status === 'ambiguous') { setSlashNotice(`Choose which ${resolution.parsed.name} definition to use from the composer.`); return Promise.resolve(false) }
@@ -555,6 +571,8 @@ export function ChatView() {
       {slashNotice && <p className="chat-message-note chat-slash-notice" role="status">{slashNotice}</p>}
       <div className="chat-command-input" role="combobox" aria-label="Slash command suggestions" aria-haspopup="listbox" aria-expanded={slashOpen && !selectedSlash} aria-controls={slashOpen && !selectedSlash ? 'athena-slash-list' : undefined} aria-activedescendant={slashOpen && !selectedSlash && suggestions.length ? `athena-slash-option-${Math.min(slashIndex, suggestions.length - 1)}` : undefined}>{selectedSlash && <span className="chat-command-chip" title={selectedSlash.source}>{selectedSlash.name}</span>}
       <textarea ref={composer} aria-label="Message Athena" aria-autocomplete="list" placeholder={mediaMode ? `Describe the ${mediaMode} you want to create...` : selectedSlash ? 'Add arguments…' : 'Ask Athena...'} rows={1} maxLength={MAX_DRAFT_LENGTH} value={selectedSlash ? (commandAtStart(input)?.arguments ?? input) : input} disabled={loading || !isDesktop} onFocus={(event) => { const query = selectedSlash ? null : slashQuery(input, event.currentTarget.selectionStart); if (query) { setSlashText(query); setSlashIndex(0); setSlashOpen(true); void refreshSlash() } }} onPaste={(event) => {
+        const files = clipboardFiles(event.clipboardData)
+        if (files.length) { event.preventDefault(); void droppedFiles(files); return }
         const plain = event.clipboardData.getData('text/plain')
         const formatted = clipboardHtmlToMarkdown(event.clipboardData.getData('text/html'))
         const pasted = plain || formatted
@@ -615,14 +633,14 @@ export function ChatView() {
         if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} /></div>
       <div className="chat-composer-toolbar"><div className="chat-composer-tools"><ComposerActions key={snapshot.sessionId} disabled={!snapshot.sessionId || !isDesktop} actions={[
-        {label:'Add photos and files',icon:<Paperclip size={16}/>,disabled:busy || voiceActive || uploading,run:() => void contextRequest({ action: 'pick-files', sessionId: snapshot.sessionId! })},
+        {label:'Add photos and files',icon:<Paperclip size={16}/>,disabled:voiceActive || uploading,run:() => void contextRequest({ action: 'pick-files', sessionId: snapshot.sessionId! })},
         {label:'Attach project folder',icon:<FolderOpen size={16}/>,disabled:busy || voiceActive || uploading,run:() => void contextRequest({ action: 'connect', sessionId: snapshot.sessionId! }).then(ok => { if(ok) setProjectBrowser(true) })},
         {label:voiceActive ? 'Finish voice message' : 'Voice input',icon:<Mic size={16}/>,disabled:busy || pending || uploading || loading || !available,run:() => setVoiceActivation(v => v+1)},
         {label:'Create image',icon:<ImagePlus size={16}/>,selected:mediaMode==='image',disabled:busy || pending,run:() => void setMediaMode('image')},
         {label:'Create video',icon:<Film size={16}/>,selected:mediaMode==='video',disabled:busy || pending,run:() => void setMediaMode('video')},
       ]}/><PushToTalk hideIdleTrigger activation={voiceActivation} sessionId={snapshot.sessionId} toggle disabled={busy || pending || uploading || loading || !available || !isDesktop} onActive={setVoiceActive} onTranscript={(text, id) => {
         receiveTranscript(text, id)
-      }} /></div><ConversationControls config={config} catalog={catalog} />{speechStatus.phase !== 'idle' && <button type="button" className="chat-action" aria-label="Stop speaking" title="Stop speaking" onClick={stopSpeaking}><VolumeX size={14} /></button>}{busy && input.trim() && <button className="chat-send" type="submit" aria-label="Send follow-up" title="Send follow-up" disabled={midTurn.sending || pending || uploading || voiceActive}><ArrowUp size={19}/></button>}{busy ? <button type="button" className="chat-send" aria-label="Stop generation" title="Stop generation" disabled={pending} onClick={() => void stop()}><Square size={16} fill="currentColor" /></button> : <button className="chat-send" type="submit" aria-label="Send message" title={hasAttachments && !input.trim() ? 'Send attached content' : 'Send message'} disabled={voiceActive || pending || uploading || loading || !available || (!input.trim() && !hasAttachments)}><ArrowUp size={19} /></button>}</div>
+      }} /></div><ConversationControls config={config} catalog={catalog} />{speechStatus.phase !== 'idle' && <button type="button" className="chat-action" aria-label="Stop speaking" title="Stop speaking" onClick={stopSpeaking}><VolumeX size={14} /></button>}{busy && (input.trim() || hasAttachments) && <button className="chat-send" type="submit" aria-label="Send follow-up" title="Send follow-up" disabled={midTurn.sending || pending || uploading || voiceActive}><ArrowUp size={19}/></button>}{busy ? <button type="button" className="chat-send" aria-label="Stop generation" title="Stop generation" disabled={pending} onClick={() => void stop()}><Square size={16} fill="currentColor" /></button> : <button className="chat-send" type="submit" aria-label="Send message" title={hasAttachments && !input.trim() ? 'Send attached content' : 'Send message'} disabled={voiceActive || pending || uploading || loading || !available || (!input.trim() && !hasAttachments)}><ArrowUp size={19} /></button>}</div>
     </form></div>
     <p className="chat-privacy-note">AI can make mistakes · History saved on this Mac · Requests use the account selected with this conversation’s model</p>
   </section>{sidebar && <ConversationSidebar />}</div>

@@ -13,6 +13,10 @@ import type { ContinuationController } from './continuationController'
 export interface PreparedAttachment { id: string; name: string; kind: 'image' | 'pdf' | 'text'; data: string; localImagePath?: string; byteSize?: number }
 export interface ProjectToolDefinition { name: string; description: string; parameters: Record<string, unknown> }
 export interface ProjectTools {
+  /** An idle chat tool catalog can bind the first acknowledged visual follow-up. */
+  chatOperationBudget?: boolean
+  verifyContinuationTarget?(signal:AbortSignal):Promise<void>
+  adoptComputerRequest?(text: string): void
   bindComputerTurn?(binding: import('./codexCua').CuaBinding, pluginDisabled: boolean): void
   prepareComputerTurn?(binding: import('./codexCua').CuaBinding, signal:AbortSignal): Promise<string | undefined>
   executionTrackedByHost?: boolean
@@ -78,7 +82,7 @@ export interface StreamOptions {
     status?(message: string): void
     recoverText?(previousUserText: string, response: string): void
   }
-  nativeCodex?: { computerTools?: ProjectTools; conversationHandoff?: Array<{ role: 'user' | 'assistant'; text: string }>; voiceOnly?: boolean; voiceTiming?(stage:string):void; voiceContext?:string; hasActivity?(id:string):boolean; historySynchronized?():void; fullAccessConfirmed?: boolean; policyStatus?(status: import('../../../shared/codex').CodexAccessStatus): void; state?: import('../../../shared/codex').NativeCodexThread; questionResolved?(threadId: string, requestId: string): void; ready?(steer: (text:string,id:string)=>Promise<void>):void; finalText?(text:string, orderedItems?: import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]):void; cwd: string; writableRoots: string[]; persist(state: import('../../../shared/codex').NativeCodexThread): void; requestUserInput(request: import('../../../shared/codex').NativeCodexQuestion, signal: AbortSignal): Promise<Record<string, { answers: string[] }>> }
+  nativeCodex?: { computerRoute?(reason:string):void; computerUnavailable?: string; computerTools?: ProjectTools; conversationHandoff?: Array<{ role: 'user' | 'assistant'; text: string }>; voiceOnly?: boolean; voiceTiming?(stage:string):void; voiceContext?:string; hasActivity?(id:string):boolean; historySynchronized?():void; fullAccessConfirmed?: boolean; policyStatus?(status: import('../../../shared/codex').CodexAccessStatus): void; state?: import('../../../shared/codex').NativeCodexThread; questionResolved?(threadId: string, requestId: string): void; ready?(steer: (text:string,id:string,computerRequest?:boolean)=>Promise<void>, canAdoptComputer?:boolean):void; finalText?(text:string, orderedItems?: import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]):void; cwd: string; writableRoots: string[]; persist(state: import('../../../shared/codex').NativeCodexThread): void; requestUserInput(request: import('../../../shared/codex').NativeCodexQuestion, signal: AbortSignal): Promise<Record<string, { answers: string[] }>> }
 
   structuredOutput?:Record<string,unknown>
   reliabilityIdentity?: { provider: string; model: string }

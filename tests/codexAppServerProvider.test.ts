@@ -17,6 +17,7 @@ function fixture(state?:NativeCodexThread){
   const listeners=new Set<(e:RpcReply)=>void>(),requests=new Set<(e:RpcReply)=>void>()
   const emit=(e:RpcReply)=>listeners.forEach(l=>l(e))
   const rpc={isClosed:false,request:vi.fn(async(method:string,_params:unknown):Promise<unknown>=>{
+    if(method==='mcpServerStatus/list')return {data:[]}
     if(method==='thread/read')return {thread:{status:{type:'idle'}}}
     if(method==='thread/start'||method==='thread/resume')return {thread:{id:'thread-1',status:{type:'idle'}},model:'gpt-6-astra',reasoningEffort:'high',modelProvider:'openai',cwd:'/fixture',sandbox:nativeCodexPolicy(options.permissionMode ?? 'ask',['/fixture']).sandboxPolicy,approvalPolicy:nativeCodexPolicy(options.permissionMode ?? 'ask',[]).approvalPolicy,instructionSources:['/fixture/AGENTS.md']}
     if(method==='turn/start'){setTimeout(()=>{emit({method:'item/agentMessage/delta',params:{threadId:'thread-1',turnId:'turn-1',itemId:'msg',delta:'Done'}});emit({method:'turn/completed',params:{threadId:'thread-1',turn:{id:'turn-1',status:'completed'}}})},150);return {turn:{id:'turn-1'}}}
@@ -34,6 +35,13 @@ function fixture(state?:NativeCodexThread){
   return {provider,options,collect,emit,rpc,service,connection,persist,requests,abort,requestUserInput}
 }
 describe('native Codex execution ownership',()=>{
+  it('isolates a coding-only turn without persisting a new computer-use denial', async () => {
+    const f=fixture()
+    await f.collect()
+    expect(f.rpc.request).toHaveBeenCalledWith('mcpServerStatus/list',expect.objectContaining({serverName:'cua_repl'}))
+    const start=f.rpc.request.mock.calls.find(([name])=>name==='turn/start')!
+    expect(start[1]).not.toHaveProperty('disabledPluginIds')
+  })
   it('publishes one image artifact for a completed native image and reports missing bytes honestly', async () => {
     const f = fixture()
     const image = { type: 'imageGeneration', id: 'image', status: 'completed', failure: null, revisedPrompt: null, generationId: null,
@@ -303,7 +311,7 @@ describe('native Codex execution ownership',()=>{
     const status=vi.fn();f.options.nativeCodex!.policyStatus=status
     f.rpc.request.mockResolvedValueOnce({thread:{id:'thread-1'},model:'gpt-6-astra',modelProvider:'openai',cwd:'/fixture',sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:'on-request'})
     await expect(f.collect()).rejects.toThrow('returned {"type":"readOnly"')
-    expect(f.rpc.request.mock.calls.map(c=>c[0])).toEqual(['thread/start'])
+    expect(f.rpc.request.mock.calls.map(c=>c[0])).toEqual(['thread/start','mcpServerStatus/list'])
     expect(status.mock.calls.at(-1)?.[0]).toMatchObject({status:'rejected',sandbox:'{"type":"readOnly","networkAccess":false}'})
   })
   it('surfaces native policy rejection without fallback or retries',async()=>{
@@ -358,7 +366,9 @@ describe('native Codex execution ownership',()=>{
     expect(activity).toMatchObject({ label: command, commandActions: ['read', 'search', 'unknown'], fullOutput: 'fixture' })
   })
   it('correlates duplicate context compaction notifications in either event order', async () => {
-    const f = fixture(), run = f.collect()
+    const f = fixture(), invalidate = vi.fn()
+    f.options.nativeCodex!.computerTools={chatOperationBudget:true, definitions:[],assertAccess:vi.fn(),execute:vi.fn(),invalidate}
+    const run = f.collect()
     await vi.waitFor(() => expect(f.persist.mock.calls.some(([state]) => state.turnId === 'turn-1')).toBe(true))
     const params = { threadId: 'thread-1', turnId: 'turn-1' }
     f.emit({ method: 'thread/compacted', params })
@@ -369,6 +379,7 @@ describe('native Codex execution ownership',()=>{
     const records = (await run).flatMap(chunk => chunk.type === 'activity' && chunk.tool === 'codex.contextCompaction' ? [chunk.id] : [])
     expect(records).toHaveLength(4)
     expect(new Set(records).size).toBe(2)
+    expect(invalidate).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -393,6 +404,38 @@ describe('native computer tool requests',()=>{
     for(const id of [1,2])expect(f.rpc.respond).toHaveBeenCalledWith(id,{success:true,contentItems:[{type:'inputText',text:'observed'},{type:'inputImage',imageUrl:'data:image/png;base64,AA=='}]})
     for(const id of [3,4,5])expect(f.rpc.respond).toHaveBeenCalledWith(id,expect.objectContaining({success:false}))
     expect(f.rpc.respond).not.toHaveBeenCalledWith(6,expect.anything())
+  })
+  it('retains a scoped denial in operation diagnostics without retaining the target URL',()=>{
+    const activity=nativeItemActivity({type:'dynamicToolCall',id:'calc',tool:'calculate_in_window',namespace:null,
+      arguments:{},status:'failed',success:false,durationMs:42,
+      contentItems:[{type:'inputText',text:'Permission denied for https://internal.example/ticket.'}]},true)
+    expect(activity).toMatchObject({status:'error',summary:'Permission denied for [address]'})
+  })
+  it('binds a steered visual instruction only after acknowledgment and keeps desktop input in its parent',async()=>{
+    const f=fixture(), adopt=vi.fn(), execute=vi.fn(async()=>'{"ok":true}')
+    const ready=vi.fn()
+    f.options.nativeCodex!.ready=ready
+    f.options.nativeCodex!.computerTools={definitions,assertAccess:vi.fn(),execute,adoptComputerRequest:adopt}
+    let deliver!:()=>void
+    const ack=new Promise<void>(resolve=>{deliver=resolve})
+    const rpc=f.rpc.request.getMockImplementation()!
+    f.rpc.request.mockImplementation((method,params)=>method==='turn/steer'?ack:rpc(method,params))
+    const run=f.collect()
+    await vi.waitFor(()=>expect(ready).toHaveBeenCalled())
+    const [steer,canAdopt]=ready.mock.calls[0]
+    expect(canAdopt).toBe(true)
+    const pending=steer('Inspect my current window','followup',true)
+    f.emit({method:'thread/started',params:{thread:{id:'child',parentThreadId:'thread-1'}}})
+    f.requests.forEach(listener=>{
+      listener({id:77,method:'item/tool/call',params:{...call,threadId:'child'}})
+      listener({id:78,method:'item/tool/call',params:call})
+    })
+    expect(adopt).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+    deliver();await pending;await run
+    expect(adopt).toHaveBeenCalledExactlyOnceWith('Inspect my current window')
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(f.rpc.respond).toHaveBeenCalledWith(77,expect.objectContaining({success:false,contentItems:[{type:'inputText',text:expect.stringContaining('parent thread')}]}))
   })
   it('cancels an in-flight tool when the transport closes and refuses to replay it',async()=>{
     const f=fixture(), abort=vi.fn()

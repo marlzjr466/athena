@@ -3,6 +3,7 @@ import JSZip from 'jszip'
 import type { ProjectTools } from './AIProvider'
 import { ChatError } from './AIProvider'
 import type { ArtifactService } from './artifactService'
+import type { GeneratedArtifact } from '../../../shared/chat'
 
 const inputSchema = z.object({
   name: z.string().trim().min(1).max(255),
@@ -43,7 +44,7 @@ async function structuredPackage(mimeType: string, content: string): Promise<Uin
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
 
-export function createArtifactTools(service: ArtifactService, active: () => boolean, beforeAction?: (name: string, input: unknown, signal: AbortSignal) => Promise<void>): ProjectTools {
+export function createArtifactTools(service: ArtifactService, active: () => boolean, beforeAction?: (name: string, input: unknown, signal: AbortSignal) => Promise<void>, onArtifact?: (artifact: GeneratedArtifact) => void): ProjectTools {
   const { $schema: _schema, ...parameters } = z.toJSONSchema(inputSchema)
   return {
     definitions: [{ name: 'create_artifact', description: 'Create a real local downloadable text, code, SVG, PDF, DOCX, XLSX or ZIP artifact. Do not claim a file was created unless this tool returns success. Use the media generation tool for rendered images and videos when configured.', parameters }],
@@ -57,6 +58,7 @@ export function createArtifactTools(service: ArtifactService, active: () => bool
       await beforeAction?.(name, parsed.data, signal); if (!active()) throw new ChatError('The conversation changed. Artifact creation stopped.'); signal.throwIfAborted()
       const bytes = parsed.data.mimeType === pdfMime ? pdf(parsed.data.content) : [docxMime, xlsxMime, zipMime].includes(parsed.data.mimeType) ? await structuredPackage(parsed.data.mimeType, parsed.data.content) : new TextEncoder().encode(parsed.data.content)
       const artifact = await service.store(parsed.data.name, parsed.data.mimeType, bytes)
+      if (onArtifact && !signal.aborted && active()) onArtifact(artifact)
       return JSON.stringify({ artifact, savedLocally: true, downloadAction: 'Use the Download button shown with this response.' })
     },
   }

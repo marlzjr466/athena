@@ -152,6 +152,8 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
     await expect.poll(()=>application.windows().some(p=>p.url().includes('surface=control'))).toBe(true)
     await expect.poll(()=>application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.webContents.getURL().includes('splash.html'))),{timeout:25000}).toBe(false)
     const control=application.windows().find(p=>p.url().includes('surface=control'))!
+    // Electron can close a transient renderer dialog before Playwright's default dismissal.
+    control.on('dialog',prompt=>{ void prompt.dismiss().catch(()=>{}) })
     const paints:Paint[]=[],receipts:FixtureReceipt[]=[]
     await control.evaluate(async()=>{
       await window.athena!.command('open-chat')
@@ -187,10 +189,17 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       }
     })
     const session=await attachChat(control),send=chatSender(control,session,100000)
+    // Create the same persisted capability state as an older coding-only thread.
+    const enableComputer = (enabled:boolean) => control.evaluate(async enabled=>{
+      const api=window.athena!, {settings}=await api.getSnapshot()
+      await api.updateSettings({computerUse:{...settings.computerUse,enabled}})
+    },enabled)
+    await enableComputer(false)
     const first=await send('Implement index.html as a static HTML form with title "'+marker+'", one plain text input named email labelled "'+field+'", and one submit button labelled "'+button+'". Leave the input optional and keep native constraint validation enabled on both the form and submit button. No scripts, network, or browser work in this turn.')
     const thread=first.nativeCodex?.threadId
     expect(thread).toBeTruthy()
-    expect(first.nativeCodex?.computerToolsRegistered).toBe(true)
+    expect(first.nativeCodex?.computerToolsRegistered).toBeFalsy()
+    await enableComputer(true)
     const setMode=async(mode:'read-only'|'ask')=>{
       const result=await control.evaluate(({id,mode})=>window.athena!.chatSession({action:'agent-mode',id,mode}),{id:session,mode})
       expect(result.ok,result.message).toBe(true)
@@ -314,6 +323,23 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       app.once('will-quit',()=>clearInterval(timer))
     })
 
+    // A coding-first thread gains a turn-scoped MCP endpoint when visual work begins.
+    // Approve the native transport only for the two tools exercised on this exact fixture.
+    const nativeReview = async () => {
+      const reply=(await control.evaluate(()=>window.athena!.getChat())).messages.at(-1)
+      const approval=reply?.execution?.approval
+      if (approval?.title!=='Codex computer-tool approval') return
+      if (!/^Allow Codex to request (athena_browser_action|athena_open_project_preview) through Athena (for this computer-use turn|once)\?/.test(approval.description)) return
+      if (!await focusedTarget()) return
+      await control.evaluate(({id,approvalId})=>window.athena!.chatSession({action:'agent-approval',id,approvalId,allow:true}),{id:session,approvalId:approval.id})
+    }
+    let reviewing=false
+    const reviewTimer=setInterval(()=>{
+      if(reviewing) return
+      reviewing=true
+      void nativeReview().catch(()=>{}).finally(()=>{reviewing=false})
+    },350)
+    control.once('close',()=>clearInterval(reviewTimer))
     await setMode('read-only')
     const initialLoads=pageLoads
     const existing=await send('Use desktop automation to continue developing the mini-app from its current version. I already have it open in Chrome. Use that existing tab and show its live preview in this chat as you work. For this step, read the version reference visible on the page and report it exactly. Keep the current version open.')
@@ -334,8 +360,8 @@ test('visible Codex chat submits and retests a form in its authorized Chrome tab
       const audit=JSON.parse(await readFile(join(profile,'automation','audit.json'),'utf8').catch(()=>'{}')) as {entries?:{diagnostics?:{requestedAction?:string;failureReason?:string}}[]}
       const failures=audit.entries?.filter(e=>e.diagnostics?.failureReason).map(e=>[e.diagnostics!.requestedAction,e.diagnostics!.failureReason?.slice(0,250)])
       const diagnostics=JSON.stringify({review,denials,failures,answer:chat.messages.at(-1)?.content?.slice(-650),activities:activities.map(a=>[a.tool,a.label,a.status,a.summary?.slice(0,180)])})
-      expect(activities.some(a=>a.label==='athena_open_project_preview'&&a.status==='complete'),diagnostics).toBe(true)
-      expect(activities.filter(a=>(a.label==='athena_browser_action' || a.tool==='codex.computer_use.cua_browser' || a.tool==='codex.cua_repl.js') && a.status==='complete').length,diagnostics).toBeGreaterThanOrEqual(5)
+      expect(activities.some(a=>(a.label==='athena_open_project_preview'||a.tool==='codex.computer_use.athena_open_project_preview')&&a.status==='complete'),diagnostics).toBe(true)
+      expect(activities.filter(a=>(a.label==='athena_browser_action' || a.tool==='codex.computer_use.cua_browser' || a.tool==='codex.computer_use.athena_browser_action' || a.tool==='codex.cua_repl.js') && a.status==='complete').length,diagnostics).toBeGreaterThanOrEqual(5)
       expect(receipts.slice(count)).toEqual([{event,value,time:expect.any(Number)}])
       expect(submissions.slice(sent)).toEqual(event==='submit'?[value]:[])
       const receipt=receipts[count]

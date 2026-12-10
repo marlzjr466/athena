@@ -15,7 +15,23 @@ const fileTitle = (activities: AgentExecution['activities']) => activityGroupTit
 afterEach(() => vi.useRealTimers())
 
 describe('inline live agent activity', () => {
-  it('groups six distinct types in order and keeps repeats and compaction accessible', () => {
+  it('keeps a visible command title and its open details while metadata streams in', () => {
+    const activity: AgentExecution['activities'][number] = {id:'shell',tool:'codex.commandExecution',label:'  ',startedAt:1,status:'running'}
+    const view = () => <AgentTimeline execution={{startedAt:1,updatedAt:1,status:'working',activities:[activity]}} />
+    const rendered = render(view())
+    fireEvent.click(screen.getByText('Ran a command'))
+    const row = screen.getByLabelText('Running a command... (running)')
+    expect(row).toHaveTextContent('Running a command...')
+    fireEvent.click(row)
+    activity.rawCommand = "python3 - <<'PY'\nprint('done')\nPY"
+    activity.status = 'complete'
+    rendered.rerender(view())
+    expect(row).toHaveTextContent("python3 - <<'PY' print('done') PY")
+    expect(row).toHaveAttribute('aria-expanded','true')
+    expect(document.querySelector('.agent-original-command pre')?.textContent).toBe(activity.rawCommand)
+  })
+
+  it('separates compaction from adjacent operation groups while preserving details', () => {
     const activities: AgentExecution['activities'] = [
       { id: 'read', tool: 'codex.commandExecution', label: "sed -n '1,50p' game/scripts/hud.gd", status: 'complete', startedAt: 1, exitCode: 0, durationMs: 250, fullOutput: 'file output' },
       { id: 'read-2', tool: 'read_file', label: 'Read file', targetPaths: ['/workspace/game/project.godot'], status: 'complete', startedAt: 2 },
@@ -34,12 +50,12 @@ describe('inline live agent activity', () => {
     ]
     const execution: AgentExecution = { startedAt: 1, updatedAt: 12, status: 'complete', activities }
     const groups = conversationActivityBlocks(execution, undefined, '/workspace').filter((block) => block.kind === 'activity-group')
-    const title = 'Read files · Listed files · Searched code · Ran commands · Viewed images · Compacted context'
+    const title = 'Read files · Listed files · Searched code · Ran a command · Viewed an image'
     expect(groups.map((group) => activityGroupTitle(group.rows))).toEqual([
-      title, 'Created file · Updated file',
+      title, 'Ran a command · Viewed an image', 'Created file · Updated file',
     ])
     expect(groups[0].rows.map((row) => row.activity.id)).toEqual([
-      'read', 'read-2', 'list', 'search', 'search', 'image', 'context', 'check', 'image-2', 'context-2',
+      'read', 'read-2', 'list', 'search', 'search', 'image',
     ])
     render(<AgentTimeline execution={execution} workspaceRoot="/workspace" />)
     fireEvent.click(screen.getByText(title))
@@ -83,8 +99,8 @@ describe('inline live agent activity', () => {
     render(<AgentTimeline execution={execution} />)
     const timeline = screen.getByLabelText('Live agent progress')
     const sequence = [...timeline.children].map((element) => element.querySelector('.agent-inline-activity-summary, .agent-timeline-kind')?.textContent ?? element.textContent)
-    const firstTitle = 'Compacted context · Read file · Searched code · Ran a command · Viewed an image'
-    expect(sequence).toEqual(['Inspecting the project.', firstTitle, 'Checking the previews.', 'Viewed an image', 'Verified both previews.'])
+    const firstTitle = 'Read file · Searched code · Ran a command · Viewed an image'
+    expect(sequence).toEqual(['Inspecting the project.', 'Compacted context', firstTitle, 'Checking the previews.', 'Viewed an image', 'Verified both previews.'])
     fireEvent.click(screen.getByText(firstTitle))
     expect(screen.getByLabelText('Viewed an image')).toBeVisible()
     expect(screen.queryByText('before.png')).toBeNull()
@@ -108,7 +124,7 @@ describe('inline live agent activity', () => {
     }
     const opening = [start('opening', 'I’ll inspect the files.', 'native-opening'), op('read')]
     const view = render(renderTimeline(opening, operations.slice(0, 1)))
-    const group = screen.getByText('File read', { selector: '.agent-inline-activity-summary' }).closest('details')!
+    const group = screen.getByText('Reading src/main.ts', { selector: '.agent-inline-activity-summary' }).closest('details')!
     fireEvent.click(group.querySelector('summary')!)
     expect(group).toHaveAttribute('open')
     expect(group.querySelector('.agent-status-shimmer')).toBeInTheDocument()
@@ -118,22 +134,116 @@ describe('inline live agent activity', () => {
     view.rerender(renderTimeline(progress, operations.slice(0, 1)))
     expect(group).toHaveAttribute('open')
     expect(group.querySelector('.agent-status-shimmer')).toBeNull()
-    expect(screen.getByText('Thinking...')).toHaveClass('agent-status-shimmer')
+    expect(screen.getByRole('status')).toHaveTextContent('Running tools...')
 
     const withImage = [...progress, op('image'), start('late-opening-tail', '\n\n', 'native-opening')]
     view.rerender(renderTimeline(withImage, operations))
     const blocks = [...screen.getByLabelText('Live agent progress').children]
     expect(blocks.slice(0, 4).map(node => node.querySelector('.agent-inline-activity-summary')?.textContent ?? node.textContent))
-      .toEqual(['I’ll inspect the files.', 'File read', 'Now checking the image.', 'Viewed an image'])
+      .toEqual(['I’ll inspect the files.', 'File read', 'Now checking the image.', 'Viewing an image...'])
     expect(blocks[1]).toBe(group)
     expect(group).toHaveAttribute('open')
     expect(group.querySelector('.agent-status-shimmer')).toBeNull()
     expect(blocks[3].querySelector('.agent-status-shimmer')).toBeInTheDocument()
-    expect(group).not.toContainElement(screen.getByText('Viewed an image'))
+    expect(group).not.toContainElement(screen.getByText('Viewing an image...'))
     const completed = operations.map(operation => ({ ...operation, status: 'complete' as const }))
     view.rerender(renderTimeline(JSON.parse(JSON.stringify(withImage)), completed, true))
     expect(group).toHaveAttribute('open')
     expect(screen.getByLabelText('Live agent progress').querySelectorAll('.agent-status-shimmer')).toHaveLength(0)
+  })
+
+  it('keeps expansion and starts a new active group after compaction', () => {
+    const operations: AgentExecution['activities'] = [
+      { id: 'query', tool: 'codex.webSearch', label: 'release notes', status: 'running', startedAt: 1 },
+      { id: 'tests', tool: 'codex.commandExecution', label: 'npm test', status: 'running', startedAt: 2 },
+      { id: 'image', tool: 'codex.imageGeneration', label: 'Image generation', status: 'running', startedAt: 3 },
+      { id: 'context', tool: 'context_compaction', label: 'Context compaction', status: 'running', startedAt: 4 },
+      { id: 'video', tool: 'codex.dynamicToolCall', label: 'generate_video', status: 'running', startedAt: 5 },
+    ]
+    const timeline: TimelineEvent[] = operations.map(operation =>
+      ({ id: operation.id, activityId: operation.id, kind: 'activity', createdAt: operation.startedAt }))
+    const renderActive = (count: number, running?: string, nextResponse = false) => {
+      const events = timeline.slice(0, count)
+      if (nextResponse) events.push({ id: 'progress', kind: 'text', text: 'The video is ready.', createdAt: 6 })
+      const execution: AgentExecution = { startedAt: 1, updatedAt: 6, status: 'working', timeline: events,
+        activities: operations.slice(0, count).map(operation => ({ ...operation, status: operation.id === running ? 'running' : 'complete' })) }
+      return <AgentTimeline execution={execution} message={{ id: 'reply', role: 'assistant', status: 'streaming', content: '', createdAt: 1, execution }} />
+    }
+    const view = render(renderActive(1, 'query'))
+    const group = screen.getByText('Searching the web · release notes', { selector: '.agent-inline-activity-summary' }).closest('details')!
+    const summary = group.querySelector('summary')!
+    fireEvent.click(summary)
+    const label = () => summary.querySelector('.agent-inline-activity-summary')
+    for (const [index, title, icon] of [
+      [0, 'Searching the web · release notes', 'search'], [1, 'Running tests · npm test', 'square-terminal'],
+      [2, 'Generating an image...', 'image'],
+    ] as const) {
+      view.rerender(renderActive(index + 1, operations[index].id))
+      expect(view.container.querySelectorAll('.agent-inline-activity-group')).toHaveLength(1)
+      expect(group).toHaveAttribute('open')
+      expect(label()).toHaveTextContent(title)
+      expect(label()).toHaveClass('agent-status-shimmer')
+      expect(summary.querySelector('svg')).toHaveClass(`lucide-${icon}`)
+      expect(group.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(index + 1)
+      expect(group.querySelectorAll('.agent-timeline-operation.running')).toHaveLength(1)
+    }
+    view.rerender(renderActive(4))
+    expect(group).toHaveAttribute('open')
+    expect(screen.getByText('Compacted context').closest('summary')?.querySelector('svg')).toHaveClass('lucide-layers')
+    expect(screen.getByText('Thinking...')).toBeVisible()
+    view.rerender(renderActive(5, 'video'))
+    expect(screen.getByText('Generating a video...')).toHaveClass('agent-status-shimmer')
+    expect(view.container.querySelectorAll('.agent-inline-activity-group')).toHaveLength(2)
+    expect(group).toHaveAttribute('open')
+    expect(label()).toHaveTextContent('Searched web · Ran tests · Generated an image')
+    expect(label()).not.toHaveClass('agent-status-shimmer')
+    view.rerender(renderActive(5, undefined, true))
+    expect(screen.getByText('Generated a video')).not.toHaveClass('agent-status-shimmer')
+    expect(screen.getByText('Thinking...')).toHaveClass('agent-status-shimmer')
+  })
+
+  it('follows the newest file or command receipt while an earlier command runs in the background', () => {
+    const background: AgentExecution['activities'][number] = {
+      id: 'background', tool: 'codex.commandExecution', label: 'docker compose up', status: 'running', startedAt: 1,
+    }
+    const edit: AgentExecution['activities'][number] = {
+      id: 'edit', tool: 'codex.fileChange', label: 'file Change', status: 'running', startedAt: 2,
+      changes: [
+        { id: 'auth', path: '/workspace/apps/api/src/auth.ts', diff: '', operation: 'create', status: 'proposed' },
+        { id: 'seed', path: '/workspace/packages/db/src/seed.ts', diff: '', operation: 'create', status: 'proposed' },
+      ],
+    }
+    const seed: AgentExecution['activities'][number] = {
+      id: 'command', tool: 'codex.commandExecution', label: 'pnpm db:seed && pnpm db:seed', status: 'complete', startedAt: 3,
+    }
+    const renderTimeline = (activities: AgentExecution['activities']) => {
+      const execution: AgentExecution = { startedAt: 1, updatedAt: 4, status: 'working', activities,
+        timeline: activities.map(activity => ({ id: activity.id, kind: 'activity', activityId: activity.id, createdAt: activity.startedAt })) }
+      return <AgentTimeline execution={execution} workspaceRoot="/workspace"
+        message={{ id: 'reply', role: 'assistant', status: 'streaming', content: '', createdAt: 1, execution }} />
+    }
+    const view = render(renderTimeline([background]))
+    const group = screen.getByText('Running docker compose up').closest('details')!
+    const summary = group.querySelector('summary')!
+    expect(summary.querySelector('svg')).toHaveClass('lucide-square-terminal')
+    fireEvent.click(summary)
+    const command = screen.getByLabelText('Ran command: docker compose up (running)')
+    expect(command).toHaveTextContent('docker compose up')
+    expect(command).not.toHaveTextContent('Ran command')
+    expect(command.querySelector('svg')).toHaveClass('lucide-square-terminal')
+    view.rerender(renderTimeline([background, edit]))
+    expect(summary).toHaveTextContent('Creating packages/db/src/seed.ts')
+    expect(summary.querySelector('svg')).toHaveClass('lucide-file-plus')
+    const applied = { ...edit, status: 'complete' as const, changes: edit.changes!.map(change => ({ ...change, status: 'applied' as const })) }
+    view.rerender(renderTimeline([background, applied]))
+    expect(summary).toHaveTextContent('Created packages/db/src/seed.ts')
+    view.rerender(renderTimeline([background, applied, seed]))
+    expect(summary).toHaveTextContent('Ran command pnpm db:seed && pnpm db:seed')
+    expect(group).toHaveAttribute('open')
+    view.rerender(renderTimeline([{ ...background, status: 'complete', finishedAt: 4 }, applied, seed]))
+    expect(summary).toHaveTextContent('Ran command pnpm db:seed && pnpm db:seed')
+    expect(summary.querySelector('.agent-inline-activity-summary')).toHaveClass('agent-status-shimmer')
+    expect(screen.queryByText('Thinking...')).toBeNull()
   })
 
   it('requires concrete targets and successful receipts before claiming shell file operations', () => {
@@ -477,11 +587,11 @@ describe('inline live agent activity', () => {
       { id: 'computer-2', tool: 'codex.cua_repl.js', label: 'Reading window controls', startedAt: 4, status: 'error' },
     ] }
     render(<><AgentTimeline execution={execution} /><AgentActivity execution={execution} /></>)
-    fireEvent.click(screen.getByText('Checked Git status · Captured a screenshot · Used desktop automation'))
+    fireEvent.click(screen.getByText('Checked Git status · Captured a screenshot · Desktop interaction'))
     expect(document.querySelectorAll('.agent-inline-activity-operations > li')).toHaveLength(3)
     expect(screen.getByText('Captured a screenshot')).toBeVisible()
     expect(screen.queryByText(/Saved Command Log/)).toBeNull()
-    expect(screen.getByLabelText('Used desktop automation: Reading window controls (error)')).toHaveTextContent('Failed')
+    expect(screen.getByLabelText('Desktop interaction: Reading window controls (error)')).toHaveTextContent('Failed')
     fireEvent.click(screen.getByLabelText('Checked Git status (complete)'))
     fireEvent.click(screen.getByText(/Output ·/))
     expect(screen.getByText('clean')).toBeVisible()

@@ -23,8 +23,7 @@
 .media-availability > .card-description {
   margin: 10px 0;
 }
-.media-job,
-.media-revision {
+.media-job {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -33,18 +32,6 @@
 }
 .media-job small {
   color: var(--muted);
-}
-.media-video {
-  display: block;
-  max-width: 100%;
-  max-height: 60vh;
-  border-radius: 8px;
-}
-.media-partial {
-  display: block;
-  max-width: min(100%, 24rem);
-  max-height: 18rem;
-  border-radius: 8px;
 }
 .custom-select-menu.composer-action-menu {
   position: fixed;

@@ -29,6 +29,7 @@ export type SearchRetryScope={target?:CodexBrowserTarget}
 export interface CodexComputerTurnOptions {
   owner: string
   chatSession?:string
+  approveEachCapture?: boolean
   objective: string
   registry: ProjectTools
   check(signal: AbortSignal): void | Promise<void>
@@ -305,6 +306,7 @@ export class CodexComputerTools {
     let editedSearch: { page:CodexBrowserTarget; label:unknown; text:unknown } | undefined
     let observedThisTurn = false
     let observed: { app: AppIdentifier; driver: VisualDriver; id?: string } | undefined
+    let lastDeliveredFrame: string | undefined
     let pendingImage: { raw: string; url: string; description: string } | undefined
 
     // Native Codex can restore a thread with the first turn's declarations. Always enforce
@@ -394,6 +396,7 @@ export class CodexComputerTools {
     }
     const execute = async (name: string, input: unknown, outer: AbortSignal) => {
       if (disposed) throw new ChatError('This computer-use turn has ended.')
+      if (name!=='athena_capture_window') lastDeliveredFrame=undefined
       if (!definitions.some(tool => tool.name === name)) throw new ChatError('This computer tool is unavailable for the current turn.')
       if (name === 'athena_stop_automation') {
         emptyInput.parse(input)
@@ -533,12 +536,24 @@ export class CodexComputerTools {
         }
         if (name === 'athena_capture_window') {
           const { app } = appInput.parse(input)
-          if (observed && observed.app !== app) { observed.driver.dispose?.(); observed = undefined; pendingImage = undefined }
+          if (observed && (observed.app !== app || options.approveEachCapture)) {
+            observed.driver.dispose?.()
+            observed = undefined
+            pendingImage = undefined
+          }
           if (!observed) {
             const driver = await options.openWindow!(app, options.objective, () => check(signal), signal, voiceSession ? grants.windows : undefined)
             observed = { app, driver }
           }
-          const raw = createImage(await observed.driver.capture(signal), app)
+          let pixels: string
+          try { pixels = await observed.driver.capture(signal) }
+          catch (error) {
+            observed.driver.dispose?.()
+            observed = undefined
+            pendingImage = undefined
+            throw error
+          }
+          const raw = createImage(pixels, app)
           await check(signal)
           observedThisTurn = true
           remember('Observed the approved ' + APPLICATIONS[app].name + ' window.')
@@ -768,6 +783,7 @@ export class CodexComputerTools {
     if((setup?.query || voiceSession && grants.searchTab) && options.handsFreeSearch)this.activeSearches.set(owner,options.handsFreeSearch)
     return {
       definitions, assertAccess: registry.assertAccess.bind(registry), execute, dispose,
+      invalidate: options.chatSession ? () => { lastDeliveredFrame=undefined; inspectedPage=undefined } : undefined,
       policy: routine && !['read','inspect'].includes(String(routine.action))
         ? 'For this voice request, call the browser tool with '+JSON.stringify(routine)+'. This action observes its own target and verifies its effect. Use its verified receipt to finish. Only inspect separately if the tool reports that it needs a fresh observation.'
         : voiceSession && setup?.query && !setup.newTab
@@ -789,6 +805,13 @@ export class CodexComputerTools {
         if (!pendingImage || pendingImage.raw !== raw) return undefined
         const { url, description } = pendingImage
         pendingImage = undefined
+        if (options.chatSession && lastDeliveredFrame===url) {
+          // Delivery to the native tool does not prove the model displayed the first image.
+          // Suppress one redundant frame, then allow an explicit recapture to recover it.
+          lastDeliveredFrame=undefined
+          return [{type:'input_text',text:description+' The pixels match the preceding frame. If that image was unavailable, capture again for a full image.'}]
+        }
+        if (options.chatSession) lastDeliveredFrame=url
         return [{ type: 'input_text', text: description }, { type: 'input_image', detail: 'high', image_url: url }]
       },
     }

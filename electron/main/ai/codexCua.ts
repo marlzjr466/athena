@@ -132,7 +132,7 @@ export class CodexCua {
   }
 
   async application(owner:string,binding:CuaBinding,app:string,signal:AbortSignal,url?:string,
-    approve?:(message:string)=>Promise<boolean>):Promise<CuaCall> {
+    approve?:(message:string)=>Promise<boolean>, onLimit?:(detail:string)=>void):Promise<CuaCall> {
     signal.throwIfAborted()
     const config=await authorizeCua(binding,app,url)
     const {entry:current,context}=await this.context(owner,binding,config)
@@ -141,6 +141,13 @@ export class CodexCua {
       context.prepared=false
       if(environment!==context.environmentId){this.forget(owner);throw new ChatError('The native computer-use registration changed. Reinspect the target.')}
       context.checkedTurn=binding.turnId
+    }
+    const checkLimit=(diagnostic:string)=>{
+      if (!onLimit || !/(?:rate|operation|usage|tool.call) limit|quota (?:exceeded|exhausted)|too many requests/i.test(diagnostic)) return
+      const counts=diagnostic.match(/\b(\d{1,7})\s*\/\s*(\d{1,7})\b/)
+      const detail='Native Codex cua_repl reported a provider limit'+(counts?' ('+counts[1]+'/'+counts[2]+')':'')+'. Browser verification remains unfinished. Resume after the provider permits further operations.'
+      onLimit(detail)
+      throw new CuaPolicyDenied(detail)
     }
     const call:CuaCall=async(code,title)=>{
       signal.throwIfAborted()
@@ -164,7 +171,10 @@ export class CodexCua {
           .catch(()=>{if(!context.rpc.isClosed)context.rpc.respond(id,{action:'cancel',content:null,_meta:null})})
       })
       const result=await context.rpc.request('mcpServer/tool/call',{threadId:context.id,server:'cua_repl',
-        environmentId:context.environmentId,tool:'js',arguments:{code,title}},32_000).finally(()=>{active=false;detach()}) as {isError?:boolean;content:{type:string;text?:string}[]}
+        environmentId:context.environmentId,tool:'js',arguments:{code,title}},32_000).catch(error=>{
+        if (error instanceof Error) checkLimit(error.message.split('\n')[0])
+        throw error
+      }).finally(()=>{active=false;detach()}) as {isError?:boolean;content:{type:string;text?:string}[]}
       signal.throwIfAborted()
       if(result.isError){
         const diagnostic=result.content.find(b=>b.type==='text')?.text?.split('\n')[0]??''
@@ -173,6 +183,7 @@ export class CodexCua {
           current.stoppedTurn=binding.turnId
           throw new CuaSessionStopped()
         }
+        checkLimit(diagnostic)
         if(/denied|not authorized|permission|approval|not allowed/i.test(diagnostic))throw new CuaPolicyDenied('Codex computer use denied access to this application.')
         if(/stale|target changed/i.test(diagnostic))throw new ChatError('The observed control changed. Inspect the target again.')
         throw new ChatError('The native Codex computer-use call failed. Check the target before continuing.')

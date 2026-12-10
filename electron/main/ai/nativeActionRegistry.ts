@@ -56,6 +56,7 @@ export interface NativeActionOptions {
   requestId: string
   voiceOnly: boolean
   dictatedSpan?: string
+  chatOperationBudget?: boolean
   providerBound?: boolean
   /** Set only by the main-process Codex bridge after scope sharing. The user may
    * review a contextual browser/desktop step whose arguments were not spoken. */
@@ -219,7 +220,8 @@ export class NativeActionRegistry {
           if (typeof inputValue.sessionId === 'string' && action.id.startsWith('athena.chat.') && services.onlineChat.selectedSessionId() !== inputValue.sessionId) return JSON.stringify({ ok: false, message: 'The target conversation changed or is stale; no operation was repeated.' })
           return previous.then(raw => JSON.stringify({ ...JSON.parse(raw), duplicate: true }))
         }
-        if (++calls > 16) return JSON.stringify({ ok: false, error: 'This action plan reached its operation limit.' })
+        calls++
+        if (!options.chatOperationBudget && calls > 16) return JSON.stringify({ ok: false, error: 'This action plan reached its operation limit.' })
         const startedAt = Date.now()
         const label = action.id.split('.').slice(1).join(' ').replaceAll(/([a-z])([A-Z])/g, '$1 $2')
         const currentProgress=options.localChat.snapshot().automationProgress
@@ -344,6 +346,12 @@ export class NativeActionRegistry {
         throw new ChatError('Use the authorized project terminal tools for terminal input.')
       await assertAllowed()
       diagnostics.permission='Application and OS permission gates passed'
+      let deferredDesktopReview = false
+      const reviewDesktopEffect = () =>
+        action.id === 'athena.desktop.clickAccessibleElement' &&
+          (/delete|remove|erase|send|submit|publish|post|buy|purchase|pay|confirm|approve|transfer|commit|push/i.test(String(input.label)) ||
+           input.app !== 'calculator' && !options.authorizedRoutineComputerStep?.(action.id,input)) ||
+        action.id === 'athena.desktop.pressShortcut' && ['enter','paste','save','undo','redo'].includes(String(input.shortcut))
       try {
         if (action.confirmation === 'explicit-user-command' && action.id === 'athena.desktop.openApplication' && !/\b(?:open|launch|switch to|focus)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly request an application launch or switch.')
         if (action.confirmation === 'explicit-user-command' && action.id === 'athena.desktop.openUrl' && !/\b(?:open|visit|go to|navigate to)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly request browser navigation.')
@@ -352,7 +360,15 @@ export class NativeActionRegistry {
         if (action.confirmation === 'explicit-user-command' && action.id === 'athena.desktop.setAccessibleText' && (!/\b(?:type|enter|fill|replace)\b/i.test(options.userText) || !(matchesExactQuotedText(options.userText, String(input.text)) || options.userText.toLowerCase().includes(('type '+input.text+' into '+input.label+' in ').toLowerCase()) && options.userText.includes(String(input.text))))) throw new ChatError('The requested text must be quoted exactly by the user before Athena enters it.')
         if (action.confirmation === 'explicit-user-command' && action.id === 'athena.desktop.pressShortcut' && !/\b(?:press|use|trigger)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly request a keyboard shortcut.')
         if (action.id === 'browser.openUrl' && !/\b(?:open|visit|go to|navigate to)\b/i.test(options.userText)) throw new ChatError('The user did not explicitly request browser navigation.')
-        if (action.intent && !action.intent(options.userText, input)) throw new ChatError('The requested action or target was not explicitly authorized by your voice instruction.')
+        let intentText=options.userText
+        if (options.providerBound && action.id==='athena.browser.action' && ['read','inspect'].includes(String(input.action))) {
+          // An explicit read can be constrained to observation of the current page.
+          // Evaluate the original instruction in full for every action that could change it.
+          const readRequest=intentText.replace(/(?:^|[.!?;]\s+)(?:do not|don['’]t|never)\s+(?:navigate(?: away)?|click(?: anything)?)\s*(?=[.!?;]|$)/gi,' ')
+          if (/\b(?:inspect|read)\b/i.test(readRequest) && !/\b(?:do not|don['’]t|never|stop|cancel)\b/i.test(readRequest))
+            intentText=readRequest
+        }
+        if (action.intent && !action.intent(intentText, input)) throw new ChatError('The requested action or target was not explicitly authorized by this instruction.')
         const app = appIdentifierSchema.safeParse(input.app)
         if (app.success && action.id.startsWith('athena.desktop.')) {
           const aliases = [app.data, APPLICATIONS[app.data].name, ...(app.data === 'vscode' ? ['VS Code'] : [])]
@@ -365,14 +381,15 @@ export class NativeActionRegistry {
         const external = action.id === 'athena.browser.action' || action.id.startsWith('athena.desktop.') || action.id.startsWith('athena.installed.')
         if (!options.reviewComputerStep || !external || !(error instanceof ChatError)
             || /\b(?:do not|don't|never|stop|cancel)\b/i.test(options.userText)) throw error
-        if (!inspection && !options.authorizedRoutineComputerStep?.(action.id,input)) {
+        deferredDesktopReview = reviewDesktopEffect()
+        if (!inspection && !deferredDesktopReview && !options.authorizedRoutineComputerStep?.(action.id,input)) {
           const detail = action.toolName + '\n' + JSON.stringify(input, null, 2) + '\nReview the target, text and effects before approving.'
           if (!await options.reviewComputerStep(detail, signal)) throw new ChatError('The proposed computer action was declined.')
           await assertAllowed()
         }
       }
-      if ((action.id === 'athena.desktop.clickAccessibleElement' && (/delete|remove|erase|send|submit|publish|post|buy|purchase|pay|confirm|approve|transfer|commit|push/i.test(String(input.label)) || input.app!=='calculator' && !options.authorizedRoutineComputerStep?.(action.id,input))) || (action.id === 'athena.desktop.pressShortcut' && ['enter', 'paste', 'save', 'undo', 'redo'].includes(String(input.shortcut)))) {
-        if (!await this.services.confirmDesktopAction?.(`Allow ${String(input.label ?? input.shortcut)} in the selected application? Review its effects before continuing.`, signal)) throw new ChatError('The potentially sensitive desktop action was not approved.')
+      if (deferredDesktopReview || reviewDesktopEffect()) {
+        if (!await this.services.confirmDesktopAction?.(`Allow ${String(input.label ?? input.shortcut)} in ${String(input.app)}? Review its effects before continuing.`, signal)) throw new ChatError('The potentially sensitive desktop action was not approved.')
         await assertAllowed()
       }
       await audit.record({ actionId: action.id, permission: action.requiredPermission, status: 'started',diagnostics })

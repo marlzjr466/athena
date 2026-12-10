@@ -1,20 +1,23 @@
 import { CodexQuestions } from './CodexQuestions'
 import { ChatChoices, parseChoiceInteraction } from './ChatChoices'
+import { matchingChoiceOption, sameChoice } from '../../../shared/chatInteraction'
 import { agentModes } from '../../../shared/agent'
 import { scrollWithinTranscript } from './scrollTranscript'
 import { createContext, Fragment, memo, useContext, useEffect, useState } from 'react'
-import { elapsedLabel, isReasoningActivity, type ActivityPage, type AgentExecution, type ChangePreview } from '../../../shared/agent'
+import { elapsedLabel, isReasoningActivity, type ActivityPage, type AgentExecution, type ChangePreview, type TimelineEvent } from '../../../shared/agent'
 import { useChat } from '../../store/chatStore'
 import { desktop } from '../../services/desktop'
 import { ActivityImagePreview } from './ActivityImagePreview'
 import { ArtifactCards } from './ArtifactCards'
+import { MediaJobControls } from './MediaJobControls'
 import { MessageMarkdown } from './MessageMarkdown'
-import { Bot, BookOpen, Camera, CircleAlert, ChevronRight, ClipboardList, Copy, FilePenLine, FilePlus, FolderOpen, Folders, GitBranch, Globe, Image, Info, Layers, Monitor, MoveRight, Search, ShieldCheck, Terminal, Trash2, Wrench } from 'lucide-react'
+import { UserMessageReceipt } from './UserMessageReceipt'
+import { Bot, BookOpen, Camera, CircleAlert, ChevronRight, ClipboardList, Copy, FilePenLine, FilePlus, Film, FolderOpen, Folders, GitBranch, Globe, Image, Info, Layers, Monitor, MoveRight, Search, ShieldCheck, SquareTerminal, Trash2, Wrench } from 'lucide-react'
 import type { AgentActivity as Operation } from '../../../shared/agent'
 import type { ChatMessage } from '../../../shared/chat'
 import { useAthena } from '../../store/athenaStore'
 import { activityFamily, activitySectionId, isVisibleActivity, normalizeActivityFileIdentity, reportedFileChanges } from './agentTimelinePresentation'
-import { activityGroupTitle, conversationActivityBlocks, conversationOperations, type ConversationOperation } from './conversationActivity'
+import { activeActivityHeader, activityGroupTitle, conversationActivityBlocks, conversationOperations, type ConversationOperation } from './conversationActivity'
 import type { StreamDiagnostic, StreamPhase } from '../../../shared/streamDiagnostics'
 
 function StreamDiagnostics({ items }: { items?: StreamDiagnostic[] }) {
@@ -32,13 +35,14 @@ type ActivityControls = {
   command: ReturnType<typeof useChat.getState>['command']
   pending: boolean
 }
-const ActivityControlsContext = createContext<{ controls?: ActivityControls; artifacts?: ChatMessage['artifacts']; messageId?: string }>({})
+const ActivityControlsContext = createContext<{ controls?: ActivityControls; messageId?: string }>({})
 
-const categoryIcons = { files: Folders, search: Search, terminal: Terminal, git: GitBranch, computer: Monitor, agent: Bot, media: Image, context: Layers, other: Wrench }
+const categoryIcons = { files: Folders, search: Search, terminal: SquareTerminal, git: GitBranch, computer: Monitor, agent: Bot, media: Image, context: Layers, other: Wrench }
 const operationIcons: Partial<Record<ConversationOperation['action'], typeof Wrench>> = {
   read: BookOpen, list: FolderOpen, listDirectory: FolderOpen, create: FilePlus, createDirectory: FolderOpen,
   update: FilePenLine, write: FilePenLine, delete: Trash2, deleteDirectory: Trash2, rename: MoveRight, move: MoveRight, copy: Copy,
   inspect: Search, patch: FilePenLine, restore: FilePenLine, browser: Globe, plan: ClipboardList, screenshot: Camera,
+  generateVideo: Film, attachVideo: Film,
 }
 
 const interruptPhaseLabels: Partial<Record<StreamPhase, string>> = {
@@ -48,6 +52,7 @@ const interruptPhaseLabels: Partial<Record<StreamPhase, string>> = {
   disconnected: 'Disconnected',
   paused: 'Paused',
 }
+const thinkingLabel = 'Thinking...'
 
 function isStreaming(message: ChatMessage): boolean {
   const { execution } = message
@@ -60,18 +65,18 @@ export function showActivityShimmer(message: ChatMessage): boolean {
   return isStreaming(message) && !message.nativeCodexQuestion && !execution?.approval && !(phase && interruptPhaseLabels[phase])
 }
 
-export function AgentLiveStatus({ message, waitingForChoice = false }: { message: ChatMessage; waitingForChoice?: boolean }) {
+export function AgentLiveStatus({ message }: { message: ChatMessage }) {
+  const execution = message.execution
   if (!isStreaming(message)) return null
-
-  const { execution } = message
   const phase = execution?.streamPhase
   const phaseLabel = phase ? interruptPhaseLabels[phase] : undefined
   const toolRunning = phase === 'running-tools' ||
     execution?.activities.some(activity => activity.status === 'running' && !isReasoningActivity(activity))
   const label = execution?.approval ? 'Waiting for approval'
-    : message.nativeCodexQuestion || waitingForChoice ? 'Awaiting user input...'
-    : phaseLabel ?? (phase === 'waiting-subagents' || phase === 'connecting' || phase === 'preparing' ? 'Waiting...' : toolRunning ? 'Running tools...' : 'Thinking...')
-  return <div className="agent-live-status" role="status"><span className={label === 'Thinking...' ? 'agent-status-shimmer' : undefined}>{label}</span></div>
+    : message.nativeCodexQuestion ? 'Awaiting user input...'
+    : phaseLabel ?? (phase === 'waiting-subagents' || phase === 'connecting' || phase === 'preparing' ? 'Waiting...'
+      : toolRunning ? 'Running tools...' : thinkingLabel)
+  return <div className="agent-live-status" role="status"><span className={label === thinkingLabel ? 'agent-status-shimmer' : undefined}>{label}</span></div>
 }
 
 function changeKind(change: ChangePreview): string {
@@ -110,9 +115,7 @@ function terminalResult(activity: Operation): { output: string; exitCode?: numbe
 
 function OperationDetails({ row, sessionId, canRevert }: { row: ConversationOperation; sessionId?: string; canRevert: boolean }) {
   const { activity } = row
-  const { controls, artifacts, messageId } = useContext(ActivityControlsContext)
-  const artifact = row.category === 'media' && artifacts?.find((entry) =>
-    activity.artifactId ? entry.id === activity.artifactId : activity.id === `cursor-image-${entry.id}`)
+  const { controls, messageId } = useContext(ActivityControlsContext)
   if (row.action === 'image') return <div className="agent-timeline-details">
     <ActivityImagePreview activity={activity} sessionId={sessionId} messageId={messageId} context={controls?.context} />
   </div>
@@ -125,11 +128,10 @@ function OperationDetails({ row, sessionId, canRevert }: { row: ConversationOper
   return <div className="agent-timeline-details">
     <p><span className="chat-sr-only">Tool:</span><code>{activity.tool}</code> · {activity.status} · Started {new Date(activity.startedAt).toLocaleTimeString()}{activity.finishedAt ? ` · Finished ${new Date(activity.finishedAt).toLocaleTimeString()}` : ''}{duration !== undefined ? ` · ${(duration / 1000).toFixed(1)}s` : ''}{exitCode !== undefined ? ` · Exit ${exitCode ?? 'unknown'}` : ''}</p>
     {row.target && <p>Target <code>{row.target}</code></p>}
-    {terminal ? <div className="agent-original-command"><span>Original command</span><pre>{activity.rawCommand ?? activity.label}</pre></div>
+    {terminal ? <div className="agent-original-command"><span>Original command</span><pre>{activity.rawCommand?.trim() ? activity.rawCommand : activity.label}</pre></div>
       : activity.label !== row.target && <p>{activity.label}</p>}
     {activity.summary && <p>{activity.summary}</p>}
     {activity.hasImagePreview && <ActivityImagePreview activity={activity} sessionId={sessionId} messageId={messageId} context={controls?.context} />}
-    {artifact && sessionId && <ArtifactCards sessionId={sessionId} artifacts={[artifact]} context={controls?.context} />}
     {output && <details className="agent-operation-output"><summary>Output · {output.length.toLocaleString('en-US')} characters</summary><pre>{output}</pre></details>}
     {changes?.map((change) => <ChangeReview key={change.id} change={change} sessionId={sessionId} canRevert={canRevert} />)}
   </div>
@@ -183,21 +185,21 @@ function SubagentDetails({ activity, children, detailsPrefix, sessionId, canReve
   </div>
 }
 
-function ActivityRow({ row, detailsPrefix, sessionId, canRevert, children = [] }: { row: ConversationOperation; detailsPrefix: string; sessionId?: string; canRevert: boolean; children?: Operation[] }) {
+function ActivityRow({ row, detailsPrefix, sessionId, canRevert, children = [], standalone = false }: { row: ConversationOperation; detailsPrefix: string; sessionId?: string; canRevert: boolean; children?: Operation[]; standalone?: boolean }) {
   const { activity } = row
   const Icon = operationIcons[row.action] ?? categoryIcons[row.category]
   const viewedImage = row.action === 'image'
   const label = viewedImage ? 'Viewed an image' : row.label
-  const target = viewedImage ? undefined : row.target
+  const target = viewedImage || row.action === 'context' ? undefined : row.target
   const status = activity.status === 'complete' && (row.change?.status === 'proposed' || row.change?.status === 'conflict') ? row.change.status : activity.status
   const [expanded, setExpanded] = useState(false)
   const detailsId = `${detailsPrefix}-operation-${row.id}`
-  return <details className={`agent-timeline-operation ${activity.status}`} open={expanded}>
-    <summary onClick={(event) => { event.preventDefault(); setExpanded((value) => !value) }} aria-controls={detailsId} aria-expanded={expanded} aria-label={`${activity.subagent ? 'Sub-agent' : label}${target ? `: ${target}` : ''}${viewedImage ? '' : ` (${status})`}`}>
+  return <details className={`agent-timeline-operation ${activity.status}${standalone ? ' standalone-compaction' : ''}`} open={expanded}>
+    <summary onClick={(event) => { event.preventDefault(); setExpanded((value) => !value) }} aria-controls={detailsId} aria-expanded={expanded} aria-label={`${activity.subagent ? 'Sub-agent' : label}${target ? `: ${target}` : ''}${viewedImage && status === 'complete' ? '' : ` (${status})`}`}>
       <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
-      <span className="agent-timeline-kind">{label}</span>
+      {(row.action !== 'command' || !target) && <span className="agent-timeline-kind">{label}</span>}
       {target && <span className="agent-timeline-label" title={target}>{target}</span>}
-      {!viewedImage && <StatusMark status={status} />}
+      <StatusMark status={status} />
       <ChevronRight className="agent-timeline-chevron" size={13} aria-hidden="true" />
     </summary>
     <div id={detailsId}>{expanded && (activity.subagent ? <SubagentDetails activity={activity} children={children} detailsPrefix={detailsPrefix} sessionId={sessionId} canRevert={canRevert} /> : <OperationDetails row={row} sessionId={sessionId} canRevert={canRevert} />)}</div>
@@ -228,7 +230,7 @@ function PermissionDecisionRow({ decisions, id }: { decisions: NonNullable<Agent
   </details>
 }
 
-function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, sessionId, workspaceRoot, includeDiagnostics, shimmering }: {
+function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, sessionId, workspaceRoot, includeDiagnostics, activeHeader }: {
   id: string
   progressId?: string
   rows: ConversationOperation[]
@@ -237,7 +239,7 @@ function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, s
   sessionId?: string
   workspaceRoot?: string
   includeDiagnostics: boolean
-  shimmering: boolean
+  activeHeader?: ReturnType<typeof activeActivityHeader>
 }) {
   const { controls, messageId } = useContext(ActivityControlsContext)
   const onlineCommand = useChat(state => state.command)
@@ -246,6 +248,9 @@ function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, s
   const pending = controls?.pending ?? onlinePending
   const [expanded, setExpanded] = useState(false)
   const [visibleCount, setVisibleCount] = useState(100)
+  const activeEnd = expanded && activeHeader ? rows.findLastIndex(row => row.activity.id === activeHeader.activityId) + 1 : 0
+  const shownCount = Math.max(visibleCount, activeEnd)
+  useEffect(() => { if (activeEnd > visibleCount) setVisibleCount(activeEnd) }, [activeEnd, visibleCount])
   const topLevel = [...new Map(rows.map((row) => [row.activity.id, row.activity])).values()]
   const childrenByParent = new Map<string, Operation[]>()
   for (const activity of new Map(execution.activities.map((item) => [item.id, item])).values()) {
@@ -259,27 +264,29 @@ function ActivityGroup({ id, progressId, rows, execution, permissionDecisions, s
   const failed = [...topLevel, ...children].filter((activity) => activity.status === 'error').length
   const attempted = topLevel.length + children.length
   const canRevert = execution.status !== 'working'
-  const Icon = rows[0] ? categoryIcons[rows[0].category] : ShieldCheck
+  const Icon = activeHeader ? operationIcons[activeHeader.action] ?? categoryIcons[activeHeader.category]
+    : rows[0] ? categoryIcons[rows[0].category] : ShieldCheck
   const imageGroup = rows.length > 0 && rows.every(row => row.action === 'image')
-  const summary = activityGroupTitle(rows, workspaceRoot)
+  const summary = activeHeader?.label ?? activityGroupTitle(rows, workspaceRoot)
   const detailsId = `${id}-operations`
   const groupId = `agent-inline-group-${id}`
   const pendingSubagents = topLevel.some((activity) => activity.subagent && ['queued', 'running'].includes(activity.subagent.status))
   return <details id={groupId} className="agent-inline-activity-group" data-progress-id={progressId} open={expanded}>
     <summary onClick={(event) => { event.preventDefault(); setExpanded((value) => !value) }} aria-controls={detailsId} aria-expanded={expanded}>
       <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
-      <span className={`agent-inline-activity-summary${shimmering ? ' agent-status-shimmer' : ''}`} title={summary}>{summary}</span>
+      <span className={`agent-inline-activity-summary${activeHeader ? ' agent-inline-activity-summary-active agent-status-shimmer' : ''}`} title={summary} aria-live="polite">{summary}</span>
       <span className="agent-inline-operation-count chat-sr-only">{attempted} {attempted === 1 ? 'operation' : 'operations'}{childCount ? ` · ${childCount} ${childCount === 1 ? 'sub-agent' : 'sub-agents'}` : ''}{failed ? ` · ${failed} failed` : ''}</span>
       <ChevronRight className="agent-timeline-chevron" size={13} aria-hidden="true" />
     </summary>
     {expanded && sessionId && pendingSubagents && <button className="chat-action" disabled={pending} onClick={() => void command({ action: 'cancel-subagent', id: sessionId })}>Cancel sub-agents</button>}
     {expanded && <ol id={detailsId} className="agent-inline-activity-operations" aria-label="Operations in chronological order">
-      {rows.slice(0, visibleCount).map(row => <li key={row.id}>
-        {imageGroup ? <ActivityImagePreview activity={row.activity} sessionId={sessionId} messageId={messageId} context={controls?.context} />
+      {rows.slice(0, shownCount).map(row => <li key={row.id}>
+        {imageGroup ? <><StatusMark status={row.activity.status} />
+          <ActivityImagePreview activity={row.activity} sessionId={sessionId} messageId={messageId} context={controls?.context} /></>
           : <ActivityRow row={row} children={childrenByParent.get(row.activity.id)} detailsPrefix={id} sessionId={sessionId} canRevert={canRevert} />}
       </li>)}
       {permissionDecisions?.length ? <li><PermissionDecisionRow decisions={permissionDecisions} id={id} /></li> : null}
-      {rows.length > visibleCount && <li><button className="chat-action" onClick={() => setVisibleCount((value) => value + 100)}>Show more operations ({rows.length - visibleCount} remaining)</button></li>}
+      {rows.length > shownCount && <li><button className="chat-action" onClick={() => setVisibleCount(shownCount + 100)}>Show more operations ({rows.length - shownCount} remaining)</button></li>}
       {includeDiagnostics && <li><ExecutionDiagnostics execution={execution} /></li>}
     </ol>}
   </details>
@@ -322,7 +329,10 @@ function EarlierActivity({ sessionId, executionId, before, execution, workspaceR
   </details>
 }
 
-export function AgentTimeline({ execution, message, executionId, sessionId, fallbackText, choiceBodyContent, workspaceRoot, controls }: { execution: AgentExecution; message?: ChatMessage; executionId?: string; sessionId?: string; fallbackText?: string; choiceBodyContent?: string; workspaceRoot?: string; controls?: ActivityControls }) {
+export function AgentTimeline({ execution, message, executionId, sessionId, fallbackText, canAnswerChoice, workspaceRoot, controls, mediaMessages, restoreInput }: {
+  execution: AgentExecution; message?: ChatMessage; executionId?: string; sessionId?: string; fallbackText?: string
+  canAnswerChoice?: boolean; restoreInput?(inputId: string): Promise<void>; workspaceRoot?: string; controls?: ActivityControls; mediaMessages?: ChatMessage[]
+}) {
   const changesByPath = new Map<string, { path: string; changes: ChangePreview[] }>()
   for (const activity of execution.activities) for (const change of activity.changes ?? []) {
     if (activity.status === 'running') continue
@@ -359,34 +369,20 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
     ...execution,
     timeline: execution.timeline?.filter(event => event.createdAt >= historyBoundary.createdAt || event.kind !== 'text'),
   } : execution
-  const blocks = conversationActivityBlocks(visibleExecution, executionId, workspaceRoot)
-  if (choiceBodyContent !== undefined) {
-    const finalText = blocks.findLastIndex((block) => block.kind === 'text')
-    if (finalText >= 0) {
-      const block = blocks[finalText]
-      const progress = blocks.slice(0, finalText).flatMap((entry) => entry.kind === 'text' ? [entry.text] : []).join('')
-      if (block.kind === 'text' && choiceBodyContent.startsWith(progress)) {
-        const body = choiceBodyContent.slice(progress.length)
-        if (body.trim()) block.text = body
-        else blocks.splice(finalText, 1)
-      }
-    }
-  }
+  const blocks = conversationActivityBlocks(visibleExecution, executionId, workspaceRoot, message?.artifacts, mediaMessages)
+  const mediaJobs = new Map(mediaMessages?.map(job => [job.id, job]))
   const timelineHasText = blocks.some((block) => block.kind === 'text' && block.text.trim())
-  const fallback = choiceBodyContent ?? fallbackText
+  const fallback = fallbackText
   if (fallback?.trim() && !timelineHasText && !execution.activityHistory) {
-    const unplaced = blocks.findIndex((block) => block.kind === 'activity-group' && block.legacy)
+    const unplaced = blocks.findIndex((block) => block.kind === 'artifacts' || block.kind === 'activity-group' && block.legacy)
     blocks.splice(unplaced < 0 ? blocks.length : unplaced, 0, { kind: 'text', id: `fallback-${activitySectionId(execution, executionId)}`, text: fallback })
   }
   const lastActivityIndex = blocks.findLastIndex((block) => block.kind === 'activity-group')
+  const hasMediaJob = !!sessionId && !!message?.mediaJob
   const lastBlock = blocks.at(-1)
   const waitingForApproval = !!execution.approval || execution.streamPhase === 'waiting-approval'
   const hasQuestionStatus = !!sessionId && blocks.some(block => block.kind === 'interaction' &&
     (block.event.question?.status === 'pending' || block.event.question?.status === 'submitted'))
-  const activeGroupIndex = lastBlock?.kind === 'activity-group' && !lastBlock.legacy && !hasQuestionStatus &&
-    lastBlock.rows.some(({ activity }) => activity.status === 'running' ||
-      activity.subagent?.status === 'queued' || activity.subagent?.status === 'running') &&
-    message && showActivityShimmer(message) ? blocks.length - 1 : -1
   const diagnostics = hasExecutionDiagnostics(execution)
   const finalTextIndex = lastActivityIndex >= 0 ? blocks.findIndex((block, index) => index > lastActivityIndex && block.kind === 'text') : -1
   const combinedChangesIndex = changed.length || uncapturedFileOperations ? finalTextIndex >= 0 ? finalTextIndex : blocks.length : -1
@@ -395,19 +391,75 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
     : <details key="final-combined-changes" className="agent-timeline-change-summary"><summary><span>Final combined changes · diffs unavailable</span><ChevronRight size={13} aria-hidden="true" /></summary><div><div className="agent-timeline-change-row"><span>{uncapturedFileOperations} completed file {uncapturedFileOperations === 1 ? 'operation has' : 'operations have'} no identifiable file path or captured diff.</span></div></div></details>
   const sendCommand = controls ? desktop.athenaChatSession : desktop.chatSession
   const choiceIdentity = sessionId && executionId ? { conversationId: sessionId, messageId: executionId } : undefined
-  const liveChoice = lastBlock?.kind === 'text' && message?.status === 'streaming' && !message.nativeCodexQuestion &&
-    !hasQuestionStatus && choiceIdentity ? parseChoiceInteraction(lastBlock.text, choiceIdentity) : null
-  function renderText(text: string, index: number) {
-    const next = blocks[index + 1]
-    const receipt = next?.kind === 'interaction' && next.event.choicePrompt === text ? next.event : undefined
-    const live = index === blocks.length - 1 && !!liveChoice
-    const parsed = live ? liveChoice : receipt && choiceIdentity ? parseChoiceInteraction(text, choiceIdentity) : null
-    if (!parsed) return <ProgressMessage content={text}/>
-    return <>{parsed.bodyContent && <ProgressMessage content={parsed.bodyContent}/>}<ChatChoices key={parsed.interaction.question}
-      interaction={receipt && ['continued','accepted'].includes(receipt.delivery ?? '') ? {...parsed.interaction,status:'answered',answer:receipt.text} : parsed.interaction} disabled={!live} activeTurn
-      onAnswer={async answer => (await sendCommand({action:'turn-input',id:sessionId!,executionId:executionId!,inputId:crypto.randomUUID(),text:answer,choicePrompt:text})).ok}/></>
+  const choices = blocks.flatMap((block, index) => {
+    if (block.kind !== 'text' || !choiceIdentity) return []
+    const parsed = parseChoiceInteraction(block.text, choiceIdentity)
+    if (!parsed) return []
+    const native = blocks.some(candidate => candidate.kind === 'interaction' && candidate.event.question?.request.questions.some(question =>
+      question.question.trim() === parsed.interaction.question || question.options?.length === parsed.interaction.options.length &&
+      question.options.every((option, index) => option.label === parsed.interaction.options[index])))
+    return [{ index, block, parsed, native }]
+  })
+  const latestChoice = choices.findLast(choice => !choice.native)
+  const active = !!message && isStreaming(message)
+  // A blank line or a later timeline block closes a streamed list.
+  const unfinishedChoices = active && !!latestChoice && !latestChoice.parsed.optionsTerminated &&
+    !blocks.slice(latestChoice.index + 1).some(block => block.kind === 'text' || block.kind === 'activity-group' || block.kind === 'artifacts')
+  const stored = message?.interaction?.messageId === executionId && message?.interaction?.conversationId === sessionId ? message?.interaction : undefined
+  const receipts = new Map<number, TimelineEvent>()
+  const manualAnswers = new Map<string, string>()
+  for (const [i, choice] of choices.entries()) {
+    if (choice.native) continue
+    let allowManual = true
+    for (let j = choice.index + 1; j < (choices[i + 1]?.index ?? blocks.length); j++) {
+      const block = blocks[j]
+      if (block.kind === 'text' || (block.kind === 'interaction' && block.event.question)) allowManual = false
+      if (block.kind !== 'interaction' || block.event.kind !== 'user-input') continue
+      const event = block.event
+      if (event.choicePrompt) {
+        const parsed = parseChoiceInteraction(event.choicePrompt, choiceIdentity!)
+        if (parsed && sameChoice(parsed.interaction, choice.parsed.interaction)) receipts.set(choice.index, event)
+      } else if (allowManual && (event.delivery === 'accepted' || event.delivery === 'continued') && !event.attachments?.length) {
+        const answer = matchingChoiceOption(choice.parsed.interaction, event.text)
+        if (answer) {
+          receipts.set(choice.index, event)
+          manualAnswers.set(block.id, answer)
+        }
+      }
+      allowManual = false
+    }
   }
-  return <ActivityControlsContext.Provider value={{ controls, artifacts: message?.artifacts, messageId: message?.id ?? executionId }}><div id={activitySectionId(execution, executionId)} className="agent-timeline" aria-label="Live agent progress">
+  const receiptFor = (choice: NonNullable<typeof latestChoice>) => receipts.get(choice.index)
+  const latestDelivery = latestChoice && receiptFor(latestChoice)?.delivery
+  const canContinue = active && !hasQuestionStatus && !waitingForApproval && !!message && showActivityShimmer(message)
+  const waitingForChoice = canContinue && (!!latestChoice || !!stored && stored.status !== 'answered') &&
+    latestDelivery !== 'accepted' && latestDelivery !== 'continued'
+  // A streaming group stays active between tool results until a visible response follows it.
+  const activeHeader = lastBlock?.kind === 'activity-group' && !lastBlock.legacy && !hasQuestionStatus && !waitingForChoice && !hasMediaJob &&
+    message && showActivityShimmer(message) ? activeActivityHeader(lastBlock.rows) : undefined
+  function renderText(text: string, index: number) {
+    const choice = choices.find(entry => entry.index === index)
+    if (!choice) return <ProgressMessage content={text}/>
+    const { parsed, native } = choice
+    const receipt = receiptFor(choice)
+    const savedInteraction = stored && sameChoice(stored, parsed.interaction) ? stored : parsed.interaction
+    const acknowledged = receipt?.delivery === 'continued' || receipt?.delivery === 'accepted'
+    const enabled = choice === latestChoice && (active ? canContinue : canAnswerChoice)
+    const settling = choice === latestChoice && unfinishedChoices
+    return <>{parsed.bodyContent && <ProgressMessage content={parsed.bodyContent}/>}
+      {!native && <ChatChoices interaction={acknowledged ? {...savedInteraction,status:'answered',answer:receipt.text} : savedInteraction}
+        disabled={!enabled} settling={settling} delivery={receipt?.delivery} activeTurn
+        onAnswer={async answer => (await sendCommand({action:'turn-input',id:sessionId!,executionId:executionId!,inputId:crypto.randomUUID(),text:answer,choicePrompt:text})).ok}/>}
+      {parsed.followingContent && <ProgressMessage content={parsed.followingContent}/>}</>
+  }
+  function renderMediaJob(mediaMessageId: string) {
+    const job = mediaJobs.get(mediaMessageId)
+    return job && sessionId && <div id={job.artifacts?.length ? undefined : `chat-message-${job.id}`}>
+      <ProgressMessage content={job.content} />
+      <MediaJobControls sessionId={sessionId} message={job} context={controls?.context} />
+    </div>
+  }
+  return <ActivityControlsContext.Provider value={{ controls, messageId: message?.id ?? executionId }}><div id={activitySectionId(execution, executionId)} className="agent-timeline" aria-label="Live agent progress">
     {execution.activityHistory && sessionId && executionId && <EarlierActivity key={executionId}
       sessionId={sessionId} executionId={executionId} before={execution.activityHistory.before}
       execution={execution} workspaceRoot={workspaceRoot} controls={controls}/>}
@@ -416,15 +468,30 @@ export function AgentTimeline({ execution, message, executionId, sessionId, fall
       <PermissionDecisionRow decisions={execution.permissionDecisions} id={activitySectionId(execution, executionId)} />}
     {blocks.map((block, index) => <Fragment key={block.id}>
     {index === combinedChangesIndex && renderCombinedChanges()}
-    {block.kind === 'text' && renderText(block.text, index)}
+    {block.kind === 'text' && block.text.trim() && renderText(block.text, index)}
+    {block.kind === 'artifacts' && block.artifacts.length > 0 && sessionId && <ArtifactCards
+      containerId={block.mediaMessageId ? `chat-message-${block.mediaMessageId}` : undefined}
+      sessionId={sessionId} artifacts={block.artifacts}
+      job={block.mediaMessageId ? mediaJobs.get(block.mediaMessageId)?.mediaJob : message?.mediaJob} context={controls?.context} />}
+    {block.kind === 'media-job' && renderMediaJob(block.mediaMessageId)}
     {block.kind === 'interaction' && block.event.question && sessionId && <CodexQuestions eventId={block.id} record={block.event.question} sessionId={sessionId} active={message?.status === 'streaming'} submit={sendCommand}/>}
-    {block.kind === 'interaction' && block.event.kind === 'user-input' && <div className="turn-user-input"><small>{({
-      sending:'Sending your instruction',accepted:'You',queued:'Queued for the next turn',continued:'You · Sent in the next turn',unsent:'Follow-up not sent',unconfirmed:'Delivery unconfirmed',
-    })[block.event.delivery ?? 'accepted']}</small><p>{block.event.text}</p></div>}
+    {block.kind === 'interaction' && block.event.kind === 'user-input' && <UserMessageReceipt id={block.id} text={manualAnswers.get(block.id) ?? block.event.text ?? ''}
+      attachments={block.event.attachments} sessionId={sessionId} context={controls?.context}
+      restore={block.event.delivery === 'unsent' && restoreInput ? () => restoreInput(block.id) : undefined}
+      note={({
+      sending:'Sending your instruction',accepted:undefined,queued:'Queued for the next turn',continued:'Sent in the next turn',unsent:'Follow-up not sent',restored:'Restored to composer',unconfirmed:'Delivery unconfirmed',
+    })[block.event.delivery ?? 'accepted']} />}
     {block.kind === 'note' && <p className="agent-timeline-note">{block.text}</p>}
-    {block.kind === 'activity-group' && <ActivityGroup id={`${executionId ?? execution.startedAt}-${block.id}`} progressId={block.progressId} rows={block.rows} execution={execution} permissionDecisions={index === lastActivityIndex ? execution.permissionDecisions : undefined} sessionId={sessionId} workspaceRoot={workspaceRoot} includeDiagnostics={diagnostics && index === lastActivityIndex} shimmering={index === activeGroupIndex} />}
-  </Fragment>)}{combinedChangesIndex === blocks.length && renderCombinedChanges()}{activeGroupIndex < 0 && message && (!hasQuestionStatus || waitingForApproval) &&
-    <AgentLiveStatus message={message} waitingForChoice={!!liveChoice} />}</div></ActivityControlsContext.Provider>
+    {block.kind === 'compaction' && <ActivityRow row={block.row} standalone detailsPrefix={executionId ?? String(execution.startedAt)} sessionId={sessionId} canRevert={false} />}
+    {block.kind === 'activity-group' && <ActivityGroup id={`${executionId ?? execution.startedAt}-${block.id}`} progressId={block.progressId} rows={block.rows} execution={execution} permissionDecisions={index === lastActivityIndex ? execution.permissionDecisions : undefined} sessionId={sessionId} workspaceRoot={workspaceRoot} includeDiagnostics={diagnostics && index === lastActivityIndex} activeHeader={index === lastActivityIndex ? activeHeader : undefined} />}
+  </Fragment>)}
+    {stored && !choices.length && !hasQuestionStatus && sessionId && executionId &&
+      <ChatChoices interaction={stored} disabled={!(active ? canContinue : canAnswerChoice)} activeTurn
+        onAnswer={async answer => (await sendCommand({action:'turn-input',id:sessionId,executionId,inputId:crypto.randomUUID(),text:answer,choicePrompt:stored.question})).ok}/>}
+    {combinedChangesIndex === blocks.length && renderCombinedChanges()}
+    {hasMediaJob && <MediaJobControls sessionId={sessionId} message={message} context={controls?.context} />}
+    {!activeHeader && message && (!hasQuestionStatus || waitingForApproval) && !waitingForChoice &&
+    <AgentLiveStatus message={message} />}</div></ActivityControlsContext.Provider>
 }
 
 function ChangeReview({ change, sessionId, canRevert }: { change: ChangePreview; sessionId?: string; canRevert: boolean }) {
@@ -470,6 +537,7 @@ function ExecutionDiagnostics({ execution }: { execution: AgentExecution }) {
         <p>Requested {execution.routing.requestedModel ?? 'provider default'}{execution.modelId && ` · Actual ${execution.modelId}`}{execution.taskCheckpoint?.responseModel && ` · Provider reported ${execution.taskCheckpoint.responseModel}`}</p>
         {execution.routing.engine === 'cursor-acp' && <p>Cursor CLI {execution.routing.cliVersion} · {execution.routing.effectiveModel ?? 'Model unconfirmed'} · {execution.routing.nativeMode ?? 'Mode unconfirmed'}{execution.routing.nativeEffort && <> · {execution.routing.nativeEffort} effort</>}{execution.routing.nativeSessionId && <> · {execution.routing.sessionOperation === 'load' ? 'Loaded' : 'Session'} <code>{execution.routing.nativeSessionId}</code></>}</p>}
         <p>Conversation <code>{execution.routing.conversationId}</code>{execution.routing.accountId && <> · Account <code>{execution.routing.accountId}</code></>}</p>
+        {execution.routing.computerRoute && <p>Desktop controls · {execution.routing.computerRoute}<br />Thread <code>{execution.routing.nativeSessionId}</code>{execution.routing.nativeTurnId && <> · Turn <code>{execution.routing.nativeTurnId}</code></>}</p>}
         {execution.routing.workingDirectory && <p>Working directory <code>{execution.routing.workingDirectory}</code></p>}
         <p>{execution.routing.toolPath === 'codex-native' ? 'Codex native tools' : execution.routing.toolPath === 'cursor-native' ? 'Cursor native tools' : execution.routing.toolPath === 'antigravity-native' ? 'Antigravity native tools' : 'Athena-authorized tools'} · Provider fallback {execution.routing.fallback}</p>
       </> : execution.taskCheckpoint && <p>{execution.providerId} · Requested {execution.taskCheckpoint.requestedModel ?? execution.modelId ?? execution.taskCheckpoint.model}{execution.taskCheckpoint.requestedModel && execution.modelId && execution.taskCheckpoint.requestedModel !== execution.modelId && ` · Resolved ${execution.modelId}`} · {execution.taskCheckpoint.effort ?? 'auto'} effort{execution.taskCheckpoint.responseModel && ` · Provider reported ${execution.taskCheckpoint.responseModel}`}</p>}
@@ -482,14 +550,15 @@ function ExecutionDiagnostics({ execution }: { execution: AgentExecution }) {
   </details>
 }
 
-export function AgentActivity({ execution, executionId }: { execution: AgentExecution; executionId?: string }) {
+export function AgentActivity({ execution, executionId, error }: { execution: AgentExecution; executionId?: string; error?: string }) {
   const setPage = useAthena((state) => state.setPage)
   const working = execution.status === 'working' && !execution.finishedAt
   const hasActivity = execution.permissionDecisions?.length || execution.activities.some((activity) => !activity.parentActivityId && isVisibleActivity(activity))
   const recoveringCheckpoint = working && !hasActivity && execution.streamPhase === 'recovering' && execution.routing?.engine !== 'codex-app-server'
   const recovery = !working || !hasActivity ? execution.recovery : undefined
+  const budgetNotice = execution.budgetNotice && !error?.startsWith(execution.budgetNotice) ? execution.budgetNotice : undefined
   const blocked = execution.taskCheckpoint?.control?.status === 'blocked'
-  if (execution.status !== 'waiting-auth' && !execution.budgetNotice && !recovery && !recoveringCheckpoint && !blocked && !execution.streamDiagnostics?.length) return null
+  if (execution.status !== 'waiting-auth' && !budgetNotice && !recovery && !recoveringCheckpoint && !blocked && !execution.streamDiagnostics?.length) return null
   const reviewChanges = () => {
     const timeline = document.getElementById(activitySectionId(execution, executionId))
     const target = timeline?.querySelector('.agent-timeline-change-summary, .agent-inline-activity-group')
@@ -501,7 +570,7 @@ export function AgentActivity({ execution, executionId }: { execution: AgentExec
   }
   return <section className="agent-execution" aria-label="Agent activity">
     {execution.status === 'waiting-auth' && <div className="agent-auth-recovery" role="alert"><strong>Execution paused — ChatGPT connection expired</strong><p>Completed changes are preserved. Reconnect the same account in Settings → AI, review Activity, then use Continue unfinished task.</p><button className="chat-action" onClick={() => setPage('ai')}>Reconnect account</button>{!!execution.activities.length && <button className="chat-action" onClick={reviewChanges}>Review completed work</button>}</div>}
-    {execution.budgetNotice && <p className="chat-context-notice" role="status">{execution.budgetNotice}</p>}
+    {budgetNotice && <p className="chat-context-notice" role="status">{budgetNotice}</p>}
     {recovery && <p className="chat-context-notice" role="status">{working && recovery.continuing ? 'Continuing task…' : `${recovery.attempts} automatic ${recovery.reason === 'stream_interrupted' ? 'connection recovery' : 'output continuation'}${recovery.attempts === 1 ? '' : 's'}`}{working && recovery.continuing ? ` · attempt ${recovery.attempts}` : ''}</p>}
     {recoveringCheckpoint && <p className="chat-context-notice" role="status">Reconnecting to ChatGPT from the last checkpoint…</p>}
     {blocked && <p className="chat-context-notice" role="status">Execution ended with unresolved operations. Review their outcomes before continuing.</p>}

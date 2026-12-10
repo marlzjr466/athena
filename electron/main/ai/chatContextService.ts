@@ -239,7 +239,10 @@ export class ChatContextService {
       return { ok: true }
     }
     if (command.action === 'preview' || command.action === 'download') {
-      const attachment = [...session.attachments, ...session.messages.flatMap((message) => message.attachments ?? [])].find((entry) => entry.id === command.id)
+      const attachment = [...session.attachments, ...session.messages.flatMap(message => [
+        ...(message.attachments ?? []),
+        ...(message.execution?.timeline ?? []).flatMap(event => event.attachments ?? []),
+      ])].find((entry) => entry.id === command.id)
       if (!attachment) throw new ChatError('Attachment does not belong to this conversation.')
       if (attachment.origin !== 'paste' && !this.allowed()) throw new ChatError('Enable Personal File Access in Settings → Privacy before previewing or downloading this attachment.')
       if (command.action === 'download') {
@@ -691,7 +694,8 @@ export class ChatContextService {
     if (!requestedPages.size && !voiceOnly && !thirdPartyReadOnly && canUseTools && latestUser && /\b(?:image|picture|photo|paint|poster|illustrat|video|animate|gif|waterfall|artwork)/i.test(userText)) context.projectTools = combineTools(context.projectTools, this.chat.mediaTools(session, latestUser))
     if (!voiceOnly && !thirdPartyReadOnly && canUseTools && this.allowed() && this.artifacts) context.projectTools = combineTools(context.projectTools, createArtifactTools(this.artifacts,
       () => this.allowed() && this.chat.current().id === session.id && Boolean(this.chat.getSession(session.id)),
-      (name, input, requestSignal) => this.chat.beforeAction(name, input, requestSignal)))
+      (name, input, requestSignal) => this.chat.beforeAction(name, input, requestSignal),
+      artifact => this.chat.recordGeneratedArtifact(session.id, artifact)))
     if (files.some((file) => file.origin !== 'paste') || authorizedWorkspaces.length) { if (!this.allowed()) throw new ChatError('Personal File Access was disabled. No context was sent.'); if (signal.aborted) throw new ChatError('Cancelled.') }
     if (approvedFiles.some((file) => file.kind !== 'image') && canUseTools) {
       const attachmentIds = new Set(approvedFiles.map(file => file.id))

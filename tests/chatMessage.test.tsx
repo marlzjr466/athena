@@ -1,8 +1,12 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ChatMessage } from '../src/features/chat/ChatMessage'
-import type { ChatMessage as Message } from '../shared/chat'
-vi.mock('../src/services/desktop', () => ({ desktop: { copyChatText: vi.fn(async () => ({ ok: true })) } }))
+import type { ChatMessage as Message, GeneratedArtifact } from '../shared/chat'
+import type { TimelineEvent } from '../shared/agent'
+vi.mock('../src/services/desktop', () => ({ desktop: {
+  copyChatText: vi.fn(async () => ({ ok: true })),
+  chatContext: vi.fn(async () => ({ ok: true, assetUrl: 'athena://artifact/fixture' })),
+} }))
 const message: Message = { id: 'one', role: 'user', content: 'Hello\nWorld', status: 'complete', createdAt: 1 }
 describe('conversation message presentation', () => {
   it('keeps accessible role labels without visible author headings', () => {
@@ -47,7 +51,7 @@ describe('conversation message presentation', () => {
   })
   it('shows an early streaming indicator and no premature copy or retry', () => {
     render(<ChatMessage message={{ ...message, role: 'assistant', content: '', status: 'streaming' }} canRetry retryDisabled onRetry={() => {}} />)
-    expect(screen.getByRole('status')).toHaveTextContent('Thinking')
+    expect(screen.getByRole('status')).toHaveTextContent(/^Thinking\.\.\.$/)
     expect(screen.getByText('Thinking...')).toHaveClass('agent-status-shimmer')
     expect(screen.queryByRole('button')).toBeNull()
   })
@@ -64,12 +68,19 @@ describe('conversation message presentation', () => {
     const view = render(<ChatMessage message={{ ...reply, execution }} canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.queryByText('Thinking...')).toBeNull()
     expect(screen.getByText('Ran tests')).not.toHaveClass('agent-status-shimmer')
-    expect(screen.getByText('File read · Searched code')).toHaveClass('agent-status-shimmer')
+    expect(screen.getByText("Running sed -n '1,30p' src/app.ts && rg TODO src")).toHaveClass('agent-status-shimmer')
     view.rerender(<ChatMessage message={{ ...reply, execution: { ...execution, streamPhase: 'waiting-approval' } }} canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.getByText('Waiting for approval')).not.toHaveClass('agent-status-shimmer')
     expect(screen.getByText('File read · Searched code')).not.toHaveClass('agent-status-shimmer')
     const returned = { ...execution, activities: execution.activities.map(activity => ({ ...activity, status: 'complete' as const })) }
     view.rerender(<ChatMessage message={{ ...reply, execution: returned }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.queryByText('Thinking...')).toBeNull()
+    expect(screen.getByText('Searched code TODO')).toHaveClass('agent-status-shimmer')
+    const afterProgress = { ...returned, timeline: [
+      ...returned.timeline!, { id: 'update', kind: 'text' as const, text: 'The check passed.', createdAt: 5 },
+    ] }
+    view.rerender(<ChatMessage message={{ ...reply, execution: afterProgress }} canRetry retryDisabled onRetry={() => {}} />)
+    expect(screen.getByText('Read file · Searched code')).not.toHaveClass('agent-status-shimmer')
     expect(screen.getAllByText('Thinking...')).toHaveLength(1)
     expect(screen.getByText('Thinking...').compareDocumentPosition(screen.getByRole('timer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     for (const [status, executionStatus] of [['error', 'error'], ['stopped', 'cancelled']] as const) {
@@ -96,9 +107,10 @@ describe('conversation message presentation', () => {
     view.rerender(<ChatMessage message={{ ...reply, execution }} sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.getAllByText('Awaiting acknowledgment')).toHaveLength(1)
     expect(screen.queryByText('Thinking...')).toBeNull()
-    execution.timeline![0].question = { request, status: 'answered', resolvedAt: 3 }
+    execution.timeline![0].question = { request, status: 'answered', resolvedAt: 3, answers: { q: { answers: ['Continue with desktop verification'] } } }
     view.rerender(<ChatMessage message={{ ...reply, nativeCodexQuestion: undefined, execution }} sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.getAllByText('Thinking...')).toHaveLength(1)
+    expect(screen.getByRole('article', { name: 'Your message' }).querySelector('.chat-message-content')).toHaveTextContent('Continue with desktop verification')
 
     const choice = 'Which option should I use?\n\n1. Current version\n2. New version'
     view.rerender(<ChatMessage message={{ ...reply, nativeCodexQuestion: undefined, content: choice,
@@ -106,6 +118,80 @@ describe('conversation message presentation', () => {
       sessionId="thread" canRetry retryDisabled onRetry={() => {}} />)
     expect(screen.getByRole('button', { name: 'Submit answer' })).toBeVisible()
     expect(screen.getAllByText('Waiting for your answer')).toHaveLength(1)
+    expect(screen.queryByText('Thinking...')).toBeNull()
+  })
+  it('places generated images, videos, GIFs and documents between stable activity groups', async () => {
+    const getArtifact = (id: string, name: string, mimeType: string): GeneratedArtifact =>
+      ({ id, name, mimeType, createdAt: 99, size: 68, storageKey: id })
+    const artifacts = [
+      getArtifact('image-1', 'Storefront.png', 'image/png'),
+      getArtifact('image-2', 'Interior.png', 'image/png'),
+      getArtifact('video', 'Walkthrough.mp4', 'video/mp4'),
+      getArtifact('pdf', 'Receipt.pdf', 'application/pdf'),
+      getArtifact('gif', 'Preview.gif', 'image/gif'),
+    ]
+    const artifactEvent = (artifactId: string, createdAt: number): TimelineEvent =>
+      ({ id: `received-${artifactId}`, kind: 'artifact', artifactId, createdAt })
+    const operationEvent = (activityId: string, createdAt: number): TimelineEvent =>
+      ({ id: `started-${activityId}`, kind: 'activity', activityId, createdAt })
+    const events: TimelineEvent[] = [
+      { id: 'intro', kind: 'text', text: 'Preparing previews.', createdAt: 1 },
+      operationEvent('first', 2), artifactEvent('image-1', 3), artifactEvent('image-2', 4), operationEvent('second', 5),
+      { id: 'progress', kind: 'text', text: 'The preview is ready.\n\n```txt\nOK\n```', createdAt: 6 },
+      artifactEvent('video', 7), operationEvent('third', 8), artifactEvent('pdf', 9), operationEvent('fourth', 10),
+      artifactEvent('gif', 11), operationEvent('last', 12),
+    ]
+    const operations: NonNullable<Message['execution']>['activities'] = [
+      { id: 'first', tool: 'execute_command', label: 'render-previews', startedAt: 2, status: 'running' },
+      { id: 'second', tool: 'read_file', label: 'Read · preview.txt', startedAt: 5, status: 'complete' },
+      { id: 'third', tool: 'search_files', label: 'Find previews', startedAt: 8, status: 'complete' },
+      { id: 'fourth', tool: 'execute_command', label: 'check-output', startedAt: 10, status: 'complete' },
+      { id: 'last', tool: 'read_file', label: 'Read · final.txt', startedAt: 12, status: 'complete' },
+    ]
+    const reply = (count: number, settled = false, lateCompletion = false) => <ChatMessage sessionId="conversation"
+      message={{ ...message, role: 'assistant', content: 'Preparing previews.', status: settled ? 'complete' : 'streaming',
+        artifacts: artifacts.filter(artifact => events.slice(0, count).some(event => event.artifactId === artifact.id)),
+        execution: { startedAt: 1, updatedAt: 15, status: settled ? 'complete' : 'working', finishedAt: settled ? 15 : undefined,
+          timeline: JSON.parse(JSON.stringify(events.slice(0, count))),
+          activities: operations.filter(operation => events.slice(0, count).some(event => event.activityId === operation.id))
+            .map(operation => operation.id === 'first' && lateCompletion ? { ...operation, status: 'complete', finishedAt: 7 }
+              : !settled && events[count - 1]?.activityId === operation.id ? { ...operation, status: 'running' } : operation),
+        },
+      }} canRetry={false} retryDisabled={false} onRetry={() => {}} />
+    const view = render(reply(2))
+    const groups = () => [...view.container.querySelectorAll('.agent-inline-activity-group')]
+    const media = () => [...view.container.querySelectorAll('.chat-artifacts')]
+    const headerShimmers = (group: Element) => !!group.querySelector('.agent-inline-activity-summary.agent-status-shimmer')
+    const precedes = (first: Node, second: Node) => expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const original = groups()[0]
+    expect(headerShimmers(original)).toBe(true)
+    fireEvent.click(original.querySelector('summary')!)
+    view.rerender(reply(3))
+    const firstOutput = media()[0]
+    precedes(original, firstOutput)
+    precedes(firstOutput, screen.getByText('Running tools...'))
+    expect(headerShimmers(original)).toBe(false)
+    view.rerender(reply(5))
+    expect(media()[0]).toBe(firstOutput)
+    expect(firstOutput.querySelectorAll('figure')).toHaveLength(2)
+    precedes(firstOutput, groups()[1])
+    expect(headerShimmers(groups()[1])).toBe(true)
+    expect(screen.queryByText('Thinking...')).toBeNull()
+    view.rerender(reply(7, false, true))
+    expect(groups()[0]).toBe(original)
+    expect(original).toHaveAttribute('open')
+    const video = media()[1]
+    await waitFor(() => expect(video.querySelector('video')).toBeInTheDocument())
+    precedes(video, screen.getByText('Thinking...'))
+    precedes(screen.getByText('Thinking...'), screen.getByRole('timer'))
+    expect(groups().some(headerShimmers)).toBe(false)
+    view.rerender(reply(12))
+    for (const [index, output] of media().entries()) precedes(output, groups()[index + 1])
+    expect(view.container.querySelectorAll('.chat-generated-image')).toHaveLength(4)
+    expect(screen.getByRole('button', { name: 'Save Receipt.pdf' })).toBeVisible()
+    view.rerender(reply(12, true, true))
+    expect(groups()[0]).toBe(original)
+    expect(groups().some(headerShimmers)).toBe(false)
     expect(screen.queryByText('Thinking...')).toBeNull()
   })
   it('places duration before the footer, omits source evidence and usage panels, and puts time beside AI actions', () => {

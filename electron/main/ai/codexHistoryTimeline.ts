@@ -7,11 +7,14 @@ import type { ThreadItemEntry } from './codexProtocol/v2/ThreadItemEntry'
 export function restoreCodexTimeline(execution: AgentExecution, items: ThreadItemEntry[], completed: boolean): void {
   const activities = new Map(execution.activities.map((activity) => [activity.id, activity]))
   const nativeIds = new Set(items.map(({ item }) => item.id))
-  const oldCompactions = execution.activities.filter((activity) => activity.tool === 'codex.contextCompaction' && !nativeIds.has(activity.id))
-  const unmatchedCompactions = items.filter(({ item }) => item.type === 'contextCompaction' && !activities.has(item.id))
-  const aliases = new Map(oldCompactions.length === unmatchedCompactions.length
-    ? unmatchedCompactions.map(({ item }, index) => [item.id, oldCompactions[index].id])
-    : [])
+  const aliases = new Map(execution.activities.flatMap(activity => activity.nativeCompactionId
+    ? [[activity.nativeCompactionId, activity.id] as const] : []))
+  const oldCompactions = execution.activities.filter(activity => activity.tool === 'codex.contextCompaction' &&
+    !activity.nativeCompactionId && !nativeIds.has(activity.id))
+  const unmatchedCompactions = items.filter(({ item }) => item.type === 'contextCompaction' && !activities.has(item.id) && !aliases.has(item.id))
+  if (oldCompactions.length === unmatchedCompactions.length) {
+    unmatchedCompactions.forEach(({item}, index) => aliases.set(item.id, oldCompactions[index].id))
+  }
   const recorded = coalesceTimelineText(execution.timeline ?? [])
   const saved = new Map(recorded.flatMap((event) => {
     const id = event.activityId ?? event.textItemId

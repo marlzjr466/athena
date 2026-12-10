@@ -26,8 +26,9 @@ const failed = (text: string): DynamicToolCallResponse => ({success:false, conte
 
 /** A single native turn owns these receipts. Lost transports never recreate an executor. */
 export class NativeComputerCalls {
-  private readonly abort = new AbortController()
+  private abort = new AbortController()
   private readonly receipts = new Map<string, {signature:string; result:Promise<DynamicToolCallResponse>}>()
+  private readonly imageReceipts: string[] = []
   private resolveReady!: (identity?: {threadId:string;turnId:string}) => void
   private readonly ready = new Promise<{threadId:string;turnId:string} | undefined>(resolve => { this.resolveReady = resolve })
   constructor(private readonly tools?: ProjectTools) {}
@@ -35,10 +36,15 @@ export class NativeComputerCalls {
   accept(threadId:string, turnId:string) { this.resolveReady({threadId,turnId}) }
   stop() { this.abort.abort(); this.resolveReady() }
 
+  // Called only after Chat verifies the same live native turn on a new transport.
+  // Retain receipts so a repeated call ID cannot dispatch input twice.
+  reconnect() { this.abort = new AbortController() }
+
   async dispatch(call: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
     const owner = await this.ready
     const tools = this.tools
-    if (!owner || this.abort.signal.aborted || owner.threadId !== call.threadId || owner.turnId !== call.turnId)
+    if (owner && owner.threadId !== call.threadId) return failed('Desktop input is owned by the parent thread. Return the visual step to the parent so it can inspect the authorized target and share the verified result.')
+    if (!owner || this.abort.signal.aborted || owner.turnId !== call.turnId)
       return failed('This call is outside the current verified automation turn. No action was performed.')
     const name=tools?.bindComputerTurn ? cuaToolNames.get(call.tool)??call.tool : call.tool
     if (!tools || call.namespace != null || typeof call.callId !== 'string' || !call.callId || !tools.definitions.some(d=>d.name===name))
@@ -49,18 +55,32 @@ export class NativeComputerCalls {
     const signature = createHash('sha256').update(call.tool).update('\0').update(args).digest('hex')
     const existing = this.receipts.get(call.callId)
     if (existing) return existing.signature === signature ? existing.result : failed('Codex reused a tool call ID for a different action.')
-    if (this.receipts.size >= (tools.maxCalls ?? 100)) return failed('This turn reached its computer tool call limit.')
-    const result = this.execute(tools, {...call,tool:name})
+    if (!tools.chatOperationBudget && this.receipts.size >= (tools.maxCalls ?? 100)) return failed('This turn reached its computer tool call limit.')
+    // Keep the transport ledger bounded even if a peer floods it with rejected requests.
+    if (tools.chatOperationBudget && this.receipts.size >= Math.max(512, (tools.maxCalls ?? 100)*4))
+      return failed('Athena stopped accepting computer requests because the native replay ledger is full. Review the saved verification before continuing.')
+    const result = this.execute(tools, {...call,tool:name}, this.abort.signal)
     this.receipts.set(call.callId,{signature,result})
-    return result
+    const response = await result
+    if (tools.chatOperationBudget && response.contentItems.some(item=>item.type==='inputImage')) {
+      this.imageReceipts.push(call.callId)
+      const oldest=this.imageReceipts.length>3 ? this.imageReceipts.shift() : undefined
+      const saved=oldest && this.receipts.get(oldest)
+      if (saved) {
+        const original=await saved.result
+        saved.result=Promise.resolve({...original,contentItems:original.contentItems.filter(item=>item.type!=='inputImage')
+          .concat({type:'inputText',text:'This capture was previously delivered. Request a fresh observation if its pixels are needed.'})})
+      }
+    }
+    return response
   }
 
-  private async execute(tools: ProjectTools, call: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
+  private async execute(tools: ProjectTools, call: DynamicToolCallParams, signal: AbortSignal): Promise<DynamicToolCallResponse> {
     try {
       tools.assertAccess()
-      this.abort.signal.throwIfAborted()
-      const raw = await tools.execute(call.tool,call.arguments,this.abort.signal)
-      this.abort.signal.throwIfAborted()
+      signal.throwIfAborted()
+      const raw = await tools.execute(call.tool,call.arguments,signal)
+      signal.throwIfAborted()
       const receipt:unknown = JSON.parse(raw)
       if (!receipt || typeof receipt !== 'object' || !('ok' in receipt) || typeof receipt.ok !== 'boolean')
         return failed('The executor returned no verified outcome. Check the target before retrying.')
@@ -72,7 +92,7 @@ export class NativeComputerCalls {
       }
       return {success:receipt.ok,contentItems:contentItems.length ? contentItems : [{type:'inputText',text:raw}]}
     } catch (error) {
-      return failed(this.abort.signal.aborted ? 'Computer use was interrupted. Verify the target before retrying.' :
+      return failed(signal.aborted ? 'Computer use was interrupted. Verify the target before retrying.' :
         error instanceof ChatError ? error.userMessage : 'The local computer tool failed. Check automation history before retrying.')
     }
   }

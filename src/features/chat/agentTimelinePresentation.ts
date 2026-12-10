@@ -1,11 +1,14 @@
 import { isReasoningActivity } from '../../../shared/agent'
 import { coalesceTimelineText, type AgentActivity, type AgentExecution, type TimelineEvent } from '../../../shared/agent'
+import type { ChatMessage, GeneratedArtifact } from '../../../shared/chat'
 
 export type ActivityFamily = 'explore' | 'search' | 'terminal' | 'edit' | 'other'
 export type TimelineBlock =
   | { kind: 'text'; id: string; text: string }
   | { kind: 'interaction'; id: string; event: TimelineEvent }
   | { kind: 'note'; id: string; text: string }
+  | { kind: 'artifacts'; id: string; artifacts: GeneratedArtifact[]; mediaMessageId?: string }
+  | { kind: 'media-job'; id: string; mediaMessageId: string }
   | { kind: 'activity-group'; id: string; progressId?: string; activities: AgentActivity[]; legacy?: boolean }
 
 export function activitySectionId(execution: AgentExecution, executionId?: string): string {
@@ -25,7 +28,51 @@ export function isVisibleActivity(activity: AgentActivity): boolean {
 }
 
 export function commandPreview(activity: AgentActivity): string {
-  return (activity.rawCommand ?? operationLabel(activity)).trim().replace(/^(?:(?:\/[\w.-]+)+\/)?(?:bash|sh|zsh)\s+-l?c\s+(['"])([\s\S]*)\1$/, '$2')
+  const label = activity.label?.trim()
+  const source = activity.rawCommand?.trim() || (label && label !== activity.tool && !/^(?:command running|preparing command|ran (?:a )?command|running (?:a )?command[.…]*|execute_command)$/i.test(label) ? operationLabel(activity) : '')
+  return source.trim().replace(/^(?:(?:\/[\w.-]+)+\/)?(?:bash|sh|zsh)\s+-l?c\s+(['"])([\s\S]*)\1$/, '$2')
+}
+
+/** Media jobs still own their files and controls when presented inside the turn that started them. */
+export function conversationMessageRows(messages: ChatMessage[]): Array<{ message: ChatMessage; mediaMessages?: ChatMessage[] }> {
+  const byId = new Map(messages.map(message => [message.id, message]))
+  const children = new Map<string, ChatMessage[]>()
+  const inTimeline = new Set<string>()
+  for (const parent of messages) for (const event of parent.execution?.timeline ?? []) {
+    if (event.kind !== 'media-job' || !event.mediaMessageId || inTimeline.has(event.mediaMessageId)) continue
+    const job = byId.get(event.mediaMessageId)
+    if (parent.role !== 'assistant' || job?.role !== 'assistant' || !job.mediaJob || job.id === parent.id) continue
+    const jobs = children.get(parent.id) ?? []
+    jobs.push(job)
+    children.set(parent.id, jobs)
+    inTimeline.add(job.id)
+  }
+  return messages.filter(message => !inTimeline.has(message.id) && (!message.queuedFrom || !byId.has(message.queuedFrom)))
+    .map(message => ({ message, mediaMessages: children.get(message.id) }))
+}
+
+/** Older replies saved files without recording their position in the timeline. */
+function legacyArtifactEvents(events: TimelineEvent[], execution: AgentExecution, artifacts: GeneratedArtifact[], mediaOwner: Map<string, string>): Map<number, TimelineEvent[]> {
+  const recorded = new Set(events.flatMap(event => event.kind === 'artifact' && event.artifactId ? [event.artifactId] : []))
+  const receipts = new Map(execution.activities.flatMap(activity => activity.artifactId ? [[activity.artifactId, activity] as const] : []))
+  const positions = new Map<number, TimelineEvent[]>()
+  const unplaced = artifacts.filter(artifact => !recorded.has(artifact.id)).map(artifact => {
+    const receipt = receipts.get(artifact.id)
+    // History imports may store the file long after the generation completed.
+    const createdAt = receipt?.finishedAt ?? artifact.createdAt
+    const anchor = receipt ? events.findIndex(event => event.activityId === receipt.id) : -1
+    const next = createdAt >= execution.startedAt
+      ? events.findIndex((event, index) => index > anchor && event.kind !== 'started' && event.createdAt >= createdAt)
+      : -1
+    return { index: next < 0 ? events.length : next, event: { id: `artifact-${artifact.id}`, kind: 'artifact' as const, artifactId: artifact.id,
+      mediaMessageId: mediaOwner.get(artifact.id), createdAt } }
+  })
+  for (const { index, event } of unplaced.sort((a, b) => a.event.createdAt - b.event.createdAt)) {
+    const existing = positions.get(index) ?? []
+    existing.push(event)
+    positions.set(index, existing)
+  }
+  return positions
 }
 
 /**
@@ -33,20 +80,53 @@ export function commandPreview(activity: AgentActivity): string {
  * in event order immediately after the progress update that preceded them. Activities without
  * a persisted event link are kept in a separate legacy group rather than guessed from time.
  */
-export function timelineBlocks(execution: AgentExecution, executionId?: string): TimelineBlock[] {
+export function timelineBlocks(execution: AgentExecution, executionId?: string, responseArtifacts: GeneratedArtifact[] = [], mediaMessages: ChatMessage[] = []): TimelineBlock[] {
   const activities = new Map(execution.activities.filter(isVisibleActivity).map((activity) => [activity.id, activity]))
+  const mediaArtifacts = mediaMessages.flatMap(message => (message.artifacts ?? []).map(artifact => ({ artifact, mediaId: message.id })))
+  const artifacts = new Map([...responseArtifacts, ...mediaArtifacts.map(entry => entry.artifact)]
+    .filter(artifact => !artifact.activityImageHash).map(artifact => [artifact.id, artifact]))
+  const events = coalesceTimelineText(execution.timeline ?? [])
+  const legacyArtifacts = legacyArtifactEvents(events, execution, [...artifacts.values()], new Map(mediaArtifacts.map(entry => [entry.artifact.id, entry.mediaId])))
   const blocks: TimelineBlock[] = []
   const seenIds = new Set<string>()
+  const seenArtifacts = new Set<string>()
   let currentProgressId: string | undefined
   let currentActivityGroup: Extract<TimelineBlock, { kind: 'activity-group' }> | undefined
   const flushActivityGroup = () => {
     if (currentActivityGroup) blocks.push(currentActivityGroup)
     currentActivityGroup = undefined
   }
-  for (const event of coalesceTimelineText(execution.timeline ?? [])) {
+  const addArtifact = (event: TimelineEvent) => {
+    if (!event.artifactId || seenArtifacts.has(event.artifactId)) return
+    seenArtifacts.add(event.artifactId)
+    flushActivityGroup()
+    const artifact = artifacts.get(event.artifactId)
+    const previous = blocks.at(-1)
+    if (previous?.kind === 'artifacts' && previous.mediaMessageId === event.mediaMessageId) {
+      if (artifact) previous.artifacts.push(artifact)
+      currentProgressId = previous.id
+    } else {
+      // A deleted file still marks the boundary between its adjacent groups.
+      blocks.push({ kind: 'artifacts', id: event.id, artifacts: artifact ? [artifact] : [], mediaMessageId: event.mediaMessageId })
+      currentProgressId = event.id
+    }
+  }
+  for (const [index, event] of events.entries()) {
+    legacyArtifacts.get(index)?.forEach(addArtifact)
+    if (event.kind === 'artifact') {
+      addArtifact(event)
+      continue
+    }
+    if (event.kind === 'media-job' && event.mediaMessageId) {
+      flushActivityGroup()
+      blocks.push({ kind: 'media-job', id: event.id, mediaMessageId: event.mediaMessageId })
+      currentProgressId = event.id
+      continue
+    }
     if (event.kind === 'question' || event.kind === 'user-input') {
       flushActivityGroup()
       blocks.push({kind:'interaction',id:event.id,event})
+      if (event.kind === 'question') currentProgressId = event.id
       continue
     }
     if (event.kind !== 'activity') {
@@ -80,6 +160,7 @@ export function timelineBlocks(execution: AgentExecution, executionId?: string):
     legacyIds.add(activity.id); return true
   }).sort((left, right) => left.startedAt - right.startedAt)
   if (legacyActivities.length) blocks.push({ kind: 'activity-group', id: activitySectionId(execution, executionId), activities: legacyActivities, legacy: true })
+  legacyArtifacts.get(events.length)?.forEach(addArtifact)
   return blocks
 }
 
@@ -195,5 +276,6 @@ export function operationLabel(activity: AgentActivity): string {
     return paths.length > 1 ? `${paths.length} files` : paths[0] || activityTarget(activity) || 'Project files'
   }
   if (family === 'explore' || family === 'search') return activityTarget(activity) || 'Project files'
-  return activity.label && activity.label !== activity.tool.replaceAll('_', ' ') ? activity.label : 'Project operation'
+  const tool = activity.tool.split('.').at(-1)?.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').trim()
+  return activity.label?.trim() || tool || 'Project operation'
 }

@@ -66,6 +66,21 @@ describe('unified agent activity presentation', () => {
     expect(operationLabel(run.activities[3])).toBe('git status')
   })
 
+  it('places historically imported images by their generation receipt and keeps deleted output boundaries', () => {
+    const run = execution([
+      { ...activity('draw', 'codex.imageGeneration', 'Generate image'), finishedAt: 2, artifactId: 'new-image' },
+      activity('inspect', 'read_file', 'Inspect the project'),
+      activity('verify', 'run_tests', 'Verify changes'),
+    ], [{ text: 'Preparing the preview.' }, 'draw', 'inspect', 'verify'])
+    run.timeline!.splice(3, 0, { id: 'deleted-file', kind: 'artifact', artifactId: 'missing-document', createdAt: 3 })
+    const blocks = timelineBlocks(run, 'reply', [
+      { id: 'new-image', name: 'Preview.png', storageKey: 'preview.png', createdAt: 200, size: 32, mimeType: 'image/png' },
+      { id: 'viewed-image', name: 'Viewed image.png', storageKey: 'viewed.png', createdAt: 1, size: 32, mimeType: 'image/png', activityImageHash: 'hash' },
+    ])
+    expect(blocks.map(block => block.kind === 'activity-group' ? block.activities.map(op => op.id) : block.kind === 'artifacts'
+      ? block.artifacts.map(item => item.id) : block.kind)).toEqual(['text', ['draw'], ['new-image'], ['inspect'], [], ['verify']])
+  })
+
   it('retains failures and commentary without duplicating sections', () => {
     const run = execution([
       activity('a', 'read_file', 'read file · src/a.ts'),

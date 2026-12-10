@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Film, ImagePlay, Pencil, Plus, RotateCw, Trash2 } from 'lucide-react'
 import type { ChatMessage } from '../../../shared/chat'
 import { isVideoOperation, type MediaJob, type MediaOperation } from '../../../shared/mediaGeneration'
 import { desktop } from '../../services/desktop'
@@ -108,6 +109,8 @@ export function MediaRevision({
 }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState('')
+  const revisionLabel = video ? 'Extend video' : 'Animate image'
+  const RevisionIcon = video ? Plus : Film
   async function compose(operation: MediaOperation) {
     setBusy(true)
     setError('')
@@ -128,32 +131,38 @@ export function MediaRevision({
     }
   }
   return (
-    <div className="media-revision">
+    <>
       <button
         type="button"
-        className="chat-action"
+        className="chat-action chat-icon-action"
+        aria-label="Edit"
+        title="Edit"
         disabled={busy}
         onClick={() => void compose(video ? 'edit-video' : 'edit-image')}
       >
-        Edit
+        <Pencil size={16} aria-hidden="true" />
       </button>
       <button
         type="button"
-        className="chat-action"
+        className="chat-action chat-icon-action"
+        aria-label={revisionLabel}
+        title={revisionLabel}
         disabled={busy}
         onClick={() => void compose(video ? 'extend-video' : 'animate')}
       >
-        {video ? 'Extend video' : 'Animate image'}
+        <RevisionIcon size={16} aria-hidden="true" />
       </button>
       {!video && (
-        <button type="button" className="chat-action" disabled={busy} onClick={() => void compose('gif')}>
-          Create GIF
+        <button type="button" className="chat-action chat-icon-action" aria-label="Create GIF" title="Create GIF" disabled={busy} onClick={() => void compose('gif')}>
+          <ImagePlay size={16} aria-hidden="true" />
         </button>
       )}
       {job && (
         <button
           type="button"
-          className="chat-action"
+          className="chat-action chat-icon-action"
+          aria-label="Regenerate"
+          title="Regenerate"
           disabled={busy}
           onClick={async () => {
             setBusy(true)
@@ -176,13 +185,15 @@ export function MediaRevision({
             }
           }}
         >
-          Regenerate
+          <RotateCw size={16} aria-hidden="true" />
         </button>
       )}
       {parentId && (
         <button
           type="button"
-          className="chat-action"
+          className="chat-action chat-icon-action"
+          aria-label="Delete file"
+          title="Delete file"
           disabled={busy}
           onClick={async () => {
             try {
@@ -197,10 +208,10 @@ export function MediaRevision({
             }
           }}
         >
-          Delete file
+          <Trash2 size={16} aria-hidden="true" />
         </button>
       )}
-      {error && <p role="alert">{error}</p>}
-    </div>
+      {error && <p role="alert" className="chat-error">{error}</p>}
+    </>
   )
 }

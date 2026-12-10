@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatController } from '../electron/main/ai/chatController'
 import { NativeActionRegistry } from '../electron/main/ai/nativeActionRegistry'
+import { voiceDesktopActions } from '../electron/main/ai/voiceDesktopActions'
 import type { AIProvider } from '../electron/main/ai/AIProvider'
 import { defaultSettings } from '../shared/settings'
 import { automationPermissionDefaults, type AutomationPermission } from '../shared/automation'
@@ -34,15 +35,16 @@ function setup(models = [{ slug: 'gpt-6', displayName: 'GPT-6' }], userText = "C
   const desktop = { openApplicationByVoice: vi.fn(async () => ({ ok: true, status: 'completed', message: 'The application is running.' })), openURLByVoice: vi.fn(async () => ({ ok: true, status: 'submitted', message: 'URL submitted.' })) }
   const audit = { record: vi.fn(async () => {}) }
   const confirmDelete = vi.fn(async () => false)
+  const confirmDesktopAction = vi.fn(async () => false)
   const requestAutomationPermission = vi.fn(async (permission: AutomationPermission) => {
     if (approvePermissions) settings.automationPermissions[permission] = true
     return approvePermissions
   })
   const openExternalURL = vi.fn(async (url: string) => ({ ok: true, message: `macOS accepted ${new URL(url).host} for opening in the current default browser. Page loading was not verified.` }))
-  const registry = new NativeActionRegistry({ controller: controller as never, onlineChat, localAthenaChat, validateLocalModel: async model => model === 'qwen3:8b', chatGPT: chatGPT as never, permissions: permissions as never, desktop: desktop as never, openExternalURL, requestAutomationPermission, audit: audit as never, confirmDelete })
+  const registry = new NativeActionRegistry({ controller: controller as never, onlineChat, localAthenaChat, validateLocalModel: async model => model === 'qwen3:8b', chatGPT: chatGPT as never, permissions: permissions as never, desktop: desktop as never, openExternalURL, requestAutomationPermission, audit: audit as never, confirmDelete, confirmDesktopAction })
   const tools = registry.createTools({ localChat, userText, requestId, voiceOnly: true })
   const call = async (name: string, input: unknown, signal = new AbortController().signal) => JSON.parse(await tools.execute(name, input, signal)) as { ok: boolean; message?: string; sessionId?: string; model?: string; sentMessageId?: string; duplicate?: boolean }
-  return { onlineChat, localChat, localAthenaChat, controller, chatGPT, permissions, desktop, audit, confirmDelete, requestAutomationPermission, openExternalURL, registry, tools, call, onlineResponse }
+  return { onlineChat, localChat, localAthenaChat, controller, chatGPT, permissions, desktop, audit, confirmDelete, confirmDesktopAction, requestAutomationPermission, openExternalURL, registry, tools, call, onlineResponse }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -307,6 +309,34 @@ describe('local Athena native action registry', () => {
 })
 
 describe('Codex contextual computer steps', () => {
+  it('reads a chat project page when navigation is forbidden and rejects a navigation request',async()=>{
+    const app=setup(undefined,undefined,{browserInteraction:true})
+    const preferredComputer=vi.fn(async()=>({ok:true,verified:true}))
+    try {
+      app.registry.register(voiceDesktopActions(app.desktop as never,{} as never).filter(a=>a.id==='athena.browser.action'))
+      const t=app.registry.createTools({localChat:app.localChat,requestId:crypto.randomUUID(),
+        userText:'Inspect the project page. Do not navigate.',voiceOnly:false,providerBound:true,preferredComputer,reviewComputerStep:vi.fn()})
+      const signal=new AbortController().signal
+      expect(JSON.parse(await t.execute('athena_browser_action',{action:'inspect'},signal)).ok).toBe(true)
+      expect(JSON.parse(await t.execute('athena_browser_action',{action:'open',url:'https://example.org'},signal)).ok).toBe(false)
+      expect(preferredComputer).toHaveBeenCalledOnce()
+    } finally { app.onlineChat.dispose();app.localChat.dispose();app.localAthenaChat.dispose() }
+  })
+  it('presents one targeted review for a sensitive contextual desktop action', async () => {
+    const app = setup(undefined, undefined, {desktopUIInteraction:true})
+    const generic = vi.fn(async () => true)
+    const perform = vi.fn(async () => ({ok:true,verified:true}))
+    try {
+      app.registry.register(voiceDesktopActions(app.desktop as never,{} as never).filter(action => action.id === 'athena.desktop.clickAccessibleElement'))
+      const tools = app.registry.createTools({localChat:app.localChat,userText:'Continue the workflow.',requestId:crypto.randomUUID(),voiceOnly:false,
+        providerBound:true,preferredComputer:perform,reviewComputerStep:generic})
+      const result = await tools.execute('athena_desktop_click_accessible_element',{app:'chrome',label:'Delete item'},new AbortController().signal)
+      expect(JSON.parse(result).ok).toBe(false)
+      expect(generic).not.toHaveBeenCalled()
+      expect(app.confirmDesktopAction).toHaveBeenCalledOnce()
+      expect(perform).not.toHaveBeenCalled()
+    } finally {app.onlineChat.dispose();app.localChat.dispose();app.localAthenaChat.dispose()}
+  })
   it('asks for the exact proposed contextual action and keeps native permissions authoritative', async () => {
     const app = setup()
     const approve = vi.fn(async () => true)

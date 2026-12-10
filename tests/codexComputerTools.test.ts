@@ -397,6 +397,23 @@ describe('Codex computer-use tools', () => {
       await turn.dispose?.()
     }
   })
+  it('keeps native call receipts when a verified chat turn reconnects', async()=>{
+    const f=setup(),turn=f.turn('chat:fixture'),calls=new NativeComputerCalls(turn)
+    const call={threadId:'thread',turnId:'turn',callId:'first',namespace:null,tool:'athena_browser_action',arguments:{action:'inspect'}}
+    try {
+      calls.accept('thread','turn')
+      const first=await calls.dispatch(call)
+      expect(first.success).toBe(true)
+      calls.stop()
+      expect((await calls.dispatch({...call,callId:'offline'})).success).toBe(false)
+      calls.reconnect()
+      expect(await calls.dispatch(call)).toEqual(first)
+      expect((await calls.dispatch({...call,turnId:'another'})).success).toBe(false)
+      expect((await calls.dispatch({...call,callId:'second'})).success).toBe(true)
+      expect(f.registry.execute).toHaveBeenCalledTimes(2)
+    } finally {calls.stop();await turn.dispose?.()}
+  })
+
   it('records only a successful verified submit-search for this turn’s exact parsed query',async()=>{
     const f=setup(),turn=f.turn('voice:search','Please search for piano music')
     const inspect=()=>turn.execute('athena_browser_action',{action:'inspect'},signal)
@@ -473,6 +490,21 @@ describe('Codex computer-use tools', () => {
     expect(t.verifiedResults()).toEqual(['Observed the approved Google Chrome window.'])
     f.manager.forget('chat:1')
     expect(f.driver.dispose).toHaveBeenCalledOnce()
+  })
+  it('sends unchanged chat pixels again after context compaction',async()=>{
+    const {manager,registry,confirm,driver}=setup()
+    const openWindow=vi.fn(async()=>driver)
+    const turn=manager.forTurn({owner:'chat:fixture',chatSession:'fixture',objective:'Inspect the test window',
+      registry,confirm,check:vi.fn(),openWindow,approveEachCapture:true})
+    const capture=async()=>turn.formatOutput?.(await turn.execute('athena_capture_window',{app:'chrome'},signal))
+    try {
+      expect(await capture()).toHaveLength(2)
+      expect(await capture()).toHaveLength(1)
+      expect(await capture()).toHaveLength(2)
+      turn.invalidate?.()
+      expect(await capture()).toHaveLength(2)
+      expect(openWindow).toHaveBeenCalledTimes(4)
+    } finally { await turn.dispose?.() }
   })
   it('treats changed pixels or a generic UI delta as input evidence, never a verified objective', async () => {
     const f = setup(), t = f.turn('voice:1')

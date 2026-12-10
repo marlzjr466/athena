@@ -103,7 +103,7 @@ describe('slash command composer', () => {
       const input = await screen.findByRole('textbox', { name: 'Message Athena' })
       await waitFor(() => expect(input).not.toBeDisabled())
       fireEvent.click(screen.getByRole('radio', { name: 'Vue' }))
-      fireEvent.click(screen.getByRole('button', { name: 'Send choice' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }))
       await waitFor(() => expect(mocks.sendChat).toHaveBeenCalledWith({ text: 'Vue', sessionId, requestId: expect.any(String) }))
       expect(input).toHaveValue('Unsent draft')
     } finally { view.unmount() }

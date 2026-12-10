@@ -266,3 +266,15 @@ it.each([false,true])('selects the actual titled result when a sidebar link matc
   await expect(run({action:'video-result',index:2})).resolves.toMatchObject({ok:true,verified:true})
   expect(input).toEqual([14])
 })
+
+it('reports native computer-use quotas without disclosing the returned screen text or reconnecting',async()=>{
+  const t=transport(),manager=new CodexCua(),stop=vi.fn()
+  try {
+    const call=await manager.application('chat:budget',t.binding,'com.google.Chrome',signal,undefined,undefined,stop)
+    t.request.mockResolvedValueOnce({isError:true,content:[{type:'text',text:'Operation limit reached (8/8)\nprivate fixture page'}]})
+    await expect(call('inspect','Inspect')).rejects.toThrow('provider limit (8/8)')
+    expect(stop).toHaveBeenCalledOnce()
+    expect(stop.mock.calls[0][0]).not.toContain('private')
+    expect(t.request.mock.calls.filter(([method])=>method==='thread/start')).toHaveLength(1)
+  } finally {manager.forget('chat:budget')}
+})

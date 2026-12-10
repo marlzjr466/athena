@@ -1,3 +1,4 @@
+import { attachmentSchema, MAX_ATTACHMENTS } from './attachments'
 import { questionRecordSchema } from './codex'
 import { executionProviderSchema } from './unifiedAccounts'
 import { rememberedScopeSchema } from './permissions'
@@ -25,7 +26,8 @@ const commandActionSchema = z.enum(['read', 'listFiles', 'search', 'unknown'])
 export type CommandActionKind = z.infer<typeof commandActionSchema>
 const commandPartSchema = z.object({ kind: commandActionSchema, path: z.string().max(2000).optional(), query: z.string().max(500).optional() })
 export const activitySchema = z.object({
-  id: z.string(), tool: z.string(), label: z.string(), startedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['running', 'complete', 'error', 'cancelled']),
+  nativeCompactionId: z.string().max(500).optional(),
+  id: z.string(), tool: z.string(), label: z.string().nullish().transform(label => label ?? ''), startedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['running', 'complete', 'error', 'cancelled']),
   summary: z.string().max(8000).optional(), fullOutput: z.string().max(70000).optional(), changes: z.array(changePreviewSchema).optional(),
   commandActions: z.array(commandActionSchema).max(4).optional(), commandParts: z.array(commandPartSchema).max(64).optional(),
   targetPaths: z.array(z.string().max(2000)).max(24).optional(), rawCommand: z.string().max(16_000).optional(),
@@ -34,7 +36,7 @@ export const activitySchema = z.object({
   parentActivityId: z.string().optional(), subagent: subagentRunSchema.optional(),
 })
 export type AgentActivity = z.infer<typeof activitySchema>
-export const timelineEventSchema = z.object({ id: z.string(), kind: z.enum(['started', 'text', 'activity', 'status', 'question', 'user-input']), question: questionRecordSchema.optional(), delivery: z.enum(['sending', 'accepted', 'queued', 'continued', 'unsent', 'unconfirmed']).optional(), choicePrompt: z.string().optional(), createdAt: z.number(), text: z.string().max(48_000).optional(), activityId: z.string().optional(), textItemId: z.string().optional() })
+export const timelineEventSchema = z.object({ id: z.string(), kind: z.enum(['started', 'text', 'activity', 'artifact', 'media-job', 'status', 'question', 'user-input']), question: questionRecordSchema.optional(), delivery: z.enum(['sending', 'accepted', 'queued', 'continued', 'unsent', 'unconfirmed', 'restored']).optional(), attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(), choicePrompt: z.string().optional(), createdAt: z.number(), text: z.string().max(48_000).optional(), activityId: z.string().optional(), artifactId: z.string().optional(), mediaMessageId: z.string().uuid().optional(), textItemId: z.string().optional() })
 export type TimelineEvent = z.infer<typeof timelineEventSchema>
 
 /** Older timelines can contain several fragments of one native assistant item,
@@ -77,10 +79,17 @@ const executionRoutingSchema = z.object({
     toolCalling: z.enum(['unverified', 'checking', 'verified', 'disabled', 'failed']),
   }).optional(),
   nativeSessionId: z.string().max(256).optional(), nativeMode: z.string().max(100).optional(),
+  computerRoute: z.string().max(300).optional(), nativeTurnId: z.string().max(256).optional(),
   cliVersion: z.string().max(100).optional(), effectiveModel: z.string().max(350).optional(), nativeEffort: z.string().max(120).optional(), sessionOperation: z.enum(['new', 'load','reuse']).optional(),
   fallback: z.literal('none'),
 })
-export const executionSchema = z.object({ routing: executionRoutingSchema.optional(), startedAt: z.number(), updatedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['working', 'waiting-auth', 'complete', 'error', 'cancelled']), accountId: executionAccountIdSchema.optional(), providerId: z.string().max(80).optional(), modelId: z.string().max(200).optional(), providerUsage: providerUsageSchema.optional(), activities: z.array(activitySchema), activityHistory: z.object({before:z.string()}).optional(), permissionDecisions: z.array(permissionDecisionSchema).max(1000).optional(), timeline: z.array(timelineEventSchema).optional(), budgetNotice: z.string().max(2000).optional(), budgetSummary: agentBudgetSummarySchema.optional(), approval: approvalSchema.optional(), contextUsage: contextUsageSchema.optional(), promptBudget: promptBudgetSchema.optional(), recovery: recoveryStateSchema.optional(), streamPhase: streamPhaseSchema.optional(), streamDiagnostics: z.array(streamDiagnosticSchema).max(20).optional(), taskCheckpoint: taskCheckpointSchema.optional(), subagentRequirements: z.array(subagentRequirementSchema).max(12).optional() })
+const browserCheckpointSchema = z.object({
+  used:z.number().int(), maximum:z.number().int(), pending:z.string(), pendingKey:z.string(), objective:z.string(), engine:z.string(),
+  target:z.string().optional(), pin:z.string().optional(), attempt:z.number().int(), safe:z.boolean(),
+  mutations:z.array(z.string()), nextMessageId:z.string().uuid().optional(),
+})
+export type BrowserCheckpoint = z.infer<typeof browserCheckpointSchema>
+export const executionSchema = z.object({ browserCheckpoint: browserCheckpointSchema.optional(), browserBlocked:z.boolean().optional(), routing: executionRoutingSchema.optional(), startedAt: z.number(), updatedAt: z.number(), finishedAt: z.number().optional(), status: z.enum(['working', 'waiting-auth', 'complete', 'error', 'cancelled']), accountId: executionAccountIdSchema.optional(), providerId: z.string().max(80).optional(), modelId: z.string().max(200).optional(), providerUsage: providerUsageSchema.optional(), activities: z.array(activitySchema), activityHistory: z.object({before:z.string()}).optional(), permissionDecisions: z.array(permissionDecisionSchema).max(1000).optional(), timeline: z.array(timelineEventSchema).optional(), budgetNotice: z.string().max(2000).optional(), budgetSummary: agentBudgetSummarySchema.optional(), approval: approvalSchema.optional(), contextUsage: contextUsageSchema.optional(), promptBudget: promptBudgetSchema.optional(), recovery: recoveryStateSchema.optional(), streamPhase: streamPhaseSchema.optional(), streamDiagnostics: z.array(streamDiagnosticSchema).max(20).optional(), taskCheckpoint: taskCheckpointSchema.optional(), subagentRequirements: z.array(subagentRequirementSchema).max(12).optional() })
 export type AgentExecution = z.infer<typeof executionSchema>
 export interface ActivityPage { activities: AgentActivity[]; timeline: TimelineEvent[]; before?: string }
 export function isReasoningActivity(activity: Pick<AgentActivity, 'tool'>): boolean {

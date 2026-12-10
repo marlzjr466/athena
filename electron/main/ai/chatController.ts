@@ -1,6 +1,6 @@
 import { isViewedImage, readViewedImage, rememberActivityImages } from './activityImages'
 import type { QuestionAnswers, QuestionRecord, NativeCodexQuestion } from '../../../shared/codex'
-import { isReasoningActivity, type ActivityPage, type TimelineEvent } from '../../../shared/agent'
+import { coalesceTimelineText, isReasoningActivity, type ActivityPage, type TimelineEvent } from '../../../shared/agent'
 import { antigravityModes, antigravityModeUnavailable } from '../../../shared/antigravity'
 import { redactOutput } from './agentCommands'
 import { accountPreferenceKey, executionEngine, type ExecutionProvider } from '../../../shared/unifiedAccounts'
@@ -9,8 +9,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { chatComputerInstruction } from '../../../shared/applicationAutomation'
-import { chatInputSchema, emptyChatSnapshot, MAX_RESPONSE_LENGTH, type AIChunk, stripTrailingSourcesSection, type ChatMessage, type ChatPhase, type ChatResult, type ChatSnapshot } from '../../../shared/chat'
-import { MAX_ATTACHMENTS, invalidSessionCommandMessage, modelCapabilities, sessionCommandSchema, type Attachment, type ConversationConfig, type WorkspaceReference } from '../../../shared/conversations'
+import { chatInputSchema, emptyChatSnapshot, MAX_RESPONSE_LENGTH, type AIChunk, stripTrailingSourcesSection, type ChatMessage, type ChatPhase, type ChatResult, type ChatSnapshot, type GeneratedArtifact } from '../../../shared/chat'
+import { MAX_ATTACHMENTS, MAX_DRAFT_LENGTH, invalidSessionCommandMessage, modelCapabilities, sessionCommandSchema, type Attachment, type ConversationConfig, type WorkspaceReference } from '../../../shared/conversations'
 import { newConversation, type Conversation, type ConversationLibrary, type ConversationStorage } from './conversationRepository'
 import { fitConversationHistory, recentContext } from './contextBudget'
 import type { DeterministicActionResult, PreparedContext } from './AIProvider'
@@ -28,7 +28,7 @@ import { workflowSubagentRequirements } from './subagentWorkflow'
 import type { AIOwnership, ConversationOrigin } from '../../../shared/aiOwnership'
 import type { AutomationProgress } from '../../../shared/automation'
 import { localInferenceSlots } from './localInferenceSlots'
-import { choiceInteractionSchema, parseChoiceInteraction } from '../../../shared/chatInteraction'
+import { choiceInteractionSchema, parseChoiceInteraction, sameChoice, type ChoiceInteraction } from '../../../shared/chatInteraction'
 import { ContinuationController } from './continuationController'
 import { classifyOperation } from './operationRisk'
 import { StreamFault } from './streamRecovery'
@@ -81,7 +81,7 @@ interface ChatHooks {
     turn:import('./codexProtocol/v2/Turn').Turn; items:import('./codexProtocol/v2/ThreadItemEntry').ThreadItemEntry[]; done?:boolean
   }>
   codexVideoRoots?(session: Conversation): Promise<string[]>
-  prepareNative?(session: Conversation, messages: ChatMessage[], signal: AbortSignal): Promise<{cwd:string;writableRoots:string[];computer?:ProjectTools;context:PreparedContext}>
+  prepareNative?(session: Conversation, messages: ChatMessage[], signal: AbortSignal): Promise<{cwd:string;writableRoots:string[];computer?:ProjectTools;computerUnavailable?:string;context:PreparedContext}>
   prepare?(session: Conversation, messages: ChatMessage[], signal: AbortSignal, voiceOnly?: boolean): Promise<PreparedContext>
   voiceApproval?(request: Omit<AgentApproval, 'id'>, signal: AbortSignal): Promise<boolean>
   voiceActionAudit?(tool: string, status: 'started' | 'completed' | 'failed' | 'cancelled', durationMs?: number): void
@@ -109,7 +109,7 @@ interface ChatHooks {
   activityImagesAllowed?(): boolean
   storeArtifact?(input: { name: string; mimeType: string; bytes: Uint8Array; provider?: string }): Promise<import('../../../shared/chat').GeneratedArtifact>
 }
-interface Generation { queueContext: string; config: ConversationConfig; executionProvider?: ExecutionProvider; id: string; abort: AbortController; timeout?: ReturnType<typeof setTimeout>; queued: boolean; controllerReserved?: boolean; releaseResource?: () => void; startedAt: number; activityTimeout?: boolean; resumeTimeout?: () => void }
+interface Generation { nativeCompletedBeforeBrowserPause?:boolean; browserSuccessor?: ChatMessage; canAdoptComputer?: boolean; queueContext: string; config: ConversationConfig; executionProvider?: ExecutionProvider; id: string; abort: AbortController; timeout?: ReturnType<typeof setTimeout>; queued: boolean; controllerReserved?: boolean; releaseResource?: () => void; startedAt: number; activityTimeout?: boolean; resumeTimeout?: () => void }
 export class ChatController {
   private contextPolicy(session = this.current()): ContextSettings { return { ...contextDefaults(), ...this.hooks.contextDefaults?.(), ...session.config.contextSettings } }
   private readonly executionScope = new AsyncLocalStorage<string>()
@@ -215,6 +215,18 @@ export class ChatController {
     return provider
   }
   activeExecution(): ChatMessage | undefined { return this.state.messages.find((entry) => entry.id === this.generation?.id) }
+  recordBrowserLimit(checkpoint?: import('../../../shared/agent').BrowserCheckpoint, blocker?: string): void {
+    const execution = this.activeExecution()?.execution
+    if (!execution || execution.browserBlocked) return
+    execution.browserBlocked = true
+    execution.browserCheckpoint = checkpoint
+    execution.budgetNotice = blocker ?? (checkpoint && `Athena chat computer operation limit reached · ${checkpoint.engine} · ${checkpoint.used}/${checkpoint.maximum} · ${checkpoint.target ?? 'no verified tab'}. Pending: ${checkpoint.pending}.`)
+    if (!this.save()) {
+      if (checkpoint) checkpoint.safe=false
+      throw new ChatError('Could not save the browser checkpoint. Check available storage before resuming.')
+    }
+    this.publish(true)
+  }
   recordSearchAttempts(attempts: import('../../../shared/searchOutcome').SearchAttempt[]): void {
     const checkpoint = this.activeExecution()?.execution?.taskCheckpoint
     if (!checkpoint) return
@@ -341,7 +353,8 @@ export class ChatController {
   updateActivityLabel(id: string, label: string): void {
     const activity = this.state.messages.find((entry) => entry.id === this.generation?.id)?.execution?.activities.find((entry) => entry.id === id)
     if (!activity || activity.status !== 'running') return
-    activity.label = label.slice(0, 300)
+    if (!label.trim()) return
+    activity.label = label.trim().slice(0, 300)
     this.publish()
   }
   finishActivity(id: string, result: Pick<AgentActivity, 'status' | 'summary' | 'changes' | 'fullOutput' | 'exitCode' | 'rawCommand'>): void {
@@ -452,6 +465,7 @@ export class ChatController {
     persist: (session: Conversation, message: ChatMessage, notify?: boolean) => {
       message.ownership ??= {origin:this.hooks.origin??'online-chat',sessionId:session.id,correlationId:message.id}
       session.updatedAt = Date.now()
+      if (message.mediaJob) this.recordMediaJobTimeline(session, message)
       if (notify && !(this.hooks.isViewed?.(session.id) ?? session.id === this.library.activeId)) {
         session.unreadCompletion = message.mediaJob?.status === 'ready' ? 'complete' : 'failed'
         const event = { mediaMessageId:message.id, sessionId: session.id, title: session.title, executionId: message.id, status: session.unreadCompletion, unreadCount: this.unreadCount() }
@@ -462,6 +476,22 @@ export class ChatController {
       if(message.mediaJob)this.hooks.mediaChanged?.(message.mediaJob)
       this.publish(true)
     },
+  }
+  private recordMediaJobTimeline(session: Conversation, media: ChatMessage): void {
+    const existingParent = session.messages.find(message => message.execution?.timeline?.some(
+      event => event.kind === 'media-job' && event.mediaMessageId === media.id))
+    const activeId = this.generations.get(session.id)?.id
+    const parent = existingParent ?? session.messages.find(message => message.id === activeId)
+    const events = parent?.execution?.timeline
+    if (!parent || !events) return
+    if (!existingParent) {
+      const request = session.messages.slice(0, session.messages.indexOf(parent)).findLast(message => message.role === 'user')
+      if (request?.id !== media.mediaJob?.requestId) return
+      events.push({ id: randomUUID(), kind: 'media-job', mediaMessageId: media.id, createdAt: media.createdAt })
+    }
+    if (media.mediaJob?.status === 'ready') {
+      for (const artifact of media.artifacts ?? []) this.recordArtifactEvent(parent, artifact, media.id)
+    }
   }
   attachMedia(service: MediaService): void {
     this.media = service
@@ -781,9 +811,15 @@ export class ChatController {
   sessionChanged(): void { const session = this.current(); if (!this.isCodexSession(session) && session.config.agentMode === 'full-access' && session.config.fullAccessWorkspaceId !== session.workspaces[0]?.id) session.config.agentMode = 'ask'; session.updatedAt = Date.now(); this.publish() }
   addAttachments(id: string, attachments: Attachment[]): void {
     const session = this.getSession(id)
-    if (!session || (id === this.library.activeId && this.generation)) throw new ChatError('Wait for the response before attaching files.')
+    if (!session) throw new ChatError('Conversation is no longer available.')
     if (session.attachments.length + attachments.length > MAX_ATTACHMENTS) throw new ChatError(`Attach up to ${MAX_ATTACHMENTS} files per message.`)
-    session.attachments.push(...attachments); this.publish()
+    if (!attachments.length) return
+    session.attachments.push(...attachments)
+    if (!this.save()) {
+      session.attachments.splice(-attachments.length)
+      throw new ChatError('Athena could not save these attachments. Try attaching them again.')
+    }
+    this.publish()
   }
   addWorkspace(id: string, workspace: WorkspaceReference): void {
     const session = this.getSession(id)
@@ -1020,6 +1056,26 @@ export class ChatController {
         session.config.effort = command.effort
         rememberThirdPartyEffort(session.config)
       }
+      if (command.action === 'restore-turn-input') {
+        const receipt = session.messages.flatMap(message => message.execution?.timeline ?? [])
+          .find(event => event.kind === 'user-input' && event.id === command.inputId && event.delivery === 'unsent')
+        if (!receipt || session.id !== this.library.activeId) return {ok:false,message:'This follow-up is unavailable.'}
+        const draft = [session.draft, receipt.text].filter(Boolean).join('\n\n')
+        const attachments = [...new Map([...session.attachments, ...(receipt.attachments ?? [])].map(attachment => [attachment.id, attachment])).values()]
+        if (draft.length > MAX_DRAFT_LENGTH || attachments.length > MAX_ATTACHMENTS)
+          return {ok:false,message:'Clear space in the composer before restoring this follow-up.'}
+        const previousDraft = session.draft
+        const previousAttachments = session.attachments
+        session.draft = draft
+        session.attachments = attachments
+        receipt.delivery = 'restored'
+        if (!this.save()) {
+          session.draft = previousDraft
+          session.attachments = previousAttachments
+          receipt.delivery = 'unsent'
+          return {ok:false,message:'Could not save the restored follow-up.'}
+        }
+      }
       if (command.action === 'draft') session.draft = command.text
       if (command.action === 'more' && session.id === this.library.activeId) this.pageSize += 60
       if (command.action === 'edit') {
@@ -1079,7 +1135,7 @@ export class ChatController {
     this.state.ownership = this.state.messages.at(-1)?.ownership
     this.hooks.phase(phase, this.state.ownership)
   }
-  send(input: unknown, resolvedCommand?: SlashCommandMeta, origin?: 'composer'): ChatResult {
+  send(input: unknown, resolvedCommand?: SlashCommandMeta, origin?: 'composer', choice?: ChoiceInteraction): ChatResult {
     if (this.interactiveAntigravity() && origin !== 'composer') return { ok: false, message: 'Submit this Antigravity request directly from the chat composer.' }
     const parsed = chatInputSchema.safeParse(input)
     if (!parsed.success) return { ok: false, message: 'Enter a message of 1–12,000 characters.' }
@@ -1091,14 +1147,15 @@ export class ChatController {
     const session = this.current()
     // Ordinary Codex messages go to the native harness, including media intent.
     // Explicit media-mode commands remain a separately selected Athena feature.
-    const op = resolvedCommand || this.isCodexSession(session) || this.executionProvider(session) === 'antigravity' ? undefined : this.media?.intent(session, parsed.data.text)
+    const op = choice || resolvedCommand || this.isCodexSession(session) || this.executionProvider(session) === 'antigravity' ? undefined : this.media?.intent(session, parsed.data.text)
     if (op) return this.createMediaMessage(session,{action:'generate',sessionId:session.id,requestId:parsed.data.requestId??randomUUID(),operation:op,prompt:parsed.data.text,parentId:session.attachments.some(a=>a.kind==='image'||a.kind==='video')?undefined:session.config.mediaParentId,options:{}})
     this.voiceSearchPreview = undefined
     if (!session.messages.length && session.title === 'New conversation') session.title = parsed.data.text.replace(/\s+/g, ' ').slice(0, 72)
     const userMessage: ChatMessage = { id: randomUUID(), role: 'user', content: parsed.data.text, status: 'complete', createdAt: Date.now(), attachments: session.attachments.splice(0), requestId: parsed.data.requestId, command: resolvedCommand }
     const prior = session.messages.at(-1)
-    if (prior?.role === 'assistant' && prior.interaction && prior.interaction.status !== 'answered') {
-      prior.interaction = { ...prior.interaction, status: 'answered', answerMessageId: userMessage.id, answer: userMessage.content }
+    const priorChoice = choice ?? prior?.interaction
+    if (prior?.role === 'assistant' && priorChoice && priorChoice.status !== 'answered') {
+      prior.interaction = { ...priorChoice, status: 'answered', answerMessageId: userMessage.id, answer: userMessage.content }
     }
     this.state.messages.push(userMessage)
     session.draft = ''; session.updatedAt = Date.now()
@@ -1235,6 +1292,7 @@ export class ChatController {
         status:artifact ? 'complete' : 'error', artifactId:artifact?.id,
         summary:artifact ? undefined : 'Athena could not attach this video. Check that it is playable and saved in this conversation’s workspace.',
       })
+      if (artifact) this.recordArtifactEvent(reply, artifact)
     }
   }
   async refreshNativeHistory(id = this.library.activeId): Promise<void> {
@@ -1268,6 +1326,7 @@ export class ChatController {
       reply.error = turn.status === 'completed' ? undefined : turn.error?.message ?? 'Codex has not reported a completed turn. No operation was replayed.'
       const execution = reply.execution ??= { startedAt: reply.createdAt, updatedAt: finishedAt, status, providerId: 'codex-subscription', activities: [] }
       execution.status = status
+      if (execution.browserBlocked && turn.status==='completed') { reply.status='stopped'; execution.status='error'; reply.error=execution.budgetNotice }
       execution.finishedAt = finishedAt
       for (const {item} of items) if (item.type === 'userMessage' && item.clientId) {
         const input = execution.timeline?.find(event => event.kind === 'user-input' && event.id === item.clientId)
@@ -1370,6 +1429,7 @@ export class ChatController {
       reply.status = turn.status === 'completed' ? 'complete' : turn.status === 'failed' ? 'error' : 'stopped'
       reply.error = turn.status === 'failed' ? turn.error?.message ?? 'Codex reported a failed turn.' : undefined
       execution.status = turn.status === 'completed' ? 'complete' : turn.status === 'interrupted' ? 'cancelled' : 'error'
+      if (execution.browserBlocked && turn.status==='completed') { reply.status='stopped'; execution.status='error'; reply.error=execution.budgetNotice }
       execution.streamPhase = turn.status === 'interrupted' ? 'paused' : undefined
       execution.finishedAt = end
       if (turn.status === 'completed' && this.hooks.codexVideoRoots) {
@@ -1395,25 +1455,72 @@ export class ChatController {
     const generation = this.generations.get(command.id)
     const previous = events?.find(event => event.kind === 'user-input' && event.id === command.inputId)
     if (previous) return {ok:['accepted','queued','continued'].includes(previous.delivery ?? ''), message:'This instruction has already been submitted.'}
-    if (!session || !reply || !events || generation?.id !== reply.id || reply.status !== 'streaming' || !command.text.trim() ||
-      command.text.length > 12000) return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
-    if (command.choicePrompt && (events.some(event => event.choicePrompt === command.choicePrompt && event.delivery !== 'unsent') || reply.nativeCodexQuestion || !reply.content.trimEnd().endsWith(command.choicePrompt.trimEnd()) ||
-      !parseChoiceInteraction(command.choicePrompt,{conversationId:session.id,messageId:reply.id}))) return {ok:false,message:'The question changed. Review the current options.'}
-    const steer = this.nativeSteering.get(session.id)
-    const native = !!steer || generation.executionProvider === 'subscription' || reply.execution?.providerId === 'codex-subscription' || (!generation.executionProvider && this.isCodexSession(session))
-    if (native && !steer) return {ok:false,message:'Codex is connecting. Your instruction is still in the composer.'}
-    if (!steer && events.filter(e => e.delivery === 'queued').reduce((n,e) => n + (e.text?.length ?? 0) + 2, command.text.length) > 12000)
-      return {ok:false,message:'The follow-up queue is full. Your instruction is still in the composer.'}
-    const event: TimelineEvent = {id:command.inputId,kind:'user-input',text:command.text,createdAt:Date.now(),delivery:steer ? 'sending' : 'queued',choicePrompt:command.choicePrompt}
+    if (!session || !reply || reply.role !== 'assistant' || !command.text.trim() || command.text.length > 12000)
+      return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
+
+    let choice: ChoiceInteraction | undefined
+    if (command.choicePrompt) {
+      const identity = { conversationId: session.id, messageId: reply.id }
+      const parse = (text: string) => parseChoiceInteraction(text, identity)?.interaction
+      const requested = parse(command.choicePrompt) ?? (command.choicePrompt === reply.interaction?.question ? reply.interaction : undefined)
+      const latest = coalesceTimelineText(events ?? []).findLast(event => event.kind === 'text' && parse(event.text ?? ''))
+      choice = latest ? parse(latest.text ?? '') : parse(reply.content) ?? reply.interaction
+      if (reply.nativeCodexQuestion || reply.execution?.approval || !requested || !choice || !sameChoice(requested, choice) ||
+        reply.interaction?.status === 'answered' && sameChoice(reply.interaction, choice) ||
+        events?.some(event => {
+          if (!event.choicePrompt || event.delivery === 'unsent') return false
+          const sent = parse(event.choicePrompt)
+          return sent ? sameChoice(sent, requested) : event.choicePrompt === command.choicePrompt
+        })) return {ok:false,message:'The question changed or already has an answer. Review the current options.'}
+
+      // The provider may finish while the user is selecting an answer.
+      if (reply.status !== 'streaming' && session.id === this.library.activeId && session.messages.at(-1)?.id === reply.id) {
+        const route = reply.execution?.routing
+        const provider = this.executionProvider(session)
+        const account = session.config.accountRoute ?? (provider && this.hooks.defaultAccountRoute?.(provider))
+        if (route && (route.provider !== provider || route.accountId && route.accountId !== account?.accountId))
+          return {ok:false,message:'Select the original provider account to answer this question.'}
+        return this.send({text:command.text,sessionId:session.id,requestId:command.inputId}, undefined, 'composer', choice)
+      }
+    }
+
+    if (!events || generation?.id !== reply.id || reply.status !== 'streaming' || events.length >= 1099)
+      return {ok:false,message:'The turn can no longer accept this instruction. Your text is still available to send.'}
+    const attachmentIds = new Set(command.attachmentIds)
+    const attachments = session.attachments.filter(attachment => attachmentIds.has(attachment.id))
+    if (command.attachmentIds && (command.choicePrompt || attachments.length !== command.attachmentIds.length))
+      return {ok:false,message:'The composer attachments changed. Review them before sending again.'}
+    // The current in-turn adapters accept text only. File references travel
+    // through the provider's regular attachment preparation on the next turn.
+    const visual = !command.choicePrompt && !!this.hooks.requiresChatComputer?.(session, command.text)
+    // Preserve explicitly deferred work, and use a new scoped turn when this
+    // transport cannot bind the new target (ACP, recovery or a legacy thread).
+    const queueVisual = visual && (!generation.canAdoptComputer || events.some(event => event.delivery === 'queued') ||
+      /\b(?:first.{0,80}then|after (?:the |this |your |you |finishing)|when (?:you|it) (?:finish|complete)|jira|intranet|https?:\/\/)\b/is.test(command.text))
+    const steer = attachments.length || queueVisual ? undefined : this.nativeSteering.get(session.id)
+    const native = generation.executionProvider === 'subscription' || reply.execution?.providerId === 'codex-subscription' || (!generation.executionProvider && this.isCodexSession(session))
+    if (native && !steer && !attachments.length && !queueVisual) return {ok:false,message:'Codex is connecting. Your instruction is still in the composer.'}
+    const queued = events.filter(e => e.delivery === 'queued')
+    if (!steer && (queued.reduce((n,e) => n + (e.text?.length ?? 0) + 2, command.text.length) > 12000 ||
+      queued.reduce((n,e) => n + (e.attachments?.length ?? 0), attachments.length) > MAX_ATTACHMENTS))
+      return {ok:false,message:'The follow-up queue is full. The message and files are still in the composer.'}
+    const event: TimelineEvent = {id:command.inputId,kind:'user-input',text:command.text,createdAt:Date.now(),delivery:steer ? 'sending' : 'queued',
+      choicePrompt:command.choicePrompt,attachments:attachments.length ? attachments : undefined}
+    const previousAttachments = session.attachments
+    if (attachments.length) session.attachments = previousAttachments.filter(attachment => !attachmentIds.has(attachment.id))
     events.push(event)
     if (!this.save()) {
       events.pop()
-      return {ok:false,message:'Athena could not save this instruction. Your text is still available.'}
+      session.attachments = previousAttachments
+      return {ok:false,message:'Athena could not save this instruction. Your text and files are still available.'}
     }
     this.publish(true)
     if (!steer) return {ok:true}
     try {
-      await steer(command.text, command.inputId)
+      if (visual) {
+        generation.canAdoptComputer = false
+        await steer(command.text, command.inputId, true)
+      } else await steer(command.text, command.inputId)
       event.delivery = 'accepted'
       return {ok:true}
     } catch {
@@ -1433,13 +1540,13 @@ export class ChatController {
     const deliver = completed && generation.queueContext === this.followupContext(session) && session.messages.length < 9998
     for (const event of queued) event.delivery = deliver ? 'continued' : 'unsent'
     if (deliver) {
-      session.messages.push({id:randomUUID(),queuedFrom:reply.id,role:'user',content:queued.map(event => event.text).join('\n\n'),status:'complete',createdAt:Date.now()})
+      session.messages.push({id:randomUUID(),queuedFrom:reply.id,role:'user',content:queued.map(event => event.text).join('\n\n'),attachments:queued.flatMap(event => event.attachments ?? []),status:'complete',createdAt:Date.now()})
       this.start(false, generation.config)
     } else { this.save(); this.publish(true) }
   }
 
   private readonly nativeAnswers = new Map<string, { record: QuestionRecord; request: NativeCodexQuestion; sessionId: string; executionId: string; resolve(answers: QuestionAnswers): void }>()
-  private readonly nativeSteering = new Map<string, (text: string, id: string) => Promise<void>>()
+  private readonly nativeSteering = new Map<string, (text: string, id: string, computerRequest?:boolean) => Promise<void>>()
   private async generateNative(provider: AIProvider, generation: Generation, reply: ChatMessage, messages: ChatMessage[]): Promise<void> {
     const session = this.current(), signal = generation.abort.signal
     const config = generation.config
@@ -1451,7 +1558,12 @@ export class ChatController {
       reply.execution.modelId = provider.modelId
     }
     session.contextCheckpoint = undefined
+    const input = messages.findLast(m=>m.role==='user')
+    const priorCheckpoint = input?.queuedFrom && session.messages.find(m=>m.id===input.queuedFrom)?.execution?.browserCheckpoint
+    const restoring = !!(input && priorCheckpoint && priorCheckpoint.nextMessageId===input.id)
+    if (restoring) { this.timeline(reply,'status','Restoring browser context…'); this.publish(true) }
     const prepared = await this.hooks.prepareNative({...session,config}, messages, signal)
+    if (restoring) { this.timeline(reply,'status','Continuing browser verification…'); this.publish(true) }
     if (reply.execution?.routing) reply.execution.routing.workingDirectory = prepared.cwd
     const user = messages.findLast(message => message.role === 'user')
     const historyEnd = messages.findLastIndex(message => message.id === user?.id)
@@ -1488,7 +1600,8 @@ export class ChatController {
         if (!this.publishTimer) this.publishTimer = setTimeout(() => this.publish(false, reply.id), 40)
       },
       onModelResponse:usage=>{if(reply.execution){const previous=reply.execution.providerUsage;reply.execution.providerUsage={inputTokens:(previous?.inputTokens??0)+usage.inputTokens,cachedInputTokens:(previous?.cachedInputTokens??0)+(usage.cachedInputTokens??0),outputTokens:(previous?.outputTokens??0)+usage.outputTokens,reasoningTokens:(previous?.reasoningTokens??0)+(usage.reasoningTokens??0),estimated:!!(previous?.estimated||usage.estimated),requestCount:(previous?.requestCount??0)+1,updatedAt:Date.now()}}},
-      nativeCodex:{ historySynchronized:()=>{ reply.nativeHistorySynced = true }, hasActivity:id=>!!this.activityReceipt(session.id,reply,id)?.finishedAt, computerTools:prepared.computer, conversationHandoff, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{if (ownsCurrentRoute() && this.generation === generation) {session.codexAccess=status;this.save();this.publish(true)}}, ready:steer=>{if (this.generation === generation) this.nativeSteering.set(session.id,steer)}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
+      nativeCodex:{ historySynchronized:()=>{ reply.nativeHistorySynced = true }, hasActivity:id=>!!this.activityReceipt(session.id,reply,id)?.finishedAt, computerTools:prepared.computer, computerUnavailable:prepared.computerUnavailable, conversationHandoff, fullAccessConfirmed:config.codexFullAccessConfirmed, policyStatus:status=>{if (ownsCurrentRoute() && this.generation === generation) {session.codexAccess=status;this.save();this.publish(true)}}, ready:(steer,canAdoptComputer)=>{if (this.generation === generation) { this.nativeSteering.set(session.id,steer); generation.canAdoptComputer=canAdoptComputer }}, state:session.nativeCodex, cwd:prepared.cwd, writableRoots:prepared.writableRoots,
+        computerRoute: summary => { if (reply.execution?.routing) reply.execution.routing.computerRoute = summary },
         finalText: (text, orderedItems) => {
           const canonical = text.slice(0, MAX_RESPONSE_LENGTH)
           if (reply.execution && orderedItems?.length) restoreCodexTimeline(reply.execution, orderedItems, true)
@@ -1506,6 +1619,7 @@ export class ChatController {
             archived[routeKey] = state
           }
           reply.nativeTurnId = state.turnId
+          if (reply.execution?.routing) Object.assign(reply.execution.routing, {nativeSessionId:state.threadId,nativeTurnId:state.turnId})
           if (!this.save()) throw new ChatError('Could not save the Codex thread association. No further turn was submitted.')
         },
         questionResolved: (threadId, requestId) => this.resolveQuestion(reply, requestId, threadId),
@@ -1513,6 +1627,30 @@ export class ChatController {
       },
       requestApproval:(title,description,approvalSignal,changes) => this.executionScope.run(session.id,()=>this.approve({title,description,changes,fullAccessEligible:false},approvalSignal)),
     }), 'Codex')
+    const checkpoint = reply.execution?.browserCheckpoint
+    if (reply.execution?.browserBlocked) {
+      generation.nativeCompletedBeforeBrowserPause=session.nativeCodex?.submission==='completed'
+      const settings = this.contextPolicy(session)
+      const eligible = checkpoint?.safe && settings.taskCheckpoints && settings.safeTaskRecovery && settings.automaticContinuation &&
+        checkpoint.attempt < settings.maxContinuations && session.nativeCodex?.submission === 'completed' &&
+        generation.queueContext === this.followupContext(session) && !signal.aborted && this.generation === generation &&
+        !reply.execution.timeline?.some(e=>e.delivery==='queued' || e.delivery==='unconfirmed') && session.messages.length < 9998
+      if (!checkpoint) throw new ChatError(reply.execution.budgetNotice ?? 'Browser verification paused. Review the last browser action.')
+      if (!eligible)
+        throw new ChatError((reply.execution.budgetNotice ?? 'Browser verification paused.')+' Automatic continuation is unavailable. Inspect the saved activity and continue the unfinished verification on the authorized tab.')
+      const successor:ChatMessage = {id:randomUUID(), queuedFrom:reply.id, role:'user', status:'complete', createdAt:Date.now(),
+        content:`Continue the unfinished browser verification on the same authorized tab. The previous Athena budget was ${checkpoint.used}/${checkpoint.maximum}. The pending ${checkpoint.pending} operation was not executed. Use the native thread's original instructions, completed operations, and remaining checks. Verify the outstanding result. Never repeat a completed submission or code change.`}
+      checkpoint.nextMessageId = successor.id
+      generation.browserSuccessor = successor
+      reply.status = 'stopped'
+      reply.execution.budgetNotice += ' Preparing browser continuation…'
+    } else {
+      try { await prepared.computer?.validateCompletion?.() }
+      catch (error) {
+        if (reply.execution && restoring) { reply.execution.browserBlocked=true; reply.execution.budgetNotice='The saved browser check remains unverified.' }
+        throw error
+      }
+    }
     if (reply.status === 'complete' && this.hooks.codexVideoRoots) {
       await this.attachCodexVideos(reply, prepared.cwd, () => this.hooks.codexVideoRoots!(session),
         () => !this.disposed && this.generation === generation && !signal.aborted && ownsCurrentRoute(), signal)
@@ -1675,6 +1813,29 @@ export class ChatController {
     if (activity) await this.snapshotActivityImage(this.current(), reply, activity, signal)
   }
 
+  private recordArtifactEvent(reply: ChatMessage, artifact: GeneratedArtifact, mediaMessageId?: string): void {
+    const events = reply.execution?.timeline
+    if (!events || artifact.activityImageHash || events.some(event => event.artifactId === artifact.id)) return
+    events.push({ id: randomUUID(), kind: 'artifact', artifactId: artifact.id, mediaMessageId, createdAt: Date.now() })
+  }
+
+  private recordStreamArtifact(reply: ChatMessage, artifact: GeneratedArtifact): void {
+    const artifacts = reply.artifacts ?? []
+    if (artifacts.some(entry => entry.id === artifact.id) || artifacts.length >= 32) return
+    reply.artifacts = [...artifacts, artifact]
+    this.recordArtifactEvent(reply, artifact)
+  }
+
+  recordGeneratedArtifact(sessionId: string, artifact: GeneratedArtifact): void {
+    const generation = this.generations.get(sessionId)
+    const reply = this.getSession(sessionId)?.messages.find(message => message.id === generation?.id)
+    if (!generation || generation.abort.signal.aborted || reply?.status !== 'streaming') return
+    this.recordStreamArtifact(reply, artifact)
+    if (reply.execution) reply.execution.updatedAt = Date.now()
+    this.save()
+    this.publish(true)
+  }
+
   private recordStreamActivity(reply: ChatMessage, chunk: Extract<AIChunk, { type: 'activity' }>): void {
     const execution = reply.execution
     if (!execution) return
@@ -1688,9 +1849,22 @@ export class ChatController {
       execution.activities.push(activity)
       if (imageOutputs?.length) rememberActivityImages(activity, imageOutputs)
       this.timeline(reply, 'activity', undefined, chunk.id, undefined, activity.startedAt)
+      const events = execution.timeline
+      const output = events?.at(-2)
+      const operation = events?.at(-1)
+      // Some generators report the file and then its first operation receipt.
+      if (events && chunk.artifactId && output?.artifactId === chunk.artifactId && operation?.activityId === chunk.id) {
+        events.splice(events.length - 2, 2, operation, output)
+      }
     } else {
-      if (existing.finishedAt !== undefined && chunk.status === 'running') return
-      Object.assign(existing, fields)
+      // Late starts can supply missing metadata, but cannot reopen a finished operation.
+      const lateStart = existing.finishedAt !== undefined && chunk.status === 'running'
+      for (const [key, value] of Object.entries(fields)) {
+        if (value == null || typeof value === 'string' && !value.trim()) continue
+        if (key === 'label' && value === 'Command running' && existing.label?.trim()) continue
+        if (lateStart && (key === 'status' || Reflect.get(existing, key) && !(key === 'label' && existing.label === 'Command running'))) continue
+        Object.assign(existing, { [key]: value })
+      }
       if (imageOutputs?.length) rememberActivityImages(existing, imageOutputs)
       if (nativeStartedAt !== undefined) existing.startedAt = nativeStartedAt
       if (chunk.status !== 'running') existing.finishedAt ??= nativeFinishedAt ?? now
@@ -1759,7 +1933,7 @@ export class ChatController {
       if (chunk.type === 'text') {
         this.recordNativeText(reply, chunk)
       } else if (chunk.type === 'artifact') {
-        reply.artifacts = [...(reply.artifacts ?? []),chunk.artifact].slice(0,32); this.save()
+        this.recordStreamArtifact(reply, chunk.artifact); this.save()
       } else if (chunk.type === 'activity') {
         this.recordStreamActivity(reply, chunk)
         await this.snapshotStreamImage(reply, chunk, signal)
@@ -2217,7 +2391,7 @@ export class ChatController {
           continue
         }
         if (chunk.type === 'artifact') {
-          reply.artifacts = [...(reply.artifacts ?? []), chunk.artifact].slice(0, 32)
+          this.recordStreamArtifact(reply, chunk.artifact)
           if (reply.execution) reply.execution.updatedAt = Date.now()
           this.publish(true); this.save()
           continue
@@ -2298,11 +2472,34 @@ export class ChatController {
     } finally {
       clearTimeout(generation.timeout)
       if (this.generation === generation) {
+        const request = messages.findLast(m=>m.role==='user')
+        const priorRun = request?.queuedFrom && this.current().messages.find(m=>m.id===request.queuedFrom)?.execution
+        if (priorRun && priorRun.browserCheckpoint?.nextMessageId===request?.id) {
+          const note = reply.status==='complete' ? 'The continuation verified the pending operation.' :
+            generation.browserSuccessor ? 'The continuation reached its next checkpoint.' : 'The continuation paused. See the following turn for the blocker.'
+          priorRun.budgetNotice=priorRun.budgetNotice?.replace('Preparing browser continuation…',note)
+        }
         this.nativeSteering.delete(this.current().id)
+        if (reply.execution?.browserBlocked && reply.status==='complete') {
+          reply.status='stopped'
+          reply.error=reply.execution.budgetNotice
+        }
         if (reply.execution) { for (const activity of reply.execution.activities) if (activity.status === 'running') { activity.status = 'cancelled'; activity.finishedAt = Date.now(); activity.summary = 'The provider did not report a final status for this operation.' }; this.checkpointTask(reply, this.current()); if (reply.execution.recovery) reply.execution.recovery.continuing = false; reply.execution.finishedAt = Date.now(); if (reply.execution.status !== 'waiting-auth') reply.execution.status = reply.status === 'complete' && reply.execution.taskCheckpoint?.control?.status !== 'blocked' ? 'complete' : 'error' }
         generation.abort.abort()
         generation.releaseResource?.(); generation.releaseResource = undefined
         this.generation = undefined
+        if (generation.browserSuccessor && reply.status==='stopped' && !reply.error && generation.queueContext===this.followupContext(this.current()) &&
+            !reply.execution?.timeline?.some(e=>e.delivery==='queued')) {
+          if (generation.controllerReserved) this.running--
+          this.current().messages.push(generation.browserSuccessor)
+          if (this.save()) {
+            this.start(false,generation.config)
+            return
+          }
+          this.current().messages.pop()
+          generation.controllerReserved=false
+          reply.error='Could not save the continuation. The browser operation was not submitted.'
+        }
         this.applyPendingCursorModel()
         this.phase('idle'); this.publish(true)
         this.hooks.taskEnded?.(this.current().id, reply)
@@ -2317,7 +2514,7 @@ export class ChatController {
         }
         if (generation.controllerReserved) this.running--
         this.drain()
-        this.finishQueuedInputs(reply, generation, reply.status === 'complete' && reply.execution?.status === 'complete')
+        this.finishQueuedInputs(reply, generation, generation.nativeCompletedBeforeBrowserPause===true || reply.status === 'complete' && reply.execution?.status === 'complete')
       }
     }
   }

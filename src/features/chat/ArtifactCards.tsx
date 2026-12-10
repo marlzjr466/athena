@@ -1,28 +1,23 @@
-import { Copy, Download, ExternalLink, FileArchive, FileImage, FileText, Maximize2, Share2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Camera, Copy, Download, ExternalLink, FileArchive, FileText, Maximize2, Share2 } from 'lucide-react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImageLightbox } from './ImageLightbox'
 import { MediaRevision } from './MediaJobControls'
 import type { MediaJob } from '../../../shared/mediaGeneration'
 import type { GeneratedArtifact } from '../../../shared/chat'
 import { desktop } from '../../services/desktop'
 
-function formatBytes(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
-}
-
 /**
  * Renders generated media as first-class conversation content. Image bytes are
  * never placed in the chat record: the main process mints a short-lived,
  * ownership-checked athena://artifact capability for the renderer.
  */
-export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatContext }: { sessionId: string; artifacts: GeneratedArtifact[]; job?: MediaJob; context?:typeof desktop.chatContext }) {
+export function ArtifactCards({ sessionId, artifacts, job, containerId, context=desktop.chatContext }: { sessionId: string; artifacts: GeneratedArtifact[]; job?: MediaJob; containerId?: string; context?:typeof desktop.chatContext }) {
   const [sources, setSources] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState<Record<string, boolean>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [notice, setNotice] = useState('')
   const [lightbox, setLightbox] = useState<GeneratedArtifact | null>(null)
+  const [videoSizes, setVideoSizes] = useState<Record<string, { width: number; height: number }>>({})
   const requested = useRef(new Set<string>())
   const fallbackTried = useRef(new Set<string>())
   const mounted = useRef(true)
@@ -73,7 +68,7 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
     try {
       const result = await context({ action: 'download-artifact', sessionId, id: artifact.id })
       if (!result.ok) setNotice(result.message ?? 'Could not save the generated file.')
-      else if (result.saved) setNotice(`${artifact.name} saved.`)
+      else if (result.saved) setNotice('File saved.')
     } catch { setNotice('Could not save the generated file.') }
   }
   const open = async (artifact: GeneratedArtifact) => {
@@ -188,16 +183,37 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
   }
   const source = lightbox ? sources[lightbox.id] : undefined
 
-  return <div className="chat-artifacts" aria-label="Generated files">
+  return <div id={containerId} className="chat-artifacts" aria-label="Generated files">
     {artifacts.map((artifact) => {
       const image = artifact.mimeType.startsWith('image/')
       const imageSource = sources[artifact.id]
-      const Icon = image ? FileImage : artifact.mimeType.includes('zip') ? FileArchive : FileText
-      if (artifact.mimeType.startsWith('video/')) return <figure className="chat-generated-image" key={artifact.id}>
-        {imageSource?<video className="media-video" crossOrigin="anonymous" controls playsInline preload={artifact.thumbnail?'metadata':'auto'} poster={artifact.thumbnail?sources[artifact.thumbnail.id]:undefined} src={imageSource} onLoadedData={e=>void inspectVideo(e.currentTarget,artifact)}/>:<p role="status">{errors[artifact.id]??'Loading video…'}</p>}
-        <figcaption><strong>{artifact.name}</strong> · {formatBytes(artifact.size)}{artifact.duration ? ` · ${Math.round(artifact.duration)}s` : ''} <button type="button" className="chat-action" onClick={()=>void download(artifact)}>Save As</button>
-        <button type="button" className="chat-action" onClick={e=>void extractFrame(e.currentTarget,artifact)}>Save frame</button>
-        <MediaRevision sessionId={sessionId} parentId={artifact.id} video job={job}/></figcaption></figure>
+      const Icon = artifact.mimeType.includes('zip') ? FileArchive : FileText
+      if (artifact.mimeType.startsWith('video/')) {
+        // Use the video dimensions even while Chromium is displaying its smaller poster.
+        const { width, height } = videoSizes[artifact.id] ?? artifact
+        const sizing = width && height ? {
+          '--video-width': `${width}px`,
+          '--video-ratio': width / height,
+        } as CSSProperties : undefined
+        return <figure className="chat-generated-image" key={artifact.id}>
+          {imageSource?<div className="chat-generated-image-frame chat-generated-video-frame">
+            <video className="media-video" style={sizing} aria-label={artifact.name} crossOrigin="anonymous" controls playsInline preload={artifact.thumbnail?'metadata':'auto'} poster={artifact.thumbnail?sources[artifact.thumbnail.id]:undefined} src={imageSource}
+              onLoadedMetadata={({ currentTarget: { videoWidth, videoHeight } }) => {
+                if (videoWidth && videoHeight) setVideoSizes(current => ({ ...current, [artifact.id]: { width: videoWidth, height: videoHeight } }))
+              }}
+              onLoadedData={e=>void inspectVideo(e.currentTarget,artifact)}/>
+            <button type="button" className="chat-generated-image-expand" aria-label={`Open ${artifact.name} full size`} title="Open full size" onClick={({ currentTarget }) => {
+              const video = currentTarget.parentElement?.querySelector('video')
+              void video?.requestFullscreen().catch(() => setNotice('Could not open the full-size video.'))
+            }}><Maximize2 size={15} /></button>
+          </div>:<p role="status">{errors[artifact.id]??'Loading video…'}</p>}
+          <figcaption className="chat-generated-image-actions">
+            <MediaRevision sessionId={sessionId} parentId={artifact.id} video job={job} />
+            <button type="button" className="chat-action chat-icon-action" aria-label={`Download ${artifact.name}`} title="Download video" onClick={() => void download(artifact)}><Download size={16} aria-hidden="true" /></button>
+            <button type="button" className="chat-action chat-icon-action" aria-label="Save frame" title="Save frame" onClick={event => void extractFrame(event.currentTarget, artifact)}><Camera size={16} aria-hidden="true" /></button>
+          </figcaption>
+        </figure>
+      }
       if (image) return <figure className="chat-generated-image" key={artifact.id}>
         <div className="chat-generated-image-frame">
           {loading[artifact.id] && <div className="chat-generated-image-status" role="status">Processing image…</div>}
@@ -205,20 +221,16 @@ export function ArtifactCards({ sessionId, artifacts, job, context=desktop.chatC
           {!loading[artifact.id] && !imageSource && <div className="chat-generated-image-status error" role="alert">{errors[artifact.id] ?? 'Image preview is unavailable.'}</div>}
           {imageSource && <button type="button" className="chat-generated-image-expand" onClick={() => showLightbox(artifact)} aria-label={`Open ${artifact.name} full size`} title="Open full size"><Maximize2 size={15} /></button>}
         </div>
-        <figcaption className="chat-generated-image-caption">
-          <div className="chat-generated-image-meta"><strong title={artifact.name}>{artifact.name}</strong><small>{artifact.mimeType} · {formatBytes(artifact.size)}{artifact.width && artifact.height ? ` · ${artifact.width}×${artifact.height}` : ''}</small></div>
-          <div className="chat-generated-image-actions">
-            {artifact.mimeType !== 'image/svg+xml' && <MediaRevision sessionId={sessionId} parentId={artifact.id} video={false} job={job}/>}
-            <button type="button" className="chat-action chat-icon-action" aria-label={`Download ${artifact.name}`} title="Download" onClick={() => void download(artifact)}><Download size={16} /></button>
-            {imageSource && artifact.mimeType!=='image/svg+xml' && <button type="button" className="chat-action chat-icon-action" aria-label={`Copy ${artifact.name}`} title="Copy image" onClick={()=>void copyImage(artifact)}><Copy size={16}/></button>}
-            <button type="button" className="chat-action chat-icon-action" aria-label={`Share ${artifact.name}`} title="Share or copy" onClick={() => void share(artifact)}><Share2 size={16} /></button>
-            <button type="button" className="chat-action chat-icon-action" aria-label={`Open ${artifact.name}`} title="Open in default app" onClick={() => void open(artifact)}><ExternalLink size={16} /></button>
-          </div>
+        <figcaption className="chat-generated-image-actions">
+          {artifact.mimeType !== 'image/svg+xml' && <MediaRevision sessionId={sessionId} parentId={artifact.id} video={false} job={job}/>}
+          <button type="button" className="chat-action chat-icon-action" aria-label={`Download ${artifact.name}`} title="Download" onClick={() => void download(artifact)}><Download size={16} /></button>
+          {imageSource && artifact.mimeType!=='image/svg+xml' && <button type="button" className="chat-action chat-icon-action" aria-label={`Copy ${artifact.name}`} title="Copy image" onClick={()=>void copyImage(artifact)}><Copy size={16}/></button>}
+          <button type="button" className="chat-action chat-icon-action" aria-label={`Share ${artifact.name}`} title="Share or copy" onClick={() => void share(artifact)}><Share2 size={16} /></button>
+          <button type="button" className="chat-action chat-icon-action" aria-label={`Open ${artifact.name}`} title="Open in default app" onClick={() => void open(artifact)}><ExternalLink size={16} /></button>
         </figcaption>
       </figure>
-      return <article className="chat-artifact" key={artifact.id}>
-        <Icon size={24} aria-hidden="true" />
-        <div className="chat-artifact-info"><strong title={artifact.name}>{artifact.name}</strong><small>{artifact.mimeType} · {formatBytes(artifact.size)}</small></div>
+      return <article className="chat-artifact" key={artifact.id} aria-label={artifact.name}>
+        <Icon size={20} aria-hidden="true" />
         <div className="chat-artifact-actions"><button type="button" className="chat-action chat-icon-action" aria-label={`Open ${artifact.name}`} title="Open" onClick={() => void open(artifact)}><ExternalLink size={16} /></button><button type="button" className="chat-action chat-icon-action" aria-label={`Save ${artifact.name}`} title="Save As" onClick={() => void download(artifact)}><Download size={17} /></button></div>
       </article>
     })}

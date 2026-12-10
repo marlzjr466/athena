@@ -1,4 +1,5 @@
 import type { AgentActivity, AgentExecution, ChangePreview } from '../../../shared/agent'
+import type { ChatMessage, GeneratedArtifact } from '../../../shared/chat'
 import {
   activityFamily, activityTarget, commandPreview, normalizeActivityFileIdentity, operationLabel, timelineBlocks,
 } from './agentTimelinePresentation'
@@ -52,6 +53,8 @@ const actions = {
   agent: ['agent', 'Sub-agent activity'],
   image: ['media', 'Viewed an image'],
   generateImage: ['media', 'Generated an image'],
+  generateVideo: ['media', 'Generated a video'],
+  generateGif: ['media', 'Generated a GIF'],
   attachVideo: ['media', 'Attached a video'],
   screenshot: ['media', 'Captured a screenshot'],
   media: ['media', 'Generated media'],
@@ -76,6 +79,7 @@ const fileTools: Record<string, Action | undefined> = {
   read: 'read', read_file: 'read', open_file: 'read', list_files: 'list', list_directory: 'listDirectory',
   get_project_structure: 'list', analyze_project: 'list',
   create: 'create', create_file: 'create', create_directory: 'createDirectory', mkdir: 'createDirectory',
+  create_artifact: 'create',
   edit: 'update', edit_file: 'update', write: 'write', write_file: 'update', modify: 'update', update: 'update', update_file: 'update',
   delete: 'delete', delete_file: 'delete', remove: 'delete', delete_directory: 'deleteDirectory',
   rename: 'rename', rename_file: 'rename', rename_directory: 'rename',
@@ -95,13 +99,16 @@ const toolActions: Record<string, Action | undefined> = {
   verify_local_app: 'appTest', 'codex.plan': 'plan',
   'codex.imageView': 'image', view_image: 'image', 'codex.imageGeneration': 'generateImage', 'codex.videoArtifact': 'attachVideo',
   generate_image: 'generateImage', edit_image: 'generateImage', generate_media: 'media', capture_screenshot: 'screenshot',
+  generate_video: 'generateVideo', generate_gif: 'generateGif',
   'codex.contextCompaction': 'context', compact_context: 'context', context_compaction: 'context',
 }
 
 const attemptLabels: Partial<Record<Action, string>> = {
+  browser: 'Browser interaction', desktop: 'Desktop interaction', screen: 'Screen observation',
   build: 'Build', dev: 'Development server startup', stopDev: 'Development server stop', install: 'Dependency installation',
   gitSwitch: 'Branch switch', gitCreate: 'Branch creation', gitStage: 'Staging files', gitCommit: 'Commit', gitFetch: 'Git fetch',
-  image: 'Image viewing', generateImage: 'Image generation', attachVideo: 'Video attachment', screenshot: 'Screenshot', media: 'Media generation', context: 'Context compaction',
+  image: 'Image viewing', generateImage: 'Image generation', generateVideo: 'Video generation', generateGif: 'GIF generation',
+  attachVideo: 'Video attachment', screenshot: 'Screenshot', media: 'Media generation', context: 'Context compaction',
   read: 'File read', list: 'File listing', listDirectory: 'Directory listing', create: 'File creation', createDirectory: 'Directory creation',
   update: 'File update', write: 'File write', delete: 'File deletion', deleteDirectory: 'Directory deletion',
   rename: 'File rename', move: 'File move', copy: 'File copy', inspect: 'File inspection', patch: 'Patch activity', restore: 'File restoration',
@@ -235,8 +242,9 @@ function fileChanges(activity: AgentActivity): OperationPart[] {
 
 function classify(activity: AgentActivity): OperationPart[] {
   const tool = activity.tool
-  const typedAction = Object.hasOwn(toolActions, tool) ? toolActions[tool] : undefined
-  const fileAction = Object.hasOwn(fileTools, tool) ? fileTools[tool] : undefined
+  const namedTool = tool === 'codex.dynamicToolCall' && /^[a-z_]+$/.test(activity.label) ? activity.label : tool
+  const typedAction = Object.hasOwn(toolActions, namedTool) ? toolActions[namedTool] : undefined
+  const fileAction = Object.hasOwn(fileTools, namedTool) ? fileTools[namedTool] : undefined
   const gitTool = tool.startsWith('git_')
   const rawCommand = !typedAction && !gitTool && activityFamily(activity) === 'terminal'
   const changes = fileChanges(activity)
@@ -284,18 +292,74 @@ export function conversationOperations(activity: AgentActivity, workspaceRoot?: 
   if (/^(?:codex\.)?(?:think|thinking|reason|reasoning)$/i.test(activity.tool)) return []
   return classify(activity).map((part, index) => {
     const [category, label] = actions[part.action]
-    const target = part.target?.includes(' → ')
+    const description = part.action === 'command' && activity.rawCommand?.trim() && activity.label?.trim() &&
+      !activity.rawCommand.trim().startsWith(activity.label.trim()) && !/^(?:command running|ran (?:a )?command|execute_command|running a command[. …]*)$/i.test(activity.label.trim())
+      ? activity.label : undefined
+    const target = part.action === 'command' ? (description ?? part.target)?.replace(/\s+/g, ' ').trim() || undefined : part.target?.includes(' → ')
       ? part.target.split(' → ').map((path) => displayTarget(path, workspaceRoot)).filter(Boolean).join(' → ')
       : displayTarget(part.target, category === 'files' || category === 'media' ? workspaceRoot : undefined)
     const successful = activity.status === 'complete' && (!part.change || part.change.status === 'applied' || part.action === 'restore' && part.change.status === 'reverted')
-    return { ...part, id: `${activity.id}:${index}`, target, activity, category, label: successful || category === 'files' ? label : attemptLabels[part.action] ?? label, successful }
+    const browserInspection = part.action === 'browser' && /^(?:Computer use · )?(?:inspect|read|current)$/i.test(activity.label.trim())
+    const inspectionLabel = browserInspection ? (activity.status === 'complete' ? 'Inspected browser' : activity.status === 'running' ? 'Inspecting browser...' : 'Browser inspection') : undefined
+    const commandLabel = part.action === 'command' && !target ? (activity.status === 'running' ? 'Running a command...' : 'Ran a command') : undefined
+    return { ...part, id: `${activity.id}:${index}`, target: browserInspection ? undefined : target, activity, category, label: inspectionLabel ?? commandLabel ?? (successful || category === 'files' ? label : attemptLabels[part.action] ?? label), successful }
   })
 }
 
 const pluralTitles: Partial<Record<Action, string>> = {
   command: 'Ran commands', listDirectory: 'Listed directories',
-  generateImage: 'Generated images', screenshot: 'Captured screenshots', patch: 'Applied patches',
+  generateImage: 'Generated images', generateVideo: 'Generated videos', generateGif: 'Generated GIFs',
+  screenshot: 'Captured screenshots', patch: 'Applied patches',
   agentStart: 'Started sub-agents', agentComplete: 'Completed sub-agents',
+}
+
+const activeTitles: Record<Action, string> = {
+  read: 'Reading', list: 'Listing files', listDirectory: 'Listing', create: 'Creating', write: 'Writing',
+  createDirectory: 'Creating', update: 'Updating', delete: 'Deleting', deleteDirectory: 'Deleting', rename: 'Renaming',
+  move: 'Moving', copy: 'Copying', inspect: 'Inspecting', patch: 'Applying a patch', restore: 'Restoring',
+  searchCode: 'Searching code', searchFiles: 'Searching files', searchProject: 'Searching the project', searchWeb: 'Searching the web',
+  command: 'Running a command', test: 'Running tests', build: 'Building the application', dev: 'Starting the development server',
+  stopDev: 'Stopping the development server', install: 'Installing dependencies', lint: 'Running lint checks', typecheck: 'Running type checks',
+  gitStatus: 'Checking Git status', gitDiff: 'Viewing Git changes', gitSwitch: 'Switching branches', gitCreate: 'Creating a branch',
+  gitList: 'Listing branches', gitLog: 'Viewing Git history', gitStage: 'Staging files', gitCommit: 'Creating a commit',
+  gitFetch: 'Fetching a branch', git: 'Using Git', browser: 'Using the browser', desktop: 'Executing desktop automation',
+  screen: 'Observing the screen', appTest: 'Testing the application', agentStart: 'Starting a sub-agent',
+  agentComplete: 'Working with a sub-agent', agent: 'Working with a sub-agent',
+  image: 'Viewing an image', generateImage: 'Generating an image', generateVideo: 'Generating a video', generateGif: 'Generating a GIF',
+  attachVideo: 'Attaching a video', screenshot: 'Capturing a screenshot', media: 'Generating media', context: 'Compacting context',
+  plan: 'Updating the plan', tool: 'Using a tool',
+}
+
+export function activeActivityHeader(rows: ConversationOperation[]) {
+  const latest = rows.at(-1)
+  if (!latest) return undefined
+  const { activity } = latest
+  const running = activity.status === 'running'
+  const currentRows = rows.filter(row => row.activity.id === activity.id)
+  const mixed = currentRows.some(row => row.action !== latest.action)
+  // A compound command provides its parts, but does not identify the live part.
+  const useWholeCommand = running && mixed && activityFamily(activity) === 'terminal'
+  const action = useWholeCommand ? 'command' : latest.action
+  const [category, , defaultNoun] = actions[action] as readonly [Category, string, string?]
+  const noun = action === 'listDirectory' ? 'directory' : defaultNoun
+  const title = latest.label === 'Inspecting browser...' ? 'Inspecting browser' : activeTitles[action]
+  const plural = currentRows.length > 1
+  const subject = noun ? plural ? (noun === 'directory' ? ' directories' : ` ${noun}s`) : ` a ${noun}` : ''
+  const hasCommand = activity.rawCommand || activity.tool === 'codex.commandExecution' && activity.label !== 'Command running'
+  const command = hasCommand ? commandPreview(activity).replace(/\s+/g, ' ').trim() : undefined
+  const rowTarget = action === 'image' || latest.target === 'Command running' ||
+    latest.target === 'Image generation' || activity.tool === 'codex.dynamicToolCall' && latest.target === activity.label
+    ? undefined : latest.target
+  const target = useWholeCommand ? command : rowTarget ?? (category === 'terminal' ? command : undefined)
+  let label = `${title}${subject}...`
+  if (!running) label = target ? `${latest.label} ${target}` : latest.label
+  else if (target) {
+    if (action === 'command') label = `Running ${target}`
+    else if (noun) label = `${title} ${target}`
+    else if (action === 'tool' && target !== 'Project operation') label = target
+    else if (action !== 'tool') label = `${title} · ${target}`
+  }
+  return { action, category, label, activityId: activity.id }
 }
 
 export function activityGroupTitle(rows: ConversationOperation[], workspaceRoot?: string): string {
@@ -309,6 +373,7 @@ export function activityGroupTitle(rows: ConversationOperation[], workspaceRoot?
     const [category, completedTitle, noun] = actions[action] as readonly [Category, string, string?]
     if (action === 'image') return matching.length > 1 ? 'Viewed images' : completedTitle
     const successful = matching.filter((row) => row.successful)
+    if (!successful.length && action === 'browser' && matching.every(row=>row.label === 'Browser inspection')) return 'Browser inspection'
     if (!successful.length) return attemptLabels[action] ?? (action === 'command' ? 'Ran a command' : completedTitle)
     const counted = category === 'files' ? successful : matching
     const distinct = new Set(counted.map((row) => {
@@ -317,6 +382,7 @@ export function activityGroupTitle(rows: ConversationOperation[], workspaceRoot?
       return category === 'terminal' ? row.activity.id : row.id
     }))
     if (noun) return `${completedTitle} ${distinct.size === 1 ? noun : noun === 'directory' ? 'directories' : noun + 's'}`
+    if (action === 'browser' && matching.every(row=>row.label === 'Inspected browser')) return 'Inspected browser'
     if (action === 'command' && distinct.size === 1) return 'Ran a command'
     if (action === 'listDirectory') return distinct.size === 1 ? 'Listed directory' : pluralTitles.listDirectory!
     if (action === 'list') return 'Listed files'
@@ -325,7 +391,8 @@ export function activityGroupTitle(rows: ConversationOperation[], workspaceRoot?
 }
 
 type RawBlock = ReturnType<typeof timelineBlocks>[number]
-export type ConversationActivityBlock = Exclude<RawBlock, { kind: 'activity-group' }> | {
+type OperationGroup = {
+
   kind: 'activity-group'
   id: string
   progressId?: string
@@ -333,13 +400,17 @@ export type ConversationActivityBlock = Exclude<RawBlock, { kind: 'activity-grou
   legacy?: boolean
 }
 
+export type ConversationActivityBlock = Exclude<RawBlock, { kind: 'activity-group' }> | OperationGroup |
+  { kind: 'compaction'; id: string; row: ConversationOperation }
+
 const MAX_ACTIVITY_TYPES_PER_GROUP = 6
 
-export function conversationActivityBlocks(execution: AgentExecution, executionId?: string, workspaceRoot?: string): ConversationActivityBlock[] {
+export function conversationActivityBlocks(execution: AgentExecution, executionId?: string, workspaceRoot?: string, artifacts?: GeneratedArtifact[], mediaMessages?: ChatMessage[]): ConversationActivityBlock[] {
   const receipts = new Set<string>()
-  return timelineBlocks(execution, executionId).flatMap((block): ConversationActivityBlock[] => {
+  return timelineBlocks(execution, executionId, artifacts, mediaMessages).flatMap((block): ConversationActivityBlock[] => {
     if (block.kind !== 'activity-group') return [block]
-    const groups: Extract<ConversationActivityBlock, { kind: 'activity-group' }>[] = []
+    const groups: ConversationActivityBlock[] = []
+    let previous: OperationGroup | undefined
     const types = new Set<Action>()
     for (const activity of block.activities) {
       if (activity.parentActivityId) continue
@@ -348,11 +419,17 @@ export function conversationActivityBlocks(execution: AgentExecution, executionI
           if (receipts.has(row.change.id)) continue
           receipts.add(row.change.id)
         }
-        const previous = groups.at(-1)
+        if (row.action === 'context') {
+          groups.push({ kind: 'compaction', id: `compaction-${row.id}`, row })
+          previous = undefined
+          types.clear()
+          continue
+        }
         if (previous && (types.has(row.action) || types.size < MAX_ACTIVITY_TYPES_PER_GROUP)) {
           previous.rows.push(row)
         } else {
-          groups.push({ kind: 'activity-group', id: groups.length ? `${block.id}-${row.id}` : block.id, progressId: block.progressId, rows: [row], legacy: block.legacy })
+          previous = { kind: 'activity-group', id: groups.length ? `${block.id}-${row.id}` : block.id, progressId: block.progressId, rows: [row], legacy: block.legacy }
+          groups.push(previous)
           types.clear()
         }
         types.add(row.action)

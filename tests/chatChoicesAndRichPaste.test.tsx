@@ -26,13 +26,49 @@ describe('assistant choice prompts', () => {
     expect(parseChoiceInteraction('Have you considered this?\n- First step\n- Second step', { conversationId: 's', messageId: 'm' })).toBeNull()
     expect(parseChoiceInteraction('Implementation steps:\n- Inspect\n- Test', { conversationId: 's', messageId: 'm' })).toBeNull()
   })
+  it('recognizes the reported question after a lead-in and keeps later prose outside the card', () => {
+    const result = parseChoiceInteraction(
+      'Your phone currently uses Supabase Cloud. Where should the 20 products go? I’m counting 10 flash deals.\n- Local development database\n- Live Supabase catalog\n\nUse your approved listings.',
+      { conversationId: 's', messageId: 'm' },
+    )
+    expect(result?.interaction).toMatchObject({ question: 'Where should the 20 products go?', options: ['Local development database', 'Live Supabase catalog'], allowOther: true })
+    expect(result?.bodyContent).toContain('Supabase Cloud.')
+    expect(result?.followingContent).toBe('Use your approved listings.')
+    expect(parseChoicePrompt('```markdown\nWhere should the products go?\n- Local\n- Live\n```')).toBeNull()
+    expect(parseChoicePrompt('Which files should I inspect?\n\n- [ ] First file\n- [ ] Second file')).toBeNull()
+    expect(parseChoicePrompt('What changed?\n- The main view\n- The tests')).toBeNull()
+  })
+  it('renders a permission question and restores its explicitly chosen option from chat history', () => {
+    const lead = 'The checks passed. The plan also requires browser captures at both widths.'
+    const question = 'May I close Slice 11 with the live results and automated coverage, documenting the missing captures and anonymous revisit?'
+    const text = `${lead} ${question}\n- Close with this evidence\n- Keep the original requirements\n\n`
+    const notice = 'Browser verification paused after repeated failures or identical observations.'
+    const execution: NonNullable<Message['execution']> = {
+      startedAt: 1, updatedAt: 6, status: 'error', activities: [], browserBlocked: true, budgetNotice: notice,
+      timeline: [
+        {id:'prompt',kind:'text',createdAt:2,text},
+        {id:'input',kind:'user-input',createdAt:4,delivery:'accepted',text:'- Close with this evidence'},
+        {id:'final',kind:'text',createdAt:5,text:'Recorded the missing captures.'},
+      ],
+    }
+    render(<ChatMessage message={{...assistant,execution,status:'error',content:text,error:notice+' Automatic continuation is unavailable.'}}
+      sessionId="s" canRetry={false} retryDisabled={false} onRetry={() => {}} />)
+    expect(screen.getByRole('group', {name:question})).toBeVisible()
+    expect(screen.getByRole('radio', {name:'Close with this evidence'})).toBeChecked()
+    expect(screen.getByRole('button', {name:'Choice sent'})).toBeDisabled()
+    expect(within(screen.getByRole('article', {name:'Your message'})).queryByRole('list')).toBeNull()
+    expect(screen.getAllByText(/Browser verification paused/)).toHaveLength(1)
+    expect(screen.getByRole('alert')).toHaveTextContent(notice)
+    expect(screen.queryByText(/automatic continuation/i)).toBeNull()
+    expect(screen.getByText(lead)).toBeVisible()
+  })
   it('shows radio choices and sends the selected answer', async () => {
     const send = vi.fn(async () => true)
     render(<ChatMessage message={assistant} canRetry={false} retryDisabled={false} onRetry={() => {}} onAnswerChoice={send} />)
     const article = screen.getByRole('article', { name: 'Athena message' })
-    expect(within(article).getAllByRole('radio')).toHaveLength(2)
+    expect(within(article).getAllByRole('radio')).toHaveLength(3)
     fireEvent.click(screen.getByRole('radio', { name: 'Use Vue' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Send choice' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }))
     await waitFor(() => expect(send).toHaveBeenCalledWith('Use Vue'))
   })
   it('renders one answer card for the reported Figma question without duplicating the markdown options', () => {
@@ -47,10 +83,10 @@ describe('assistant choice prompts', () => {
     render(<ChatChoices interaction={{ id: 'choice', conversationId: 's', messageId: 'm', type: 'choice', question: 'Select all that apply', mode: 'multiple', options: ['Search', 'Export'], freeTextOptions: [], allowOther: true, status: 'pending' }} disabled={false} onAnswer={send} />)
     fireEvent.click(screen.getByRole('checkbox', { name: 'Search' }))
     fireEvent.click(screen.getByRole('checkbox', { name: 'Other' }))
-    expect(screen.getByRole('button', { name: 'Send choice' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Submit answer' })).toBeDisabled()
     fireEvent.change(screen.getByRole('textbox', { name: 'Explain your choice' }), { target: { value: 'Add filters' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send choice' }))
-    await waitFor(() => expect(send).toHaveBeenCalledWith('My choices:\n- Search\n- Other: Add filters'))
+    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }))
+    await waitFor(() => expect(send).toHaveBeenCalledWith('Search\n\nOther: Add filters'))
   })
   it('renders the stored interaction as answered after restoration', () => {
     render(<ChatChoices interaction={{ id: 'choice', conversationId: 's', messageId: 'm', type: 'choice', question: 'Which?', mode: 'single', options: ['A', 'B'], freeTextOptions: [], allowOther: false, status: 'answered', answerMessageId: 'answer', answer: 'B' }} disabled onAnswer={vi.fn(async () => true)} />)
@@ -58,6 +94,21 @@ describe('assistant choice prompts', () => {
     expect(screen.getByRole('button', { name: 'Choice sent' })).toBeDisabled()
     expect(screen.getByText('Answer sent: B')).toBeVisible()
   })
+})
+
+it('keeps the options disabled until the streaming list ends', () => {
+  const partial = 'Which color should I use?\n- Amber\n- In'
+  function view(text: string) {
+    const message: Message = { ...assistant, content: text, status: 'streaming', execution: {
+      startedAt: 1, updatedAt: 2, status: 'working', activities: [],
+      timeline: [{ id: 'question', kind: 'text', createdAt: 2, text }],
+    } }
+    return <ChatMessage message={message} sessionId="chat-a" canRetry={false} retryDisabled onRetry={() => {}} />
+  }
+  const { rerender } = render(view(partial))
+  expect(screen.getByRole('radio', { name: 'Amber' })).toBeDisabled()
+  rerender(view(partial + 'digo\n\n'))
+  expect(screen.getByRole('radio', { name: 'Indigo' })).toBeEnabled()
 })
 
 describe('safe rich clipboard content', () => {
@@ -89,20 +140,45 @@ describe('safe rich clipboard content', () => {
 })
 
 it('keeps a streaming choice separate from an ordinary list and submits through the active turn', async () => {
-  const text = 'Which label should I use?\n- Amber\n- Indigo'
+  const text = 'Which label should I use? The exact wording will help me verify it.\n- Amber\n- Indigo'
   expect(parseChoicePrompt('Which label should I use?\nHere are the completed steps:\n- Build\n- Test')).toBeNull()
   const { desktop } = await import('../src/services/desktop')
   const route = vi.fn(async () => ({ok:true}))
   Object.assign(desktop,{chatSession:route})
-  const message: Message = {...assistant,status:'streaming',content:text,execution:{
-    startedAt:1,updatedAt:2,status:'working',activities:[],timeline:[{id:'progress',kind:'text',createdAt:2,text}],
-  }}
+  const execution: NonNullable<Message['execution']> = {
+    startedAt:1,updatedAt:3,status:'working',
+    activities:[{id:'read',tool:'read_file',label:'Read file',startedAt:3,status:'running'}],
+    timeline:[{id:'progress',kind:'text',createdAt:2,text}, {id:'read-event',kind:'activity',createdAt:3,activityId:'read'}],
+  }
+  const message: Message = {...assistant,status:'streaming',content:text,execution}
   const normalSend = vi.fn(async () => true)
-  render(<ChatMessage message={message} sessionId="chat-a" canRetry={false} retryDisabled onRetry={() => {}} onAnswerChoice={normalSend}/>)
+  const renderMessage = (updated = message) => <ChatMessage message={updated} sessionId="chat-a" canRetry={false} retryDisabled onRetry={() => {}} onAnswerChoice={normalSend}/>
+  const view = render(renderMessage())
+  expect(screen.getByText('The exact wording will help me verify it.')).toBeVisible()
+  expect(screen.getByText('Waiting for your answer')).toBeVisible()
+  expect(screen.queryByText('Thinking...')).toBeNull()
   const submit = screen.getByRole('button',{name:'Submit answer'})
   expect(submit).toBeDisabled()
   fireEvent.click(screen.getByRole('radio',{name:'Indigo'}))
+  const newerProgress = { ...execution, timeline: [...execution.timeline!, { id:'progress-2',kind:'text' as const,text:'I can check the labels in the meantime.',createdAt:4 }] }
+  view.rerender(renderMessage({...message, execution: newerProgress}))
+  expect(screen.getByRole('radio',{name:'Indigo'})).toBeChecked()
+  expect(screen.getAllByText('Indigo')).toHaveLength(1)
+  fireEvent.click(submit)
   fireEvent.click(submit)
   await waitFor(() => expect(route).toHaveBeenCalledWith(expect.objectContaining({action:'turn-input',id:'chat-a',executionId:message.id,text:'Indigo'})))
   expect(normalSend).not.toHaveBeenCalled()
+  expect(route).toHaveBeenCalledOnce()
+  expect(screen.queryByText('Answered')).toBeNull()
+  for (const delivery of ['queued', 'accepted'] as const) {
+    view.rerender(renderMessage({...message, execution:{...execution, timeline:[...execution.timeline!, {
+      id:'receipt',kind:'user-input',createdAt:4,text:'Indigo',choicePrompt:text,delivery,
+    }]}}))
+    expect(screen.getByRole('radio',{name:'Indigo'})).toBeDisabled()
+    const receipt = screen.getByRole('article',{name:'Your message'})
+    expect(receipt).toHaveClass('chat-message','user')
+    expect(receipt.querySelector('.chat-message-content')).toHaveTextContent('Indigo')
+    if (delivery === 'queued') expect(screen.queryByText('Answered')).toBeNull()
+    else expect(screen.getByText('Answered')).toBeVisible()
+  }
 })

@@ -107,7 +107,7 @@ export class ActivityJournal {
     const retained = timeline.filter(event => {
       if (event.activityId) return keep.has(event.activityId)
       // Response text is independently bounded by the response character budget.
-      if (event.kind === 'text') return true
+      if (event.kind === 'text' || event.kind === 'artifact' || event.kind === 'media-job') return true
       if (event.question && ['pending', 'submitted'].includes(event.question.status)) return true
       if (event.kind === 'user-input' && ['queued','sending','unconfirmed'].includes(event.delivery ?? '')) return true
       return event.createdAt >= boundary && recent.has(event.id)

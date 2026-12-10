@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,9 +16,11 @@ describe('multimodal capability and artifact paths', () => {
   it('stores generated artifacts outside chat history and creates a valid PDF', async () => {
     const root = await mkdtemp(join(tmpdir(), 'athena-artifacts-'))
     const service = new ArtifactService(root)
-    const tools = createArtifactTools(service, () => true)
+    const onArtifact = vi.fn()
+    const tools = createArtifactTools(service, () => true, undefined, onArtifact)
     const result = JSON.parse(await tools.execute('create_artifact', { name: 'report.pdf', mimeType: 'application/pdf', content: 'Athena report' }, new AbortController().signal)) as { artifact?: { storageKey: string; size: number } }
     expect(result.artifact?.storageKey).toMatch(/\.pdf$/)
+    expect(onArtifact).toHaveBeenCalledExactlyOnceWith(result.artifact)
     expect(result.artifact?.size).toBeGreaterThan(100)
     const bytes = await readFile(join(root, result.artifact!.storageKey))
     expect(bytes.subarray(0, 8).toString()).toBe('%PDF-1.4')
