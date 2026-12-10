@@ -15,6 +15,7 @@ import { AppearanceSelect } from '../components/ui/AppearanceSelect'
 import { HandsFreeToggle } from './HandsFreeToggle'
 import { Starfield } from './Starfield'
 
+const showMyAthenaNavigation = false
 const mainNav = [
   { id: 'companion', label: 'My companion', icon: Orbit },
   { id: 'conversation', label: 'Conversation', icon: MessageCircle },
@@ -39,7 +40,7 @@ export function ControlCenter() {
       economy={snapshot.settings.reduceOnBattery && snapshot.onBattery} />}
     <div className="control-center" style={{ zoom: uiScale, height: `calc(100vh / ${uiScale})` }}>
     <aside className="sidebar" data-reduce-motion={snapshot?.settings.reducedMotion || undefined}><div className="window-drag-area" /><div className="brand"><Logo /><div><span>ATHENA</span><small>ALWAYS A LITTLE CLOSER</small></div></div>
-      <nav aria-label="Main navigation"><div className="nav-group">{mainNav.map(({ id, label: name, icon: Icon }) => {
+      <nav aria-label="Main navigation"><div className="nav-group">{mainNav.filter(({ id }) => showMyAthenaNavigation || id !== 'my-athena').map(({ id, label: name, icon: Icon }) => {
         const parent = id === 'my-athena'
         const active = page === id || (parent && isMyAthenaPage(page))
         return <div key={id} className="nav-entry">
